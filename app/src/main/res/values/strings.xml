@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VidSave</string>
+    <string name="hint_url">粘贴视频链接（X / 网页 / m3u8 直链）</string>
+    <string name="hint_sniff_url">输入网址，或在页面里直接播放视频</string>
+    <string name="action_download">下载</string>
+    <string name="action_sniff">浏览器嗅探</string>
+    <string name="sniff_idle">底部会列出抓到的视频地址</string>
+    <string name="title_cookie">X 登录状态</string>
+</resources>

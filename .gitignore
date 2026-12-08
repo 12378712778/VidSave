@@ -1,0 +1,16 @@
+# Gradle / 构建产物
+.gradle/
+.gradle/
+build/
+app/build/
+local.properties
+
+# 打包产物（体积大，交付时单独放）
+*.apk
+
+
+# 编辑器 / 系统
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
