@@ -16,6 +16,7 @@ import com.vidsave.app.util.WindowSniffer
 import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.CrashLog
 import com.vidsave.app.util.LinkParser
+import com.vidsave.app.util.TelegramChannel
 import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VaultAuth
 import kotlinx.coroutines.launch
@@ -168,7 +169,11 @@ class MainActivity : AppCompatActivity() {
         appendLog("识别为 ${LinkParser.label(kind)}")
 
         if (kind == LinkParser.Kind.TELEGRAM) {
-            appendLog("⚠ Telegram 走 yt-dlp 只能处理公开的单条帖子；频道/群批量得另配一套")
+            if (TelegramChannel.channelOf(url) != null) {
+                appendLog("Telegram 频道：会把最近的帖子列出来，带视频的逐条排队下载（只支持公开频道）")
+            } else {
+                appendLog("Telegram 单条帖子：交给 yt-dlp 的 telegram:embed（只支持公开帖）")
+            }
         }
 
         val useCookies = kind == LinkParser.Kind.X

@@ -9,14 +9,16 @@ Maven Central 发布版（`io.github.junkfood02.youtubedl-android`，Seal 作者
 | 场景 | 走哪条路 |
 |---|---|
 | X (Twitter) 视频 | 内置浏览器嗅探（抓 `video.twimg.com` 直链）；或粘链接 + 导入登录态 |
+| Telegram 公开频道 | 粘 `t.me/<频道>`：先扒 `t.me/s/` 把历史帖子列出来，带视频的逐条排队下载 |
+| Telegram 单条公开帖 | 粘 `t.me/<频道>/<帖子号>`，交给 yt-dlp 的 `telegram:embed` |
 | 网页里的视频 | 内置浏览器嗅探，页面播放时拦截 m3u8 / mp4 请求 |
 | 直接拿到 m3u8 / mp4 地址 | 粘进主页输入框，交给 yt-dlp |
 | B 站 / YouTube / 1800+ 站点 | 主页粘链接，yt-dlp 原生支持 |
 
 **为什么不用单一开源项目**：`yt-dlp` 的 Telegram extractor 只有 `telegram:embed`，
-只能下 `t.me` 单条公开帖，下不了频道历史；而 Telegram 是 MTProto 私有协议，
-跟 yt-dlp 生态不兼容。所以 Telegram 需要 [tdl](https://github.com/iyear/tdl)，
-本项目暂未集成。
+只能下 `t.me` 单条公开帖。频道历史不靠 tdl —— 公开频道有服务端渲染的网页预览
+`t.me/s/<频道>`，v2.4.3 起直接扒它列帖子，再逐条交给 yt-dlp（见下文 v2.4.3）。
+私密频道 / 群组仍然要 MTProto（tdl + API 凭据），没做。
 
 ## 两个核心页面
 
@@ -136,6 +138,7 @@ app/src/main/java/com/vidsave/app/
     ├── PageSniffer.kt     HTTP 扒 HTML 找直链（SSR 站点）
     ├── WebViewExtractor.kt 不可见 WebView 嗅探（页面型站点）
     ├── PagePuller.kt      页面内取 HLS 分片（外部下载器拿不到分片时的兜底）
+    ├── TelegramChannel.kt Telegram 公开频道历史（扒 t.me/s/ 列帖子）
     ├── WindowSniffer.kt   把嗅探 WebView 挂到可见 Activity 最底层
     ├── FfmpegCheck.kt     启动时实跑 libffmpeg.so -version
     ├── Mp4Mux.kt          无 ffmpeg 的本机合流 + 重封装 + 时长读取
@@ -264,7 +267,8 @@ v2.3.4 之后通知栏仍可能长时间停在「准备中…」—— 不是卡
 
 ## 已知限制
 
-- **Telegram**：只支持 `t.me` 公开单条帖子，见上文
+- **Telegram**：公开频道 / 公开单条帖走网页预览那条路；私密频道、群组要 MTProto
+  （tdl + API 凭据），没做。频道历史只能往回翻到网页预览允许的深度（几百条）
 - **DRM 内容**：Netflix / Disney+ 这类 Widevine 加密的，下不了，也不该下
 - **X 高清**：不导入登录态时，通常只能拿到较低码率的版本
 - **国内下 X 要代理**：分流模式下 yt-dlp 的流量可能漏掉，代码层面无法自动解决，得让 VPN 走全局
@@ -411,3 +415,24 @@ v2.4.1 只是止血。已确认的事实：CDN `cdn.example.net` 本机可直连
 
 Telegram 频道历史仍未集成（yt-dlp 只有 `telegram:embed`），需要另配 `iyear/tdl` 与
 Telegram API 凭据，属于独立的一块，不在本次改动范围内。
+
+### v2.4.3：Telegram 公开频道历史
+
+yt-dlp 的 `telegram:embed` 只能下 `t.me/<频道>/<帖子号>` 这一条公开帖（它取 `?embed=1`
+页面里的 `<video src>`）。缺的是「把帖子号列出来」这一步 —— 公开频道有服务端渲染的
+网页预览 `https://t.me/s/<频道>`，不用登录、不用 API 凭据。
+
+`util/TelegramChannel.kt`：
+
+1. `channelOf()` 认出「频道本身」的链接（`t.me/<频道>`、`t.me/s/<频道>`、`@频道`），
+   单条帖子 / 私密邀请 / 功能路径（`joinchat`、`c/`、`+xxx`…）都返回 null，交给原来的路径
+2. `collect()` 扒 `t.me/s/<频道>`：HTML 里每条消息带 `data-post="频道/号"`，
+   从这条 `data-post` 到下一条之间如果出现 `tgme_widget_message_video` 就算带视频
+3. 往前翻页用 `?before=<本页最小的号>`，页间停 1.2s；没有新帖子 / 拉不到 / 到上限就停
+4. 带视频的帖子逐条 `queue.add()`，走原有的队列 + yt-dlp 通道
+
+日志会写清每页多少条、其中多少条带视频；列不出东西时明确说
+「私密频道、关了网页预览，或者没挂代理」，不会静默失败。
+
+边界：只支持开着网页预览的公开频道，私密频道和群组仍然要 MTProto（tdl + API 凭据）。
+**这条同样没有实机验证**（本机连不上 t.me），第一次用请把主页日志截图发回来。

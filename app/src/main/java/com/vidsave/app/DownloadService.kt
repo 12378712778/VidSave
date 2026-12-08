@@ -21,6 +21,7 @@ import com.vidsave.app.util.Mp4Mux
 import com.vidsave.app.util.PageSniffer
 import com.vidsave.app.util.PagePuller
 import com.vidsave.app.util.Prefs
+import com.vidsave.app.util.TelegramChannel
 import com.vidsave.app.util.VaultAuth
 import com.vidsave.app.util.VaultStore
 import com.vidsave.app.util.WebViewExtractor
@@ -233,6 +234,13 @@ class DownloadService : Service() {
         val referer = task.referer
         val useCookies = task.useCookies
         val hint = task.hint
+
+        // Telegram 频道链接：先把历史帖子列出来，带视频的逐条排进队列
+        val tgChannel = TelegramChannel.channelOf(url)
+        if (tgChannel != null) {
+            expandTelegramChannel(url, tgChannel)
+            return@withContext
+        }
 
         val started = System.currentTimeMillis()
 
@@ -575,6 +583,36 @@ class DownloadService : Service() {
             HistoryStore.markStatus(applicationContext, url, HistoryStore.STATUS_FAILED)
             emit(Event.Failed(friendlyError(e.message ?: e.javaClass.simpleName, useCookies)))
         }
+    }
+
+    /**
+     * Telegram 频道链接：先把帖子列出来，带视频的逐条排进队列，
+     * 每条交给 yt-dlp 的 `telegram:embed`（它能下 `t.me/<频道>/<帖子号>` 这条公开帖）。
+     */
+    private suspend fun expandTelegramChannel(originalUrl: String, channel: String) {
+        emit(Event.Log("Telegram 频道：$channel，开始列历史帖子…"))
+        emit(Event.Log("只支持开着网页预览的公开频道；私密频道 / 群组列不出东西"))
+        updateNotification(-1f, "列 Telegram 频道历史…")
+
+        val posts = TelegramChannel.collect(channel) { emit(Event.Log(it)) }
+        if (posts.isEmpty()) {
+            HistoryStore.markStatus(applicationContext, originalUrl, HistoryStore.STATUS_FAILED)
+            emit(Event.Failed("这个频道列不出帖子（私密频道、关了网页预览，或者没挂代理）"))
+            return
+        }
+
+        val videos = posts.filter { it.hasVideo }
+        emit(Event.Log("共 ${posts.size} 条帖子，带视频 ${videos.size} 条"))
+        if (videos.isEmpty()) {
+            HistoryStore.markStatus(applicationContext, originalUrl, HistoryStore.STATUS_DONE)
+            emit(Event.Failed("这个频道最近的帖子里没有视频"))
+            return
+        }
+
+        videos.forEach { queue.add(Task(url = it.url, hint = "TG $channel/${it.id}")) }
+        HistoryStore.markStatus(applicationContext, originalUrl, HistoryStore.STATUS_DONE)
+        emit(Event.Queued(queue.size))
+        emit(Event.Log("已逐条排队（${videos.size} 条），下完一条自动接下一条"))
     }
 
 
