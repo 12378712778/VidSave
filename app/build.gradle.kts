@@ -17,8 +17,8 @@ android {
         applicationId = "com.vidsave.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 40
-        versionName = "2.4.3"
+        versionCode = 41
+        versionName = "2.4.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

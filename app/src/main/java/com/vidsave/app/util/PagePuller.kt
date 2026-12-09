@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -29,6 +30,13 @@ import kotlin.coroutines.resume
  * 页面里 fetch 会带上浏览器自己附加的 Cookie / Origin / Sec-Fetch-*，一个都不漏。
  *
  * 分片是按播放列表顺序主动取的，不依赖播放器缓冲到哪、放到哪。
+ *
+ * 2.4.4 起补三件事：
+ *  1. 播放列表诊断打全（地址 / 前 300 字符 / ENDLIST / 分片数与总时长 / 变体 / 分片字节），
+ *     下次「只有 134 KB」这种问题能直接从日志定性；
+ *  2. 没有 `#EXT-X-ENDLIST` 的滑动窗口播放列表，按 4 秒一轮继续追新分片，
+ *     取到 ENDLIST / 连续 6 轮无新增 / 累计 25 分钟才结束；
+ *  3. 失败（含超时 / 卡住 / 页面没加载完）时删掉写到一半的临时 .ts，不留残片。
  */
 object PagePuller {
 
@@ -38,6 +46,12 @@ object PagePuller {
     private const val IDLE_TIMEOUT_MS = 90_000L
     private const val PAGE_TIMEOUT_MS = 30_000L
     private const val PROGRESS_EVERY_MS = 500L
+
+    /** 小于这个就算「可疑的小播放列表」，日志里要明确说出来 */
+    private const val SMALL_SEGMENTS = 8
+    private const val SHORT_SECONDS = 10.0
+
+    private fun fmtSec(v: Double): String = String.format(Locale.US, "%.1f", v)
 
     /**
      * 页面 JS 通过它把分片交给本机。方法跑在 WebView 的 JS 线程上，不是主线程，
@@ -56,6 +70,7 @@ object PagePuller {
         var error: String? = null
             private set
 
+        /** 播放列表声明的分片总数（滑动窗口会在追新分片时变大） */
         @Volatile
         var count = 0
             private set
@@ -68,11 +83,25 @@ object PagePuller {
         var lastAt = SystemClock.elapsedRealtime()
             private set
 
+        /** 真正落盘的分片数（初始化段不算） */
+        @Volatile
+        var segs = 0
+            private set
+
+        @Volatile
+        var minSegBytes = Int.MAX_VALUE
+            private set
+
+        @Volatile
+        var maxSegBytes = 0
+            private set
+
         private var started = false
         private var fos: FileOutputStream? = null
         private var key: ByteArray? = null
         private var keyIv: ByteArray? = null
         private var keyMethod = "NONE"
+        private var nextSeq: Int? = null
         private var lastProgressAt = 0L
 
         @JavascriptInterface
@@ -89,6 +118,8 @@ object PagePuller {
                     keyIv = if (iv.isBlank()) null else hexToIv(iv)
                 }
                 val initB64 = o.optString("init", "")
+                val diag = o.optJSONObject("diag")
+                val totalSeconds = diag?.optDouble("duration", 0.0) ?: 0.0
 
                 out.parentFile?.mkdirs()
                 if (out.exists()) out.delete()
@@ -96,23 +127,55 @@ object PagePuller {
                 started = true
                 lastAt = SystemClock.elapsedRealtime()
 
-                if (initB64.isNotBlank()) write(Base64.decode(initB64, Base64.DEFAULT))
                 onLog(
                     "播放列表共 $count 个分片" +
                         if (keyMethod == "NONE") "，未加密" else "，加密方式 $keyMethod"
                 )
+                logPlaylist(diag)
+                if (count < SMALL_SEGMENTS || totalSeconds < SHORT_SECONDS) {
+                    onLog(
+                        "这个播放列表只有 $count 个分片 / ${fmtSec(totalSeconds)} 秒，" +
+                            "可能是预览或滑动窗口，不一定是完整视频"
+                    )
+                }
+
+                if (initB64.isNotBlank()) write(Base64.decode(initB64, Base64.DEFAULT))
             } catch (t: Throwable) {
                 fail("初始化失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
             }
         }
 
+        /** 页面里想说什么就直接说（滑动窗口轮次、选中的变体等） */
         @JavascriptInterface
-        fun seg(index: Int, b64: String, seq: Int) {
+        fun log(msg: String) {
+            onLog(msg)
+        }
+
+        /** 滑动窗口里分片总数会变，进度分母跟着更新 */
+        @JavascriptInterface
+        fun total(n: Int) {
+            if (n > count) count = n
+        }
+
+        @JavascriptInterface
+        fun seg(index: Int, b64: String, seq: Int, status: Int) {
             try {
+                val expect = nextSeq
+                if (expect != null && seq != expect) {
+                    fail("分片序号不连续：期望 $expect 实际 $seq")
+                    return
+                }
                 val raw = Base64.decode(b64, Base64.DEFAULT)
                 val plain = if (key == null || keyMethod == "NONE") raw else decrypt(raw, seq)
                 write(plain)
+                nextSeq = seq + 1
                 lastAt = SystemClock.elapsedRealtime()
+
+                segs++
+                if (raw.size < minSegBytes) minSegBytes = raw.size
+                if (raw.size > maxSegBytes) maxSegBytes = raw.size
+                // 只打头 3 个：既够定性，又不至于把日志刷爆
+                if (segs <= 3) onLog("分片 #$index 状态码 $status｜${raw.size} 字节")
 
                 val now = System.currentTimeMillis()
                 if (now - lastProgressAt > PROGRESS_EVERY_MS) {
@@ -135,7 +198,49 @@ object PagePuller {
         fun fail(msg: String) {
             error = msg
             closeQuietly()
+            dropPartial()
             finished = true
+        }
+
+        /**
+         * 删掉写到一半的临时 .ts。失败 / 超时 / 卡住都要过这里，
+         * 否则私密目录里会留下一堆残片。
+         */
+        fun dropPartial() {
+            closeQuietly()
+            val len = out.length()
+            if (out.exists()) {
+                runCatching { out.delete() }
+                onLog("已删除未完成的临时文件（${len / 1024} KB）")
+            }
+        }
+
+        private fun logPlaylist(d: JSONObject?) {
+            if (d == null) {
+                onLog("播放列表元信息：页面没有回传（可能不是我们注入的那份脚本）")
+                return
+            }
+            onLog("播放列表地址：${d.optString("url", "").take(130)}")
+            val head = d.optString("head", "")
+            if (head.isNotBlank()) onLog("播放列表前 300 字符：$head")
+            val endlist = d.optBoolean("endlist", false)
+            onLog(
+                "ENDLIST=${if (endlist) "有" else "无"}" +
+                    "｜PLAYLIST-TYPE=${d.optString("type", "").ifBlank { "未标" }}" +
+                    "｜MEDIA-SEQUENCE=${d.optString("mediaSeq", "")}" +
+                    "｜TARGETDURATION=${d.optString("target", "")}"
+            )
+            onLog(
+                "分片统计：${d.optInt("count", 0)} 个｜EXTINF 合计 " +
+                    "${fmtSec(d.optDouble("duration", 0.0))} 秒"
+            )
+            val variant = d.optString("variant", "")
+            if (variant.isNotBlank()) {
+                onLog(
+                    "主列表：选中最优 variant ${variant.take(130)}" +
+                        "｜BANDWIDTH=${d.optLong("bw", 0)}"
+                )
+            }
         }
 
         private fun write(b: ByteArray) {
@@ -217,6 +322,8 @@ object PagePuller {
                     webView?.destroy()
                 }
                 webView = null
+                // 没产出完整文件就把临时 .ts 删掉，别留在私密目录里
+                if (result == null) bridge.dropPartial()
                 if (cont.isActive) cont.resume(result)
             }
 
@@ -237,7 +344,12 @@ object PagePuller {
                                     finish(null)
                                 }
                                 else -> {
-                                    onLog("页面内取分片完成（${out.length() / 1024} KB）")
+                                    val minSeg = if (bridge.segs > 0) bridge.minSegBytes else 0
+                                    onLog(
+                                        "页面内取分片完成（${out.length() / 1024} KB）" +
+                                            "｜分片 ${bridge.segs} 个" +
+                                            "｜单分片最小 $minSeg / 最大 ${bridge.maxSegBytes} 字节"
+                                    )
                                     finish(out)
                                 }
                             }
@@ -282,7 +394,7 @@ object PagePuller {
                 val e = created.exceptionOrNull()
                 Log.w(TAG, "puller webview unavailable", e)
                 onLog("WebView 起不来：${e?.javaClass?.simpleName}: ${e?.message ?: ""}")
-                if (cont.isActive) cont.resume(null)
+                finish(null)
                 return@suspendCancellableCoroutine
             }
 
@@ -336,6 +448,10 @@ object PagePuller {
     /**
      * 全部逻辑放在页面里：取播放列表 → 解析 → 取密钥/初始化段 → 逐个分片 fetch → 交给本机。
      * 写成 Promise 链而不是 async/await，老一点的 WebView 也能跑。
+     *
+     * 播放列表没有 `#EXT-X-ENDLIST` 时按滑动窗口处理：每 4 秒重新取一次，
+     * 只补新出现的分片（按序号去重），直到出现 ENDLIST、连续 6 轮没有新增、
+     * 或累计时长到 25 分钟。
      */
     private fun pullJs(urls: List<String>): String {
         val arr = urls.joinToString(",") { jsQuote(it) }
@@ -346,7 +462,10 @@ object PagePuller {
   var VS = window.VS;
   var LIST = [$arr];
   var began = false;
+  var segIndex = 0;   // 跨轮次的全局分片下标，给进度和「前 3 个」日志用
+  var fetched = 0;    // 已经交给本机的分片数
 
+  function log(m){ try { VS.log(String(m)); } catch (e) {} }
   function b64(u8){
     var s = '', CH = 0x8000;
     for (var i = 0; i < u8.length; i += CH) {
@@ -359,13 +478,13 @@ object PagePuller {
   function getText(u){
     return fetch(u, {credentials:'include'}).then(function(r){
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.text();
+      return r.text().then(function(t){ return {text: t, st: r.status}; });
     });
   }
   function getBytes(u){
     return fetch(u, {credentials:'include'}).then(function(r){
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.arrayBuffer();
+      return r.arrayBuffer().then(function(ab){ return {ab: ab, st: r.status}; });
     });
   }
   // 刚加载完时 Cloudflare 验证可能还没过，401 是暂时的
@@ -378,80 +497,170 @@ object PagePuller {
 
   function parse(body, base){
     var lines = body.split('\n');
-    var segs = [], variants = [], key = null, init = null, seq = 0;
+    var segs = [], variants = [], key = null, init = null;
+    var mediaSeq = 0, endlist = false, type = '', target = 0, duration = 0, lastInf = 0;
     for (var i = 0; i < lines.length; i++) {
       var l = lines[i].trim();
       if (!l) continue;
-      if (l.indexOf('#EXT-X-MEDIA-SEQUENCE:') === 0) {
-        seq = parseInt(l.substring(22), 10) || 0;
-      } else if (l.indexOf('#EXT-X-STREAM-INF:') === 0) {
+      var colon = l.indexOf(':');
+      var val = colon >= 0 ? l.substring(colon + 1) : '';
+      if (l === '#EXT-X-ENDLIST') {
+        endlist = true;
+      } else if (l.indexOf('#EXT-X-MEDIA-SEQUENCE') === 0) {
+        mediaSeq = parseInt(val, 10) || 0;
+      } else if (l.indexOf('#EXT-X-PLAYLIST-TYPE') === 0) {
+        type = val.trim();
+      } else if (l.indexOf('#EXT-X-TARGETDURATION') === 0) {
+        target = parseInt(val, 10) || 0;
+      } else if (l.indexOf('#EXT-X-STREAM-INF') === 0) {
         var m = /BANDWIDTH=(\d+)/.exec(l);
         var next = (lines[i + 1] || '').trim();
         if (next && next.charAt(0) !== '#') {
           variants.push({uri: abs(next, base), bw: m ? parseInt(m[1], 10) : 0});
         }
-      } else if (l.indexOf('#EXT-X-KEY:') === 0) {
+      } else if (l.indexOf('#EXT-X-KEY') === 0) {
         if (key) throw new Error('播放列表里有多个密钥，暂不支持');
         var mm = /METHOD=([^,]+)/.exec(l);
         var mu = /URI="([^"]+)"/.exec(l);
         var mv = /IV=0x([0-9a-fA-F]+)/.exec(l);
         key = {method: mm ? mm[1] : 'NONE', uri: mu ? mu[1] : null, iv: mv ? mv[1] : null};
-      } else if (l.indexOf('#EXT-X-MAP:') === 0) {
+      } else if (l.indexOf('#EXT-X-MAP') === 0) {
         var mi = /URI="([^"]+)"/.exec(l);
         if (mi) init = mi[1];
+      } else if (l.indexOf('#EXTINF') === 0) {
+        lastInf = parseFloat(val) || 0;
       } else if (l.charAt(0) !== '#') {
-        segs.push({uri: abs(l, base), seq: seq + segs.length});
+        segs.push({uri: abs(l, base), seq: mediaSeq + segs.length, dur: lastInf});
+        duration += lastInf;
+        lastInf = 0;
       }
     }
-    return {segs: segs, variants: variants, key: key, init: init, base: base};
+    return {segs: segs, variants: variants, key: key, init: init, base: base,
+            endlist: endlist, type: type, mediaSeq: mediaSeq, target: target, duration: duration};
   }
 
-  function proceed(p){
-    var info = {count: p.segs.length, key: null, init: null};
+  // 播给本机看的那份元信息：定位「为什么只有 134 KB」全靠它
+  function diagOf(p, url, body, variant){
+    return {
+      url: url,
+      head: body.slice(0, 300).replace(/[\r\n]+/g, ' '),
+      endlist: p.endlist,
+      type: p.type,
+      mediaSeq: String(p.mediaSeq),
+      target: String(p.target),
+      count: p.segs.length,
+      duration: p.duration,
+      variant: variant ? variant.uri : '',
+      bw: variant ? variant.bw : 0
+    };
+  }
+
+  function takeSegs(list){
+    var i = 0;
+    function next(){
+      if (i >= list.length) return Promise.resolve();
+      var s = list[i];
+      i++;
+      return getBytes(s.uri).then(function(g){
+        var idx = segIndex++;
+        fetched++;
+        VS.seg(idx, b64(new Uint8Array(g.ab)), s.seq, g.st);
+        return next();
+      });
+    }
+    return next();
+  }
+
+  // 滑动窗口：没有 ENDLIST 就每 4 秒重取一次，只补 seq 比 lastSeq 大的新分片
+  function follow(url, lastSeq, durSoFar){
+    var dry = 0;
+    function stop(msg){ log(msg); VS.done(0); return null; }
+    function round(){
+      if (dry >= 6) return stop('连续 6 轮没有新分片，按滑动窗口结束');
+      if (durSoFar >= 1500) return stop('累计时长到 25 分钟上限，按滑动窗口结束');
+      return wait(4000).then(function(){
+        return tryText(url, 2).then(function(g){
+          var body = g.text;
+          if (body.indexOf('#EXTM3U') !== 0) throw new Error('重新取到的不是播放列表');
+          var q = parse(body, url);
+          var fresh = [], j;
+          for (j = 0; j < q.segs.length; j++) {
+            if (q.segs[j].seq > lastSeq) fresh.push(q.segs[j]);
+          }
+          if (!fresh.length) {
+            dry++;
+            return round();
+          }
+          dry = 0;
+          fresh.sort(function(x, y){ return x.seq - y.seq; });
+          var addDur = 0;
+          for (j = 0; j < fresh.length; j++) addDur += fresh[j].dur;
+          return takeSegs(fresh).then(function(){
+            lastSeq = fresh[fresh.length - 1].seq;
+            durSoFar += addDur;
+            VS.total(fetched);
+            log('滑动窗口新增 ' + fresh.length + ' 个分片，累计 ' + fetched +
+                ' 个 / ' + Math.round(durSoFar) + ' 秒');
+            if (q.endlist) {
+              log('出现 #EXT-X-ENDLIST，取完了');
+              VS.done(0);
+              return null;
+            }
+            return round();
+          });
+        });
+      });
+    }
+    return round();
+  }
+
+  function proceed(p, diag){
+    var info = {count: p.segs.length, key: null, init: null, diag: diag};
     var chain = Promise.resolve();
     if (p.key && p.key.uri) {
       chain = chain.then(function(){
-        return getBytes(abs(p.key.uri, p.base)).then(function(ab){
-          info.key = {method: p.key.method, iv: p.key.iv, b64: b64(new Uint8Array(ab))};
+        return getBytes(abs(p.key.uri, p.base)).then(function(g){
+          info.key = {method: p.key.method, iv: p.key.iv, b64: b64(new Uint8Array(g.ab))};
         });
       });
     }
     if (p.init) {
       chain = chain.then(function(){
-        return getBytes(abs(p.init, p.base)).then(function(ab){
-          info.init = b64(new Uint8Array(ab));
+        return getBytes(abs(p.init, p.base)).then(function(g){
+          info.init = b64(new Uint8Array(g.ab));
         });
       });
     }
-    chain = chain.then(function(){ began = true; VS.start(JSON.stringify(info)); });
-
-    var i = 0;
-    function next(){
-      if (i >= p.segs.length) { VS.done(p.segs.length); return null; }
-      var s = p.segs[i];
-      return getBytes(s.uri).then(function(ab){
-        VS.seg(i, b64(new Uint8Array(ab)), s.seq);
-        i++;
-        return next();
+    return chain.then(function(){
+      began = true;
+      VS.start(JSON.stringify(info));
+      return takeSegs(p.segs).then(function(){
+        if (diag.endlist) { VS.done(p.segs.length); return null; }
+        log('这份播放列表没有 #EXT-X-ENDLIST，按滑动窗口继续追（每 4 秒一轮，最多 6 轮无新增）');
+        return follow(p.base, p.segs[p.segs.length - 1].seq, p.duration);
       });
-    }
-    return chain.then(next);
+    });
   }
 
   function runOne(u){
-    return tryText(u, 3).then(function(body){
+    return tryText(u, 3).then(function(g){
+      var body = g.text;
       if (body.indexOf('#EXTM3U') !== 0) throw new Error('拿到的不是播放列表');
       var p = parse(body, u);
       if (p.variants.length) {
-        p.variants.sort(function(a, b){ return b.bw - a.bw; });
-        var v = p.variants[0].uri;
-        return tryText(v, 2).then(function(b2){
+        p.variants.sort(function(x, y){ return y.bw - x.bw; });
+        var v = p.variants[0];
+        log('主列表有 ' + p.variants.length + ' 个 variant，选 BANDWIDTH=' + v.bw + ' 的那个');
+        return tryText(v.uri, 2).then(function(g2){
+          var b2 = g2.text;
           if (b2.indexOf('#EXTM3U') !== 0) throw new Error('子播放列表不是 m3u8');
-          return proceed(parse(b2, v));
+          var q = parse(b2, v.uri);
+          if (!q.segs.length) throw new Error('子播放列表里没有分片');
+          return proceed(q, diagOf(q, v.uri, b2, v));
         });
       }
       if (!p.segs.length) throw new Error('播放列表里没有分片');
-      return proceed(p);
+      return proceed(p, diagOf(p, u, body, null));
     });
   }
 

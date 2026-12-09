@@ -1,6 +1,7 @@
 # Gradle / 构建产物
 .gradle/
 .gradle/
+.kotlin/
 build/
 app/build/
 local.properties
