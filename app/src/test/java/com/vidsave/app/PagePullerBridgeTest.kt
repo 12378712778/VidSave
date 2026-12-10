@@ -1,0 +1,296 @@
+package com.vidsave.app
+
+import android.util.Base64
+import com.vidsave.app.util.PagePuller
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.File
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * 页面内取分片的「JS 桥收尾端」：页面把 base64 分片交给 [PagePuller.Bridge]，
+ * 这里负责解密、按序号落盘、失败清残片。
+ *
+ * 用真实 AES/CBC/PKCS5Padding 加密再喂进去，断言落盘字节与原始明文 100% 一致 ——
+ * 这样才敢说「下载下来的 ts 没被解坏」。
+ */
+@RunWith(RobolectricTestRunner::class)
+class PagePullerBridgeTest {
+
+    private val keyBytes = ByteArray(16) { (it + 1).toByte() }
+    private val explicitIv = ByteArray(16) { (0xA0 + it).toByte() }
+
+    private fun b64(b: ByteArray): String = Base64.encodeToString(b, Base64.NO_WRAP)
+
+    private fun hex(b: ByteArray): String = b.joinToString("") { "%02x".format(it) }
+
+    private fun encrypt(plain: ByteArray, iv: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        c.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+        return c.doFinal(plain)
+    }
+
+    /** HLS 没写 IV 时，用媒体序号当 16 字节大端 IV */
+    private fun seqIv(seq: Int): ByteArray {
+        val iv = ByteArray(16)
+        iv[12] = (seq ushr 24).toByte()
+        iv[13] = (seq ushr 16).toByte()
+        iv[14] = (seq ushr 8).toByte()
+        iv[15] = seq.toByte()
+        return iv
+    }
+
+    private fun payload(n: Int, size: Int): ByteArray =
+        ByteArray(size) { i -> ((n * 31 + i) and 0xFF).toByte() }
+
+    private fun tmpFile(): File =
+        File.createTempFile("vs_bridge_", ".ts").also { it.delete() }
+
+    private fun diag(count: Int, duration: Double, endlist: Boolean = true, variant: String = ""): JSONObject =
+        JSONObject().apply {
+            put("url", "https://cdn.example.com/hls/v1/index.m3u8")
+            put("head", "#EXTM3U #EXT-X-VERSION:3 #EXT-X-TARGETDURATION:4")
+            put("endlist", endlist)
+            put("type", "VOD")
+            put("mediaSeq", "0")
+            put("target", "4")
+            put("count", count)
+            put("duration", duration)
+            put("variant", variant)
+            put("bw", if (variant.isBlank()) 0 else 2176000)
+        }
+
+    // ---------------------------------------------------------------- 解密正确性
+
+    @Test
+    fun bridge_decryptsWithExplicitIvByteForByte() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val progress = mutableListOf<Float>()
+        val bridge = PagePuller.Bridge(out, { logs += it }, { p, _ -> progress += p })
+
+        val plains = listOf(payload(1, 4096), payload(2, 8192), payload(3, 1024))
+        val info = JSONObject().apply {
+            put("count", plains.size)
+            put(
+                "key",
+                JSONObject().apply {
+                    put("method", "AES-128")
+                    put("b64", b64(keyBytes))
+                    put("iv", hex(explicitIv))
+                }
+            )
+            put("diag", diag(plains.size, 12.0))
+        }
+        bridge.start(info.toString())
+
+        plains.forEachIndexed { i, plain ->
+            val ct = encrypt(plain, explicitIv)
+            bridge.seg(i, b64(ct), i, 200)
+        }
+        bridge.done(plains.size)
+
+        assertTrue("不应有错误：${bridge.error}", bridge.error == null)
+        assertTrue(bridge.finished)
+        assertEquals(3, bridge.segs)
+        val expected = plains.reduce { a, b -> a + b }
+        assertTrue("落盘字节必须和明文完全一致", expected.contentEquals(out.readBytes()))
+        assertEquals(expected.size.toLong(), out.length())
+        assertTrue(progress.isNotEmpty())
+        out.delete()
+    }
+
+    @Test
+    fun bridge_decryptsWithSeqDerivedIv() {
+        val out = tmpFile()
+        val bridge = PagePuller.Bridge(out, {}, { _, _ -> })
+
+        val plains = listOf(payload(11, 2048), payload(12, 2048), payload(13, 2048))
+        val info = JSONObject().apply {
+            put("count", plains.size)
+            put(
+                "key",
+                JSONObject().apply {
+                    put("method", "AES-128")
+                    put("b64", b64(keyBytes))
+                    // 故意不给 iv：走 seqToIv
+                }
+            )
+            put("diag", diag(plains.size, 12.0))
+        }
+        bridge.start(info.toString())
+
+        plains.forEachIndexed { i, plain ->
+            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200)
+        }
+        bridge.done(plains.size)
+
+        assertTrue("不应有错误：${bridge.error}", bridge.error == null)
+        val expected = plains.reduce { a, b -> a + b }
+        assertTrue(expected.contentEquals(out.readBytes()))
+        out.delete()
+    }
+
+    @Test
+    fun bridge_writesInitSegmentBeforeMedia() {
+        val out = tmpFile()
+        val bridge = PagePuller.Bridge(out, {}, { _, _ -> })
+
+        val init = ByteArray(700) { 0x11 }
+        val plains = listOf(payload(21, 1500))
+        val info = JSONObject().apply {
+            put("count", 1)
+            put("init", b64(init))
+            put("diag", diag(1, 4.0))
+        }
+        bridge.start(info.toString())
+        bridge.seg(0, b64(plains[0]), 0, 200)
+        bridge.done(1)
+
+        val expected = init + plains[0]
+        assertTrue("EXT-X-MAP 初始化段要写在最前面", expected.contentEquals(out.readBytes()))
+        // 初始化段不算分片，统计只按真正落盘的媒体分片
+        assertEquals(1500, bridge.minSegBytes)
+        out.delete()
+    }
+
+    @Test
+    fun bridge_passesThroughWhenMethodNone() {
+        val out = tmpFile()
+        val bridge = PagePuller.Bridge(out, {}, { _, _ -> })
+
+        val plains = listOf(payload(31, 999), payload(32, 512))
+        val info = JSONObject().apply {
+            put("count", 2)
+            put("diag", diag(2, 8.0))
+        }
+        bridge.start(info.toString())
+        plains.forEachIndexed { i, p -> bridge.seg(i, b64(p), i, 200) }
+        bridge.done(2)
+
+        assertTrue(bridge.error == null)
+        val expected = plains.reduce { a, b -> a + b }
+        assertTrue(expected.contentEquals(out.readBytes()))
+        // 分片字节统计只算真正落盘的分片
+        assertEquals(512, bridge.minSegBytes)
+        assertEquals(999, bridge.maxSegBytes)
+        out.delete()
+    }
+
+    // ---------------------------------------------------------------- 诊断日志
+
+    @Test
+    fun bridge_logsPlaylistDiagnostics() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
+
+        val plains = listOf(payload(41, 300))
+        val info = JSONObject().apply {
+            put("count", 1)
+            put("diag", diag(1, 6.0, endlist = false, variant = "https://cdn/hls/v1/1080p/index.m3u8"))
+        }
+        bridge.start(info.toString())
+        bridge.seg(0, b64(plains[0]), 0, 200)
+        bridge.done(1)
+
+        val all = logs.joinToString("\n")
+        assertTrue("要打出 ENDLIST 诊断：\n$all", all.contains("ENDLIST="))
+        assertTrue("要打出分片统计：\n$all", all.contains("分片统计："))
+        assertTrue("要打出播放列表地址：\n$all", all.contains("播放列表地址："))
+        assertTrue("要打出主列表 variant：\n$all", all.contains("主列表：选中最优 variant"))
+        assertTrue("小列表要告警：\n$all", all.contains("这个播放列表只有"))
+        out.delete()
+    }
+
+    @Test
+    fun bridge_warnsWhenDiagMissing() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
+        bridge.start("""{"count":0}""")
+        bridge.done(0)
+        assertTrue(logs.any { it.contains("页面没有回传") })
+        out.delete()
+    }
+
+    // ---------------------------------------------------------------- 失败清理
+
+    @Test
+    fun bridge_seqGapFailsAndDeletesPartial() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
+
+        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0)) }.toString())
+        bridge.seg(0, b64(payload(51, 1024)), 0, 200)
+        assertTrue("第一片应已落盘", out.length() > 0)
+
+        // 序号 1 丢了，直接来 2
+        bridge.seg(1, b64(payload(52, 1024)), 2, 200)
+
+        val err = bridge.error
+        assertNotNull("序号不连续必须报错", err)
+        assertTrue("错误里要说清期望/实际：$err", err!!.contains("分片序号不连续"))
+        assertFalse("临时 .ts 必须删掉", out.exists())
+        assertTrue(logs.any { it.contains("已删除未完成的临时文件") })
+        assertTrue(bridge.finished)
+    }
+
+    @Test
+    fun bridge_failDeletesPartialAndKeepsMessage() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
+
+        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0)) }.toString())
+        bridge.seg(0, b64(payload(61, 2048)), 0, 200)
+        bridge.fail("第 2 片 401")
+
+        assertEquals("第 2 片 401", bridge.error)
+        assertFalse("失败后不能留残片", out.exists())
+        assertTrue(bridge.finished)
+        assertTrue(logs.any { it.contains("已删除未完成的临时文件") })
+    }
+
+    @Test
+    fun bridge_dropPartialIsIdempotent() {
+        val out = tmpFile()
+        val bridge = PagePuller.Bridge(out, {}, { _, _ -> })
+        bridge.start("""{"count":1}""")
+        bridge.seg(0, b64(payload(71, 256)), 0, 200)
+        bridge.dropPartial()
+        bridge.dropPartial()
+        assertFalse(out.exists())
+    }
+
+    @Test
+    fun bridge_unsupportedKeyMethodFailsGracefully() {
+        val out = tmpFile()
+        val bridge = PagePuller.Bridge(out, {}, { _, _ -> })
+        bridge.start(
+            JSONObject().apply {
+                put("count", 1)
+                put(
+                    "key",
+                    JSONObject().apply {
+                        put("method", "SAMPLE-AES")
+                        put("b64", b64(keyBytes))
+                    }
+                )
+            }.toString()
+        )
+        bridge.seg(0, b64(ByteArray(64)), 0, 200)
+        assertTrue(bridge.error!!.contains("不支持的加密方式"))
+        assertFalse(out.exists())
+    }
+}

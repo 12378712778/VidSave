@@ -165,9 +165,15 @@ app/src/main/java/com/vidsave/app/
 | AGP | 8.13.2 |
 | Kotlin | 2.3.0 |
 
-```bash
-./gradlew assembleRelease --offline
+```powershell
+$env:JAVA_HOME = "$HOME/.workspace/binaries/android-toolchain/jdk-17.0.20.1+1"
+$env:ANDROID_HOME = "$HOME/.workspace/binaries/android-toolchain/sdk"
+cd "$HOME/Desktop/vidsave"
+& "$HOME/.workspace/binaries/android-toolchain/gradle-8.13/bin/gradle.bat" assembleRelease --offline --console=plain
 ```
+
+> Windows 下必须调 `gradle.bat`。直接调无扩展名的 `gradle`（POSIX 脚本）在 PowerShell 里会
+> 静默退出 0 且什么都不构建。
 
 产物：`app/build/outputs/apk/release/app-release.apk`（release 用 debug keystore 签名，
 同机构建可以直接覆盖安装）。
@@ -184,6 +190,35 @@ Maven Central），之后 `--offline` 就能一直用。
   旧的 `kotlinOptions` 已移除
 - 校验产物：读 `build/outputs/apk/release/output-metadata.json` 看版本；
   用 Python `zipfile` 查 dex 里是否含新字符串；SHA-256 用 `hashlib`
+
+## 自动化验证（四层，不用手机）
+
+改完代码不必靠肉眼试。四层验证按「从便宜到贵」排，改到哪一层就跑哪一层：
+
+| 层 | 命令 | 覆盖什么 | 要不要设备 |
+|---|---|---|---|
+| L1 | `gradle.bat testDebugUnitTest --offline` | LinkParser / VideoJson / TelegramChannel / CustomAdapter / PageSniffer / PagePuller.Bridge（真 AES）/ VaultStore·VaultAuth·HistoryStore·CookieStore | 不要 |
+| L2 | `python tools/test_js_e2e.py` | 从 Kotlin 源码里抽出注入 JS，在真 Chromium 里跑：主列表选码率、AES-128 + EXT-X-MAP、无 ENDLIST 滑动窗口追片、序号断号、前置遮罩 + fetch/XHR 钩子、跨域 CORS | 不要（用本机 Chrome） |
+| L3 | `gradle.bat connectedDebugAndroidTest -Pvidsave.emu=true --offline` | 真 Android WebView 跑整条链路：不可见挂载不穿模、页面内取分片→解密→重封装→三道校验、失败清残片、私密空间回环 | 要模拟器/真机 |
+| L4 | `python tools/verify_release.py` | 正式包的 versionCode/versionName、`lib/` 只有 arm64-v8a + armeabi-v7a、dex 里含本轮关键字符串、SHA-256 | 不要 |
+
+几条硬规矩：
+
+- **L2 不许另写一份 JS**。`tools/test_js_e2e.py` 直接从 `PagePuller.kt` / `WebViewExtractor.kt` /
+  `SniffActivity.kt` 里按函数名抽当前字符串，改源码就等于改测试，避免测试和线上跑的不是同一份。
+- **L3 的 `-Pvidsave.emu=true` 只放开 debug 的 x86_64**，release 永远只有 ARM 两个 ABI。
+  测试素材 `app/src/androidTest/assets/sample.ts` 由 `tools/make_android_test_assets.py` 现编，
+  1.7 MB / 5 秒 / H.264，够过 `validateMedia` 的 300 KB + 4 秒两条线。
+- **L3 起模拟器**（一次性，装完就不用再管）：
+
+  ```powershell
+  python tools/fetch_sysimage_parallel.py          # 下 android-34 google_apis x86_64 镜像（1.5 GB，断点续传）
+  & "$env:ANDROID_HOME\emulator\emulator.exe" -avd vidsave_api34 -no-window -no-audio `
+      -no-boot-anim -gpu swiftshader_indirect -no-snapshot-save
+  ```
+
+  跑完 `adb emu kill` 关掉，别让它常驻吃内存。
+- L1/L2/L3 全绿之前不要发包；L4 只核验二进制，不替代前三层。
 
 ## 合并音视频的两条路（v2.3.2）
 
@@ -272,12 +307,13 @@ v2.3.4 之后通知栏仍可能长时间停在「准备中…」—— 不是卡
 - **DRM 内容**：Netflix / Disney+ 这类 Widevine 加密的，下不了，也不该下
 - **X 高清**：不导入登录态时，通常只能拿到较低码率的版本
 - **国内下 X 要代理**：分流模式下 yt-dlp 的流量可能漏掉，代码层面无法自动解决，得让 VPN 走全局
-- **minSdk 24**：Android 7.0 及以上；打包只含 `arm64-v8a` 和 `armeabi-v7a`，x86 模拟器跑不了
+- **minSdk 24**：Android 7.0 及以上；正式包只含 `arm64-v8a` 和 `armeabi-v7a`。
+  本地跑 x86_64 模拟器联调要显式加 `-Pvidsave.emu=true`（只影响 debug），release 永远只带 ARM
 - **QQ 浏览器私密空间**：无法直接写入，见上文专门章节
 - **私密空间卸载即丢**：文件在应用专属目录里，卸载应用或清数据后一起被系统清掉
-- **本机没有 adb / 模拟器**：所有真机行为只能靠截图反馈验证，所以关键诊断必须打进日志
-- **2.4.4 仍未实机验证**：alpha=0 挂载、失败清理、滑动窗口播放列表都只在代码层确认过，
-  第一次跑 video.example.com 请把主页日志截图发回来
+- **外部真站仍然只能靠日志**：本机现在有 adb + 无头模拟器，端内链路（WebView / 分片 / 解密 /
+  重封装 / 私密空间）已经全部自动跑通；但 video.example.com、t.me、x.com 的**实网**请求要代理和
+  真实登录态，机器上过不去，那部分仍然要看用户手机上的日志
 - 首次启动要解压 Python 运行时，会有几秒等待
 
 ## 合规
@@ -469,5 +505,42 @@ WebView 起不来、协程取消）现在都会关流并删掉写了一半的临
 `Bridge.seg()` 增加了序号连续性校验：`seq` 不等于上一段 + 1（初始化段除外）就
 `fail("分片序号不连续：期望 a 实际 b")`，不会静默拼出一个漏段的视频。
 
-**本轮仍未实机验证**（本机没有 adb / 模拟器，也连不上 video.example.com 主站）。
+### v2.4.5：四层自动验证跑通，顺手揪出两个真 bug
+
+这一版没有加新功能，做的是「以后不用拿手机试」：把单元测试、浏览器级端到端、无头模拟器
+真机级、发布包核验四层补齐，并且真的在本机全绿跑完。
+
+**L3 在真 WebView 里抓出来的两个 bug**（都属于「平时看不出来，一播就废」）
+
+1. **没有 `#EXT-X-MAP` 的播放列表，`.ts` 开头会多 3 个垃圾字节。**
+   JS 传的是 `"init": null`，Kotlin 这边 `optString("init")` 把 JSON 的 null 读成了
+   字符串 `"null"`，`Base64.decode("null")` 正好解出 `9e e9 65` 三个字节，直接写在
+   文件最前面。整条流因此错位，`MediaExtractor` 认不出画面轨，`validateMedia` 判死。
+   现在只认真正的字符串（`o.opt("init") is String`）。fMP4（有 `EXT-X-MAP`）本来就没问题，
+   出问题的全是普通 TS 分片 —— 也就是绝大多数站点。
+2. **播放列表没写 IV 时直接崩。**
+   同上，`"iv": null` 被读成 `"null"`，丢进 `hexToIv()` 就是 `NumberFormatException`，
+   整条通道失败。HLS 规范里「不写 IV 就用分片序号当 IV」是常态写法，这一条等于把
+   一大类源全挡在门外。现在 `iv` 不是字符串就按空处理，走序号推 IV 的老路。
+
+**四个测试（`app/src/androidTest/.../VidSaveE2ETest.kt`）**
+
+| 测试 | 守什么 |
+|---|---|
+| `windowSniffer_invisibleAndVisibleToDom` | 挂上去的 WebView 页面仍是 `visible`、`alpha=0`、`VISIBLE`、index 0、不吃焦点不吃触摸；满屏纯红的探测页一个像素都不许透出来（截图算红色占比） |
+| `pagePuller_realWebView_remuxesAndPassesValidate` | 端内自建 HTTP 服务，真 WebView 跑「页面 → 页面内 fetch → JS 桥 → AES-128 解密 → 落盘 → 重封装 → 三道校验」，滑动窗口两轮取满 3 片 |
+| `pagePuller_noIv_usesSequenceIv` | 只写 `METHOD=AES-128` 不写 IV 的播放列表，按序号推 IV 解得开，且和母片逐字节一致 |
+| `pagePuller_failure_cleansPartialTs` | 第 2 片 404 时必须返回 null、删掉写了一半的 `.ts`，私密目录不留残片 |
+| `vaultStore_realMediaHeaderRoundtrip` | 真 mp4 头能过 `playablePath`，注册/列表/删除整条闭环 |
+
+**本轮实测结果**（本机，2026-12-10）
+
+- L1 `testDebugUnitTest`：**72 / 72 通过**（7 个测试类，含 MockWebServer 与 Robolectric）
+- L2 `tools/test_js_e2e.py`：**37 / 37 通过**（真 Chromium，JS 直接从 Kotlin 源码抽）
+- L3 `connectedDebugAndroidTest`：**5 / 5 通过**（android-34 google_apis x86_64 无头模拟器）
+- L4 `tools/verify_release.py`：versionCode 42 / 2.4.5、`lib/` 只有 arm64-v8a + armeabi-v7a、
+  dex 里四个关键字符串都在、SHA-256 已核
+
+**仍然没验证的**：video.example.com / t.me / x.com 的实网请求。那需要代理和真实登录态，
+机器上过不去，只能等真机日志。
 

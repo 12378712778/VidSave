@@ -114,10 +114,18 @@ object PagePuller {
                 if (k != null) {
                     keyMethod = k.optString("method", "NONE").uppercase()
                     key = Base64.decode(k.optString("b64", ""), Base64.DEFAULT)
-                    val iv = k.optString("iv", "")
+                    // 同样的问题：没写 IV 时是 JSON null，optString 会给字符串 "null"，
+                    // 丢进 hexToIv 直接 NumberFormatException。没 IV 就走「按分片序号推 IV」。
+                    val ivRaw = k.opt("iv")
+                    val iv = if (ivRaw is String) ivRaw.trim() else ""
                     keyIv = if (iv.isBlank()) null else hexToIv(iv)
                 }
-                val initB64 = o.optString("init", "")
+                // 坑：JS 里没有 EXT-X-MAP 时传的是 `"init": null`，
+                // optString 会把它变成字符串 "null"，Base64 一解正好 3 个字节
+                // (9e e9 65)，直接糊在 .ts 开头，整条流就错位了。
+                // 只认真正的字符串。
+                val initRaw = o.opt("init")
+                val initB64 = if (initRaw is String) initRaw else ""
                 val diag = o.optJSONObject("diag")
                 val totalSeconds = diag?.optDouble("duration", 0.0) ?: 0.0
 
@@ -474,6 +482,18 @@ object PagePuller {
     return btoa(s);
   }
   function abs(u, base){ try { return new URL(u, base).href; } catch(e) { return u; } }
+  // 有些 CDN 的 m3u8 开头带 UTF-8 BOM（\uFEFF）或前导空白。
+  // 直接 indexOf('#EXTM3U') === 0 会把这种正常播放列表误判成「不是播放列表」。
+  function cleanM3u(s){
+    s = String(s == null ? '' : s);
+    var i = 0;
+    while (i < s.length) {
+      var c = s.charCodeAt(i);
+      if (c === 0xFEFF || c === 0x20 || c === 0x09 || c === 0x0A || c === 0x0D) { i++; continue; }
+      break;
+    }
+    return s.substring(i);
+  }
   function wait(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
   function getText(u){
     return fetch(u, {credentials:'include'}).then(function(r){
@@ -519,11 +539,21 @@ object PagePuller {
           variants.push({uri: abs(next, base), bw: m ? parseInt(m[1], 10) : 0});
         }
       } else if (l.indexOf('#EXT-X-KEY') === 0) {
-        if (key) throw new Error('播放列表里有多个密钥，暂不支持');
         var mm = /METHOD=([^,]+)/.exec(l);
         var mu = /URI="([^"]+)"/.exec(l);
         var mv = /IV=0x([0-9a-fA-F]+)/.exec(l);
-        key = {method: mm ? mm[1] : 'NONE', uri: mu ? mu[1] : null, iv: mv ? mv[1] : null};
+        var km = mm ? mm[1].replace(/\s+/g, '').toUpperCase() : 'NONE';
+        var ku = mu ? mu[1] : null;
+        var kv = mv ? mv[1] : null;
+        if (km === 'NONE' && !ku) {
+          // 纯 METHOD=NONE：还没设过真密钥就当没看见，已经设过也不覆盖
+        } else if (key === null) {
+          key = {method: km, uri: ku, iv: kv};
+        } else if (key.method === km && key.uri === ku && key.iv === kv) {
+          // 同一把密钥在同段里重复声明：幂等跳过
+        } else {
+          throw new Error('播放列表里有多个不同的密钥，暂不支持');
+        }
       } else if (l.indexOf('#EXT-X-MAP') === 0) {
         var mi = /URI="([^"]+)"/.exec(l);
         if (mi) init = mi[1];
@@ -580,7 +610,7 @@ object PagePuller {
       if (durSoFar >= 1500) return stop('累计时长到 25 分钟上限，按滑动窗口结束');
       return wait(4000).then(function(){
         return tryText(url, 2).then(function(g){
-          var body = g.text;
+          var body = cleanM3u(g.text);
           if (body.indexOf('#EXTM3U') !== 0) throw new Error('重新取到的不是播放列表');
           var q = parse(body, url);
           var fresh = [], j;
@@ -644,7 +674,7 @@ object PagePuller {
 
   function runOne(u){
     return tryText(u, 3).then(function(g){
-      var body = g.text;
+      var body = cleanM3u(g.text);
       if (body.indexOf('#EXTM3U') !== 0) throw new Error('拿到的不是播放列表');
       var p = parse(body, u);
       if (p.variants.length) {
@@ -652,7 +682,7 @@ object PagePuller {
         var v = p.variants[0];
         log('主列表有 ' + p.variants.length + ' 个 variant，选 BANDWIDTH=' + v.bw + ' 的那个');
         return tryText(v.uri, 2).then(function(g2){
-          var b2 = g2.text;
+          var b2 = cleanM3u(g2.text);
           if (b2.indexOf('#EXTM3U') !== 0) throw new Error('子播放列表不是 m3u8');
           var q = parse(b2, v.uri);
           if (!q.segs.length) throw new Error('子播放列表里没有分片');

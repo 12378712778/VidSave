@@ -15,6 +15,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.vidsave.app.databinding.ActivityHistoryBinding
 import com.vidsave.app.databinding.ItemHistoryBinding
 import com.vidsave.app.util.HistoryStore
+import com.vidsave.app.util.WindowSniffer
 import kotlinx.coroutines.launch
 
 /**
@@ -63,7 +64,16 @@ class HistoryActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 和 MainActivity 一样挂上宿主：用户在这一页点「下载 / 重下」时，
+        // 抓流用的 WebView 才有地方寄生（否则 WindowSniffer.host() 是 null，
+        // 页面把自己当 hidden，播放器不初始化）。
+        WindowSniffer.attach(this)
         reload()
+    }
+
+    override fun onPause() {
+        WindowSniffer.detach(this)
+        super.onPause()
     }
 
     private fun reload() {

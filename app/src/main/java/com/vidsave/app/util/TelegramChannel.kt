@@ -68,16 +68,22 @@ object TelegramChannel {
         channel: String,
         maxPosts: Int = 200,
         maxPages: Int = 15,
+        /**
+         * 频道预览站点的根地址。线上永远是 `https://t.me`；
+         * 留这个参数只是为了本地 `MockWebServer` 能真跑一遍翻页逻辑。
+         */
+        baseUrl: String = "https://t.me",
         onLog: (String) -> Unit
     ): List<Post> = withContext(Dispatchers.IO) {
         val out = LinkedHashMap<Long, Post>()
+        val root = baseUrl.trimEnd('/')
         var before: Long? = null
 
         for (page in 1..maxPages) {
             val url = if (before == null) {
-                "https://t.me/s/$channel"
+                "$root/s/$channel"
             } else {
-                "https://t.me/s/$channel?before=$before"
+                "$root/s/$channel?before=$before"
             }
             val html = fetch(url)
             if (html == null) {

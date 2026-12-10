@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+VidSave L2：真实 Chromium（Playwright）+ 双端口跨域 Mock HLS 服务器端到端验证。
+
+硬要求（AGENTS.md / 计划 4.1）：
+  * 本脚本**直接从 Kotlin 源码**里抽 `pullJs` / `GATE_JS` / `HOOK_JS` / `SCAN_JS` / `probeJs`，
+    不另写一份「长得像」的 JS。源码改了，这里跑的立刻就是新代码。
+  * 双端口：端口 A 是页面站（前置遮罩 / 播放器 / 同源接口），端口 B 是 CDN
+    （没有页面 Origin 直接 401 —— 复刻 video.example.com 那条 `not authorized` 的真实行为）。
+  * 分片母本是用 `av` 现编的真实 MPEG-TS，AES-128-CBC 用 `cryptography` 真加密。
+
+跑法：python tools/test_js_e2e.py
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAIN = os.path.join(ROOT, "app", "src", "main", "java", "com", "vidsave", "app")
+PAGE_PULLER = os.path.join(MAIN, "util", "PagePuller.kt")
+WEBVIEW_EXTRACTOR = os.path.join(MAIN, "util", "WebViewExtractor.kt")
+
+FAILED: list[str] = []
+PASSED: list[str] = []
+
+
+# --------------------------------------------------------------------------- 断言
+
+def check(cond: bool, name: str, detail: str = "") -> bool:
+    if cond:
+        PASSED.append(name)
+        print(f"  [PASS] {name}")
+        return True
+    FAILED.append(name if not detail else f"{name} -> {detail}")
+    print(f"  [FAIL] {name}" + (f" -> {detail}" if detail else ""))
+    return False
+
+
+# --------------------------------------------------------------------------- 从 Kotlin 抽真实 JS
+
+def read_src(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def triple_after(src: str, marker: str, occurrence: int = 0) -> str:
+    """取 marker 之后第一个 `return \"\"\" ... \"\"\"` 的内容。"""
+    idx = -1
+    for _ in range(occurrence + 1):
+        idx = src.index(marker, idx + 1)
+    start = src.index('return """', idx) + len('return """')
+    end = src.index('"""', start)
+    return src[start:end]
+
+
+def const_js(src: str, name: str) -> str:
+    m = re.search(r'const\s+val\s+' + name + r'\s*=\s*"""(.*?)"""', src, re.S)
+    if not m:
+        raise RuntimeError(f"源码里找不到 {name}")
+    return m.group(1)
+
+
+def load_scripts():
+    puller = read_src(PAGE_PULLER)
+    extractor = read_src(WEBVIEW_EXTRACTOR)
+
+    return {
+        "pull": triple_after(puller, "private fun pullJs(urls: List<String>): String"),
+        "gate": const_js(extractor, "GATE_JS"),
+        "hook": const_js(extractor, "HOOK_JS"),
+        "scan": const_js(extractor, "SCAN_JS"),
+        "probe": triple_after(extractor, "private fun probeJs(urls: List<String>): String"),
+    }
+
+
+def js_quote(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def fill_list(js: str, urls: list[str]) -> str:
+    """把源码里的 Kotlin 插值占位 `[$arr]` 换成真实 URL 数组。"""
+    arr = "[" + ",".join(js_quote(u) for u in urls) + "]"
+    if "[$arr]" not in js:
+        raise RuntimeError("JS 里没有找到 Kotlin 插值占位 [$arr]")
+    return js.replace("[$arr]", arr)
+
+
+# --------------------------------------------------------------------------- 真实 MPEG-TS 母本
+
+def make_ts(seconds: int = 5, fps: int = 25, width: int = 320, height: int = 240) -> bytes:
+    import av
+    import numpy as np
+
+    buf = io.BytesIO()
+    container = av.open(buf, mode="w", format="mpegts")
+    stream = container.add_stream("mpeg2video", rate=fps)
+    stream.width = width
+    stream.height = height
+    stream.pix_fmt = "yuv420p"
+    stream.bit_rate = 2_500_000
+
+    total = seconds * fps
+    for i in range(total):
+        img = np.zeros((height, width, 3), dtype=np.uint8)
+        # 画面内容每一帧都不一样，保证是真的「多帧」而不是重复帧
+        img[:, :, 0] = (i * 7) % 256
+        img[:, :, 1] = (i * 3 + 60) % 256
+        img[:, :, 2] = 90
+        img[40:120, ((i * 9) % max(1, width - 120)):((i * 9) % max(1, width - 120)) + 120, :] = 220
+        frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+        for pkt in stream.encode(frame):
+            container.mux(pkt)
+    for pkt in stream.encode():
+        container.mux(pkt)
+    container.close()
+    return buf.getvalue()
+
+
+def split_ts(ts: bytes, parts: int) -> list[bytes]:
+    """按 188 字节（MPEG-TS 包长）的整数倍切，保证每片仍是合法包的整数个。"""
+    pkt = 188
+    usable = len(ts) - (len(ts) % pkt)
+    chunk = (usable // parts) // pkt * pkt
+    out = []
+    pos = 0
+    for _ in range(parts - 1):
+        out.append(ts[pos:pos + chunk])
+        pos += chunk
+    out.append(ts[pos:])
+    return out
+
+
+# --------------------------------------------------------------------------- AES-128
+
+def aes128_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    pad = 16 - (len(data) % 16)
+    padded = data + bytes([pad]) * pad
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return enc.update(padded) + enc.finalize()
+
+
+# --------------------------------------------------------------------------- HTTP
+
+def send(handler: BaseHTTPRequestHandler, status: int, body, ctype="text/plain; charset=utf-8", extra=None):
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    for k, v in (extra or {}).items():
+        handler.send_header(k, v)
+    handler.end_headers()
+    try:
+        handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+class BaseMock:
+    def __init__(self, name: str):
+        self.name = name
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):  # noqa: N802
+                try:
+                    outer.router(self, urlparse(self.path))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def do_OPTIONS(self):  # noqa: N802
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "*"))
+                self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header("Access-Control-Allow-Headers", "*")
+                self.end_headers()
+
+            def log_message(self, fmt, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self.hits: dict[str, int] = {}
+        self.origins_seen: list[str | None] = []
+
+    def start(self):
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self):
+        try:
+            self.httpd.shutdown()
+        except Exception:
+            pass
+
+    def count(self, path: str) -> int:
+        return self.hits.get(path, 0)
+
+    def router(self, handler: BaseHTTPRequestHandler, url):
+        send(handler, 404, "not found")
+
+    def bump(self, path: str) -> int:
+        self.hits[path] = self.hits.get(path, 0) + 1
+        return self.hits[path]
+
+
+# --------------------------------------------------------------------------- 桥（页面里替代 @JavascriptInterface）
+
+BRIDGE_JS = r"""
+(function(){
+  var state = {
+    starts: [], segs: [], logs: [], errors: null,
+    doneCount: null, chunks: [], expect: null, count: 0, startInfo: null,
+    gatePassed: false
+  };
+  window.__vs = state;
+  function b64ToBytes(s){
+    var bin = atob(s), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  window.VS = {
+    start: function(j){
+      var o = JSON.parse(j);
+      state.starts.push(o);
+      state.startInfo = o;
+      state.count = o.count || 0;
+      state.expect = 0;
+      if (o.init) state.chunks.push(b64ToBytes(o.init));
+    },
+    seg: function(index, b64, seq, status){
+      if (state.expect !== null && seq !== state.expect) {
+        state.errors = '分片序号不连续：期望 ' + state.expect + ' 实际 ' + seq;
+        throw new Error(state.errors);
+      }
+      state.expect = seq + 1;
+      var bytes = b64ToBytes(b64);
+      state.segs.push({index: index, seq: seq, status: status, size: bytes.length});
+      state.chunks.push(bytes);
+    },
+    log: function(m){ state.logs.push(String(m)); },
+    total: function(n){ if (n > state.count) state.count = n; },
+    done: function(n){
+      state.doneCount = n;
+      state.doneAt = state.logs.slice();
+    },
+    fail: function(m){ state.errors = String(m); state.failedAt = state.logs.slice(); }
+  };
+})();
+"""
+
+
+def bytes_from_state(page) -> bytes:
+    """把页面里攒下来的 Uint8Array 列表拼成一段 bytes。"""
+    data = page.evaluate(
+        "() => { var out = []; for (var c of window.__vs.chunks) out.push(Array.from(c)); return out; }"
+    )
+    return b"".join(bytes(x) for x in data)
+
+
+def wait_settled(page, timeout=90_000):
+    page.wait_for_function(
+        "() => window.__vs && (window.__vs.doneCount !== null || window.__vs.errors !== null)",
+        timeout=timeout,
+    )
+
+
+# --------------------------------------------------------------------------- 场景
+
+def scenario_1(page, cdn, ts: bytes, parts: list[bytes], scripts):
+    """Master 多码率选最高 + BOM + 明文分片字节 100% 一致。"""
+    print("\n[场景 1] Master 多码率 + BOM 兼容 + 明文分片还原")
+    page.goto(cdn.page_origin + "/page/1", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+
+    js = fill_list(scripts["pull"], [f"{cdn.origin}/hls/s1/master.m3u8"])
+    page.evaluate(js)
+    wait_settled(page)
+
+    logs = page.evaluate("() => window.__vs.logs")
+    err = page.evaluate("() => window.__vs.errors")
+    check(err is None, "场景1 没有报错", str(err))
+    check(any("2 个 variant" in m and "2176000" in m for m in logs),
+          "场景1 选中最高码率 variant（BANDWIDTH=2176000）", " | ".join(logs[:6]))
+    check(any("主列表" in m for m in logs), "场景1 日志里标出这是主列表")
+
+    got = bytes_from_state(page)
+    check(got == ts, "场景1 分片还原字节与母本 100% 一致",
+          f"got={len(got)} expect={len(ts)}")
+    starts = page.evaluate("() => window.__vs.starts")
+    check(len(starts) == 1 and starts[0]["count"] == len(parts),
+          "场景1 桥收到的分片数正确", f"starts={starts}")
+    check(starts[0]["key"] is None, "场景1 明文播放列表不该上报密钥")
+
+
+def scenario_2(page, cdn, scripts):
+    """METHOD=NONE 与 AES-128 + EXT-X-MAP 组合，解密校验。"""
+    print("\n[场景 2] METHOD=NONE + AES-128 + EXT-X-MAP")
+    page.goto(cdn.page_origin + "/page/2", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s2/index.m3u8"]))
+    wait_settled(page)
+
+    err = page.evaluate("() => window.__vs.errors")
+    check(err is None, "场景2 没有报错（METHOD=NONE 不该顶掉后面的 AES-128）", str(err))
+
+    info = page.evaluate("() => window.__vs.startInfo")
+    check(info is not None, "场景2 桥收到了 start 元信息")
+    key = (info or {}).get("key") or {}
+    check(str(key.get("method", "")).upper() == "AES-128",
+          "场景2 密钥方式是 AES-128", str(key.get("method")))
+    check((key.get("iv") or "").lower() == cdn.key_iv_hex().lower(),
+          "场景2 IV 与播放列表一致", str(key.get("iv")))
+    check(bool(info.get("init")), "场景2 收到了 EXT-X-MAP 初始化段")
+
+    # 用页面报上来的密钥 + IV 真解一遍，验证「交给 Kotlin 的密文本身是对的」
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    k = base64.b64decode(key["b64"])
+    iv = bytes.fromhex(key["iv"])
+    chunks = page.evaluate(
+        "() => { var out = []; for (var c of window.__vs.chunks) out.push(Array.from(c)); return out; }"
+    )
+    raw = [bytes(c) for c in chunks]
+    init_bytes = raw[0]
+    check(init_bytes == cdn.s2_init, "场景2 初始化段字节一致")
+
+    plain_all = b""
+    for ct in raw[1:]:
+        dec = Cipher(algorithms.AES(k), modes.CBC(iv)).decryptor()
+        padded = dec.update(ct) + dec.finalize()
+        plain_all += padded[:-padded[-1]]
+
+    check(plain_all == cdn.s2_plain, "场景2 解密后与明文分片 100% 一致",
+          f"{len(plain_all)} vs {len(cdn.s2_plain)}")
+
+
+def scenario_3(page, cdn, ts, scripts):
+    """无 ENDLIST 滑动窗口：三轮追片 + 按 seq 去重 + 不提前结束。"""
+    print("\n[场景 3] 无 #EXT-X-ENDLIST 滑动窗口三轮追片")
+    cdn.s3_round = 0
+    page.goto(cdn.page_origin + "/page/3", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s3/index.m3u8"]))
+    wait_settled(page, timeout=120_000)
+
+    err = page.evaluate("() => window.__vs.errors")
+    logs = page.evaluate("() => window.__vs.logs")
+    segs = page.evaluate("() => window.__vs.segs")
+    done_count = page.evaluate("() => window.__vs.doneCount")
+    done_logs = page.evaluate("() => window.__vs.doneAt || []")
+
+    check(err is None, "场景3 没有报错", str(err))
+    check([s["seq"] for s in segs] == [0, 1, 2, 3, 4],
+          "场景3 按 seq 去重、顺序正确（0,1,2,3,4）", str([s["seq"] for s in segs]))
+    check(sum(1 for m in logs if "滑动窗口新增" in m) == 2,
+          "场景3 两轮都有新分片（日志 2 次「滑动窗口新增」）",
+          str([m for m in logs if "滑动窗口新增" in m]))
+    check(any("没有 #EXT-X-ENDLIST" in m for m in logs), "场景3 识别出滑动窗口")
+    check(done_count is not None, "场景3 最终 done 了")
+    check(any("出现 #EXT-X-ENDLIST" in m for m in done_logs),
+          "场景3 是取到 ENDLIST 才结束的，没有提前收工", str(done_logs[-3:]))
+    check(cdn.count("/hls/s3/index.m3u8") >= 3,
+          "场景3 播放列表被重新取了至少 3 轮",
+          str(cdn.count("/hls/s3/index.m3u8")))
+
+    got = bytes_from_state(page)
+    check(got == ts, "场景3 五片拼回去等于母本", f"{len(got)} vs {len(ts)}")
+
+
+def scenario_4a(page, cdn, scripts):
+    """滑动窗口里序号跳段 → 必须报「分片序号不连续」。"""
+    print("\n[场景 4a] 序号跳段必须失败")
+    cdn.s4a_round = 0
+    page.goto(cdn.page_origin + "/page/4a", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s4a/index.m3u8"]))
+    wait_settled(page, timeout=120_000)
+
+    err = page.evaluate("() => window.__vs.errors") or ""
+    check("分片序号不连续" in err, "场景4a 序号跳段被抓住", err)
+    check("期望 2" in err and "实际 10" in err, "场景4a 报错里写清期望/实际", err)
+
+
+def scenario_4b(page, cdn, scripts):
+    """播放列表 401 → 必须失败，不能空转。"""
+    print("\n[场景 4b] 401 未授权必须失败")
+    page.goto(cdn.page_origin + "/page/4b", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s4b/index.m3u8"]))
+    wait_settled(page, timeout=120_000)
+
+    err = page.evaluate("() => window.__vs.errors") or ""
+    check("HTTP 401" in err, "场景4b 401 被报出来", err)
+    check(page.evaluate("() => window.__vs.segs.length") == 0, "场景4b 一个分片都没写")
+
+
+def scenario_4c(page, cdn, scripts):
+    """200 但返回 HTML 拦截页 → 必须失败。"""
+    print("\n[场景 4c] 非 #EXTM3U 拦截页必须失败")
+    page.goto(cdn.page_origin + "/page/4c", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s4c/index.m3u8"]))
+    wait_settled(page, timeout=60_000)
+
+    err = page.evaluate("() => window.__vs.errors") or ""
+    check("不是播放列表" in err, "场景4c 拦截页被识破", err)
+
+
+def scenario_5(page, cdn, scripts):
+    """GATE_JS 点掉前置遮罩 + HOOK_JS 抓到无后缀播放列表 + probeJs + SCAN_JS。"""
+    print("\n[场景 5] 前置遮罩 / fetch 钩子 / 页面内探测 / DOM 扫描")
+    # 模拟 onPageStarted 的最早期注入
+    page.add_init_script(scripts["hook"])
+    page.goto(cdn.page_origin + "/page/5", wait_until="load")
+
+    gate_result = page.evaluate(scripts["gate"])
+    check(str(gate_result).startswith("clicked:"), "场景5 GATE_JS 点中了前置遮罩", str(gate_result))
+    page.wait_for_function("() => window.__gatePassed === true", timeout=10_000)
+    check(True, "场景5 点完门之后页面的回调真的跑了（遮罩消失）")
+
+    page.wait_for_function("() => (window.__vsPl || []).length > 0", timeout=15_000)
+    hooked = page.evaluate("() => window.__vsPl")
+    check(any("api/playlist" in h["u"] for h in hooked),
+          "场景5 HOOK_JS 抓到没有 .m3u8 后缀的播放列表", str([h["u"] for h in hooked]))
+    check(any(h["b"].startswith("#EXTM3U") for h in hooked),
+          "场景5 钩子保存的是播放列表正文")
+
+    probe_url = f"{cdn.origin}/hls/s5/index.m3u8"
+    page.evaluate(fill_list(scripts["probe"], [probe_url]))
+    page.wait_for_function("() => (window.__vsProbeOk || []).length > 0", timeout=15_000)
+    check(probe_url in page.evaluate("() => window.__vsProbeOk"),
+          "场景5 probeJs 用页面身份跨域拿到了播放列表")
+
+    scan = page.evaluate(scripts["scan"])
+    import json
+
+    data = json.loads(scan)
+    check(data["v"] >= 1, "场景5 SCAN_JS 数到了 video 元素", str(data["v"]))
+    check(any("hls/s5/seg0.ts" in u for u in data["u"]),
+          "场景5 SCAN_JS 从 DOM 里拿到了视频地址", str(data["u"][:4]))
+    check(any(probe_url in k for k in data["k"]),
+          "场景5 SCAN_JS 带回了页面内探测成功的播放列表", str(data["k"]))
+    check(data["t"].startswith("VidSave E2E"), "场景5 标题读对了", data["t"])
+    check(data["n"] >= 1, "场景5 钩子请求计数 > 0", str(data["n"]))
+
+
+# --------------------------------------------------------------------------- 路由
+
+PAGE_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>VidSave E2E {tag}</title></head>
+<body><div id="app">page {tag}</div></body></html>
+"""
+
+PAGE5_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>VidSave E2E gate</title></head>
+<body>
+  <div id="gate" style="position:fixed;inset:0;background:#000;color:#fff;z-index:99">
+    <button id="ok">确认继续，进入本站</button>
+  </div>
+  <video id="v" src="__SEG__" muted preload="none"></video>
+  <script>
+    document.getElementById('ok').addEventListener('click', function(){
+      document.getElementById('gate').style.display = 'none';
+      window.__gatePassed = true;
+      // 播放器要的是一份「没有 .m3u8 后缀」的播放列表
+      fetch('/api/playlist', {credentials: 'include'}).then(function(r){ return r.text(); });
+    });
+  </script>
+</body></html>
+"""
+
+
+class Cdn(BaseMock):
+    def __init__(self):
+        super().__init__("cdn")
+        self.page_origin = ""
+        self.ts = b""
+        self.s1_low = b""
+        self.s1_high = b""
+        self.s2_init = b""
+        self.s2_plain = b""
+        self.s2_key = bytes(range(16))
+        self.s2_iv = bytes.fromhex("0123456789abcdef0123456789abcdef")
+        self.s2_segs: list[bytes] = []
+        self.s3_segs: list[bytes] = []
+        self.s3_round = 0
+        self.s4a_round = 0
+
+    def key_iv_hex(self) -> str:
+        return self.s2_iv.hex()
+
+    # -- 响应封装 ---------------------------------------------------------
+    def cors_headers(self, handler):
+        origin = handler.headers.get("Origin")
+        self.origins_seen.append(origin)
+        return {
+            "Access-Control-Allow-Origin": origin or "",
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
+
+    def serve_media(self, handler, path, body, ctype="video/mp2t"):
+        """CDN 行为：没有页面 Origin 一律 401 not authorized。"""
+        origin = handler.headers.get("Origin")
+        if not origin:
+            self.origins_seen.append(None)
+            send(handler, 401, "not authorized")
+            return
+        send(handler, 200, body, ctype, self.cors_headers(handler))
+
+    def router(self, handler, url):
+        path = url.path
+        self.bump(path)
+
+        # ---------- 场景 1：主列表（带 BOM）+ 两个码率
+        if path == "/hls/s1/master.m3u8":
+            body = (
+                "\ufeff#EXTM3U\n"
+                "#EXT-X-VERSION:3\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n"
+                "low/index.m3u8\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=2176000,RESOLUTION=1280x720\n"
+                "high/index.m3u8\n"
+            )
+            self.serve_media(handler, path, body, "application/vnd.apple.mpegurl")
+            return
+        if path == "/hls/s1/low/index.m3u8":
+            body = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+            self.serve_media(handler, path, body, "application/vnd.apple.mpegurl")
+            return
+        if path == "/hls/s1/low/seg0.ts":
+            self.serve_media(handler, path, self.s1_low)
+            return
+        if path == "/hls/s1/high/index.m3u8":
+            body = (
+                "\ufeff#EXTM3U\n"
+                "#EXT-X-VERSION:3\n"
+                "#EXT-X-TARGETDURATION:3\n"
+                "#EXT-X-MEDIA-SEQUENCE:0\n"
+                "#EXTINF:3.0,\nseg0.ts\n"
+                "#EXTINF:2.0,\nseg1.ts\n"
+                "#EXT-X-ENDLIST\n"
+            )
+            self.serve_media(handler, path, body, "application/vnd.apple.mpegurl")
+            return
+        if path == "/hls/s1/high/seg0.ts":
+            self.serve_media(handler, path, self.s1_high[: len(self.s1_high) // 2])
+            return
+        if path == "/hls/s1/high/seg1.ts":
+            self.serve_media(handler, path, self.s1_high[len(self.s1_high) // 2:])
+            return
+
+        # ---------- 场景 2：METHOD=NONE + AES-128 + EXT-X-MAP
+        if path == "/hls/s2/index.m3u8":
+            body = (
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:6\n"
+                "#EXT-X-TARGETDURATION:4\n"
+                "#EXT-X-MEDIA-SEQUENCE:0\n"
+                "#EXT-X-KEY:METHOD=NONE\n"
+                '#EXT-X-MAP:URI="init.mp4"\n'
+                '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x' + self.key_iv_hex() + "\n"
+                "#EXTINF:4.0,\nseg0.ts\n"
+                "#EXTINF:4.0,\nseg1.ts\n"
+                "#EXT-X-ENDLIST\n"
+            )
+            self.serve_media(handler, path, body, "application/vnd.apple.mpegurl")
+            return
+        if path == "/hls/s2/key.bin":
+            self.serve_media(handler, path, self.s2_key, "application/octet-stream")
+            return
+        if path == "/hls/s2/init.mp4":
+            self.serve_media(handler, path, self.s2_init, "video/mp4")
+            return
+        if path == "/hls/s2/seg0.ts":
+            self.serve_media(handler, path, aae(self.s2_key, self.s2_iv, self.s2_segs[0]))
+            return
+        if path == "/hls/s2/seg1.ts":
+            self.serve_media(handler, path, aae(self.s2_key, self.s2_iv, self.s2_segs[1]))
+            return
+
+        # ---------- 场景 3：无 ENDLIST 的滑动窗口
+        if path == "/hls/s3/index.m3u8":
+            self.s3_round += 1
+            r = self.s3_round
+            if r <= 1:
+                seq, n, end = 0, 2, False
+            elif r == 2:
+                seq, n, end = 1, 3, False
+            else:
+                seq, n, end = 3, 2, True
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4",
+                     f"#EXT-X-MEDIA-SEQUENCE:{seq}"]
+            for i in range(n):
+                lines.append("#EXTINF:4.0,")
+                lines.append(f"seg{seq + i}.ts")
+            if end:
+                lines.append("#EXT-X-ENDLIST")
+            self.serve_media(handler, path, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+            return
+        if path.startswith("/hls/s3/seg") and path.endswith(".ts"):
+            idx = int(re.search(r"seg(\d+)\.ts", path).group(1))
+            if idx < len(self.s3_segs):
+                self.serve_media(handler, path, self.s3_segs[idx])
+            else:
+                send(handler, 404, "no such seg")
+            return
+
+        # ---------- 场景 4a：第二轮序号直接跳到 10
+        if path == "/hls/s4a/index.m3u8":
+            self.s4a_round += 1
+            if self.s4a_round <= 1:
+                lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:0",
+                         "#EXTINF:4.0,", "seg0.ts", "#EXTINF:4.0,", "seg1.ts"]
+            else:
+                lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:10",
+                         "#EXTINF:4.0,", "seg10.ts", "#EXTINF:4.0,", "seg11.ts"]
+            self.serve_media(handler, path, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+            return
+        if path.startswith("/hls/s4a/seg") and path.endswith(".ts"):
+            self.serve_media(handler, path, self.s3_segs[0])
+            return
+
+        # ---------- 场景 4b：永远 401（带 CORS 头，页面才读得到状态码）
+        if path == "/hls/s4b/index.m3u8":
+            self.origins_seen.append(handler.headers.get("Origin"))
+            send(handler, 401, "not authorized", "text/plain", self.cors_headers(handler))
+            return
+
+        # ---------- 场景 4c：200 但返回 HTML 拦截页
+        if path == "/hls/s4c/index.m3u8":
+            send(handler, 200, "<html><body>Just a moment... Cloudflare</body></html>",
+                 "text/html", self.cors_headers(handler))
+            return
+
+        # ---------- 场景 5：probeJs 用的播放列表
+        if path == "/hls/s5/index.m3u8":
+            self.serve_media(handler, path, "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n",
+                             "application/vnd.apple.mpegurl")
+            return
+        if path == "/hls/s5/seg0.ts":
+            self.serve_media(handler, path, self.ts[:1880])
+            return
+
+        send(handler, 404, "not found")
+
+
+def aae(key, iv, data):
+    return aes128_encrypt(key, iv, data)
+
+
+class Pages(BaseMock):
+    """页面站：前置遮罩页面 + 同源接口。"""
+
+    def __init__(self):
+        super().__init__("pages")
+        self.cdn: Cdn | None = None
+
+    def router(self, handler, url):
+        path = url.path
+        self.bump(path)
+
+        if path.startswith("/page/5"):
+            body = PAGE5_HTML.replace("__SEG__", self.cdn.origin + "/hls/s5/seg0.ts") if self.cdn else PAGE5_HTML
+            send(handler, 200, body, "text/html; charset=utf-8")
+            return
+        if path.startswith("/page/"):
+            tag = path.rsplit("/", 1)[-1]
+            send(handler, 200, PAGE_HTML.format(tag=tag), "text/html; charset=utf-8")
+            return
+        if path == "/api/playlist":
+            # 故意没有 .m3u8 后缀，content-type 也只是 text/plain
+            send(handler, 200, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+                 "text/plain; charset=utf-8")
+            return
+        send(handler, 404, "not found")
+
+
+# --------------------------------------------------------------------------- main
+
+def main() -> int:
+    print("=" * 72)
+    print("VidSave L2 · 真实 Chromium + 双端口跨域 Mock HLS 端到端验证")
+    print("=" * 72)
+
+    scripts = load_scripts()
+    print(f"已从 Kotlin 源码抽出真实 JS：pullJs {len(scripts['pull'])} 字符 / "
+          f"GATE_JS {len(scripts['gate'])} / HOOK_JS {len(scripts['hook'])} / "
+          f"SCAN_JS {len(scripts['scan'])} / probeJs {len(scripts['probe'])}")
+
+    print("正在用 av 现编真实 MPEG-TS 母本…")
+    ts = make_ts(seconds=5, fps=25, width=320, height=240)
+    parts = split_ts(ts, 2)
+    print(f"母本 {len(ts) / 1024:.1f} KB，2 个分片")
+
+    cdn = Cdn()
+    pages = Pages()
+    cdn.start()
+    pages.start()
+    pages.cdn = cdn
+
+    cdn.ts = ts
+    # 场景 1：low 码率给一份「明显不对」的字节；high 是真实母本
+    cdn.s1_low = bytes(188 * 40)
+    cdn.s1_high = ts
+    # 场景 2：init + 两段明文（真加密下发）
+    s2_parts = split_ts(ts, 3)
+    cdn.s2_init = s2_parts[0]
+    cdn.s2_segs = [s2_parts[1], s2_parts[2]]
+    cdn.s2_plain = s2_parts[1] + s2_parts[2]
+    # 场景 3：5 片
+    cdn.s3_segs = split_ts(ts, 5)
+
+    cdn.page_origin = pages.origin
+
+    print(f"页面站 {pages.origin} / CDN {cdn.origin}（无 Origin 一律 401）")
+
+    # 先用非浏览器身份敲一下 CDN：必须 401，证明「它只认页面来的请求」这条前提成立
+    import urllib.error
+    import urllib.request
+
+    try:
+        urllib.request.urlopen(cdn.origin + "/hls/s1/master.m3u8", timeout=5)
+        check(False, "CDN 对外部请求必须 401", "竟然 200 了")
+    except urllib.error.HTTPError as e:
+        check(e.code == 401, "CDN 对外部请求返回 401 not authorized", str(e.code))
+    except Exception as e:  # noqa: BLE001
+        check(False, "CDN 对外部请求必须 401", repr(e))
+
+    from playwright.sync_api import sync_playwright
+
+    ok = True
+    with sync_playwright() as p:
+        browser = None
+        last_err = None
+        for kwargs in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+            try:
+                browser = p.chromium.launch(headless=True, args=["--no-sandbox"], **kwargs)
+                print(f"Chromium 启动方式：{kwargs or '内置'}")
+                break
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+        if browser is None:
+            print(f"无法启动浏览器：{last_err}")
+            return 2
+
+        ctx = browser.new_context()
+        page = ctx.new_page()
+
+        try:
+            scenario_1(page, cdn, ts, parts, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_2(page, cdn, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_3(page, cdn, ts, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_4a(page, cdn, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_4b(page, cdn, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_4c(page, cdn, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_5(page, cdn, scripts)
+            page.close()
+        finally:
+            ctx.close()
+            browser.close()
+
+    pages.stop()
+    cdn.stop()
+
+    print("\n" + "=" * 72)
+    print(f"通过 {len(PASSED)} 项，失败 {len(FAILED)} 项")
+    if FAILED:
+        for f in FAILED:
+            print(f"  · {f}")
+        print("L2 结果：FAIL")
+        ok = False
+    else:
+        print("L2 结果：PASS")
+    print("=" * 72)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
