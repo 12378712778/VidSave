@@ -66,10 +66,10 @@ class PageSnifferTest {
         )
 
         val snap = PageSniffer.fetch(context, server.url("/v/abc").toString())
-        assertNotNull("应该嗅到地址：${snap.note}", snap.hit)
-        assertEquals("https://cdn.example.com/hls/v1/index.m3u8", snap.hit!!.url)
-        assertEquals("片子", snap.hit!!.title)
-        assertEquals(server.url("/v/abc").toString(), snap.hit!!.referer)
+        val hit = requireNotNull(snap.hit) { "应该嗅到地址：${snap.note}" }
+        assertEquals("https://cdn.example.com/hls/v1/index.m3u8", hit.url)
+        assertEquals("片子", hit.title)
+        assertEquals(server.url("/v/abc").toString(), hit.referer)
     }
 
     @Test

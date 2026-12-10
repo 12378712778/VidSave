@@ -134,9 +134,42 @@ class PagePullerBridgeTest {
         }
         bridge.done(plains.size)
 
-        assertTrue("不应有错误：${bridge.error}", bridge.error == null)
+        assertTrue("应该没有错误：${bridge.error}", bridge.error == null)
         val expected = plains.reduce { a, b -> a + b }
         assertTrue(expected.contentEquals(out.readBytes()))
+        out.delete()
+    }
+
+    @Test
+    fun bridge_ignoresJsonNullInitAndNullIv() {
+        val out = tmpFile()
+        val bridge = PagePuller.Bridge(out, {}, { _, _ -> })
+
+        val plains = listOf(payload(14, 1500), payload(15, 1500))
+        // 复现 pullJs() 真实传参：无 EXT-X-MAP 且无 IV 时传 JSON null
+        val info = JSONObject().apply {
+            put("count", plains.size)
+            put("init", JSONObject.NULL)
+            put(
+                "key",
+                JSONObject().apply {
+                    put("method", "AES-128")
+                    put("b64", b64(keyBytes))
+                    put("iv", JSONObject.NULL)
+                }
+            )
+            put("diag", diag(plains.size, 12.0))
+        }
+        bridge.start(info.toString())
+
+        plains.forEachIndexed { i, plain ->
+            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200)
+        }
+        bridge.done(plains.size)
+
+        assertTrue("JSON null 不应引发 NumberFormatException：${bridge.error}", bridge.error == null)
+        val expected = plains.reduce { a, b -> a + b }
+        assertTrue("无 init 时不能写进 \"null\" 解出的 9e e9 65 垃圾头", expected.contentEquals(out.readBytes()))
         out.delete()
     }
 
