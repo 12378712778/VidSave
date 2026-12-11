@@ -46,7 +46,7 @@ def ok(cond: bool, msg: str, detail: str = ""):
 
 
 def main() -> int:
-    want = sys.argv[1] if len(sys.argv) > 1 else "2.4.6"
+    want = sys.argv[1] if len(sys.argv) > 1 else "3.0.0"
     print("=" * 72)
     print(f"VidSave L4 · 正式包二进制核验（期望 {want}）")
     print("=" * 72)
@@ -62,7 +62,7 @@ def main() -> int:
     code = int(el["versionCode"])
     name = str(el["versionName"])
     print(f"  output-metadata: versionCode={code} versionName={name}")
-    ok(code == 43, "versionCode == 43", str(code))
+    ok(code == 44, "versionCode == 44", str(code))
     ok(name == want, f"versionName == {want}", name)
 
     # ---------- 2. ABI

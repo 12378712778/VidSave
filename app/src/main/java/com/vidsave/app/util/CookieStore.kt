@@ -189,6 +189,53 @@ object CookieStore {
         return result
     }
 
+    data class XAuth(
+        val authToken: String,
+        val ct0: String,
+        val cookieHeader: String
+    )
+
+    @Volatile
+    private var cachedXAuthKey: String? = null
+    @Volatile
+    private var cachedXAuthVal: XAuth? = null
+
+    /** 从 cookies.txt 读取 X 登录态（auth_token + ct0），按文件时间戳缓存 */
+    fun readXAuth(context: Context): XAuth? {
+        val f = file(context)
+        if (!f.isFile) return null
+        val len = f.length()
+        if (len == 0L) return null
+        val key = "${f.absolutePath}|${f.lastModified()}|$len"
+        if (cachedXAuthKey == key) return cachedXAuthVal
+
+        val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
+        var authToken: String? = null
+        var ct0: String? = null
+        val pairs = LinkedHashMap<String, String>()
+        for (line in lines) {
+            if (line.isBlank() || line.startsWith("#")) continue
+            val cols = line.split('	')
+            if (cols.size < 7) continue
+            val domain = cols[0].lowercase(Locale.ROOT)
+            if (!domain.contains("x.com") && !domain.contains("twitter.com")) continue
+            val name = cols[5].trim()
+            val value = cols[6].trim()
+            if (name.isEmpty() || value.isEmpty()) continue
+            pairs[name] = value
+            if (name == "auth_token") authToken = value
+            if (name == "ct0") ct0 = value
+        }
+        val res = if (!authToken.isNullOrBlank() && !ct0.isNullOrBlank()) {
+            XAuth(authToken, ct0, pairs.entries.joinToString("; ") { "${it.key}=${it.value}" })
+        } else {
+            null
+        }
+        cachedXAuthKey = key
+        cachedXAuthVal = res
+        return res
+    }
+
     /** 给 WebView 用的：X 相关的 cookie 导出地址 */
     val X_URLS = listOf(
         "https://x.com",

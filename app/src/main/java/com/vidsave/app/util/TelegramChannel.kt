@@ -152,40 +152,12 @@ object TelegramChannel {
         return out
     }
 
-    private fun fetch(url: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 20_000
-                readTimeout = 20_000
-                setRequestProperty("User-Agent", UA)
-                setRequestProperty("Accept", "text/html,*/*;q=0.8")
-                setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                Log.w(TAG, "tg preview HTTP $code for $url")
-                return null
-            }
-            val maxBytes = 4 * 1024 * 1024
-            val baos = ByteArrayOutputStream(128 * 1024)
-            val buf = ByteArray(32 * 1024)
-            conn.inputStream.use { ins ->
-                var total = 0
-                while (total < maxBytes) {
-                    val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
-                    if (n <= 0) break
-                    baos.write(buf, 0, n)
-                    total += n
-                }
-            }
-            baos.toString(Charsets.UTF_8.name())
-        } catch (t: Throwable) {
-            Log.w(TAG, "tg preview fetch failed", t)
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
+    private fun fetch(url: String): String? =
+        NetClient.getText(
+            url = url,
+            connectMs = 20_000L,
+            readMs = 20_000L,
+            maxBytes = 4 * 1024 * 1024,
+            accept = "text/html,*/*;q=0.8"
+        )
 }

@@ -3,29 +3,25 @@ package com.vidsave.app.util
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.floor
 
 /**
- * X（Twitter）与 Telegram 的纯 Kotlin 原生直连快通道。
+ * X（Twitter）与 Telegram 的纯 Kotlin 原生直连快通道（基于 [NetClient] HTTP/2 连接池）。
  *
  * 为什么快：
  * - 常规路径每次下载都要拉起 Android 内的 Python + yt-dlp，冷启动和初始化就要 2.5~5 秒；
- * - 公开的 Telegram 单帖和 X 视频推文只需一次轻量级 HTTP 请求（约 150~350ms）即可拿到
- *   最高码率 MP4 直链（复用 [VideoJson.extract]），随后直接交给 DownloadService 的 4~6 路 Range 并发下载器；
- * - 若遇到需要登录态/18+ 限制/多视频/超大附件等情况，返回 null，无缝回落到 yt-dlp。
+ * - 公开的 Telegram 单帖和 X 视频推文只需一次轻量级 HTTP/2 请求（约 150~300ms）即可拿到
+ *   最高码率 MP4 直链（复用 [VideoJson.extract]），随后直接交给 [DirectDownloader] 的 4~6 路并发下载器；
+ * - 若遇到 18+/受限推文且本地已导入 X 登录态，自动尝试带认证头的 X 接口；仍不可直连则无缝回落 yt-dlp。
  */
 object FastExtractors {
 
     private const val TAG = "VidSave"
-    private const val UA =
-        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private const val X_WEB_BEARER =
+        "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 
     private val TG_POST_RE = Regex("""^/(?:s/)?([A-Za-z0-9_]{3,40})/(\d+)/?$""")
     private val X_STATUS_RE = Regex("""/(?:[^/]+|i|i/web)/status(?:es)?/(\d+)""", RegexOption.IGNORE_CASE)
@@ -110,7 +106,7 @@ object FastExtractors {
         val (channel, postId) = parseTelegramPost(rawUrl) ?: return null
         val root = (baseUrlOverride ?: "https://t.me").trimEnd('/')
         val embedUrl = "$root/$channel/$postId?embed=1&single=1"
-        val html = httpGetText(embedUrl, connectMs = 8_000, readMs = 10_000, maxBytes = 512 * 1024)
+        val html = NetClient.getText(embedUrl, connectMs = 8_000L, readMs = 10_000L, maxBytes = 512 * 1024)
             ?: return null
 
         val rawSrc = VIDEO_SRC_RE.find(html)?.groupValues?.get(1) ?: return null
@@ -133,52 +129,86 @@ object FastExtractors {
     }
 
     /**
-     * X / Twitter 公开推文直连快通道：通过第一方 `cdn.syndication.twimg.com` 获取最高码率 MP4。
-     * 复用项目现有的 [VideoJson.extract]；遇到 18+/受保护/多视频推文返回 null，交回 yt-dlp + cookies.txt。
-     * @param baseUrlOverride 仅用于本地 MockWebServer 单测
+     * X / Twitter 推文直连快通道：
+     * 1. 先走第一方 `cdn.syndication.twimg.com`（复用 [VideoJson.extract]），公开推文 150~300ms 命中；
+     * 2. 若未命中（如 18+/受保护推文）且已提供 [xAuth]，尝试带认证头的 X 接口；
+     * 3. 仍未命中或多视频推文返回 null，交回 yt-dlp + cookies.txt。
      */
-    fun extractXPost(rawUrl: String, baseUrlOverride: String? = null): FastMedia? {
+    fun extractXPost(
+        rawUrl: String,
+        baseUrlOverride: String? = null,
+        xAuth: CookieStore.XAuth? = null
+    ): FastMedia? {
         val tweetId = parseXStatusId(rawUrl) ?: return null
         val token = syndicationToken(tweetId)
         val root = (baseUrlOverride ?: "https://cdn.syndication.twimg.com").trimEnd('/')
         val apiUrl = "$root/tweet-result?id=$tweetId&lang=en&token=$token"
-        val body = httpGetText(
+        val body = NetClient.getText(
             apiUrl,
-            connectMs = 6_000,
-            readMs = 8_000,
+            connectMs = 6_000L,
+            readMs = 8_000L,
             maxBytes = 512 * 1024,
             accept = "application/json,*/*;q=0.8"
-        ) ?: return null
+        )
+        if (body != null) {
+            parseXResponse(tweetId, body)?.let { return it }
+            // 若是多视频推文直接交给 yt-dlp，不再二次请求
+            if (VideoJson.extract(body).size > 1) return null
+        }
 
-        return runCatching {
-            val json = JSONObject(body)
-            val hits = VideoJson.extract(body)
-            val bestMp4: String = when {
-                hits.size > 1 -> return@runCatching null // 多视频推文交给 yt-dlp 按原策略处理
-                hits.size == 1 -> hits[0].url
-                else -> bestMp4FromTopVideo(json) ?: return@runCatching null
-            }
-
-            val user = json.optJSONObject("user")?.optString("screen_name").orEmpty()
-            val text = json.optString("text", "")
-                .let { TCO_RE.replace(it, "") }
-                .replace(WS_RE, " ")
-                .trim()
-                .take(45)
-
-            val title = buildString {
-                if (user.isNotBlank()) append(user).append('_')
-                if (text.isNotBlank()) append(text) else append("x_").append(tweetId)
-            }
-            FastMedia(
-                mediaUrl = bestMp4,
-                title = title,
-                referer = "https://x.com/"
+        // 公开通道未命中且有登录态：尝试带认证头的 X 接口（18+ / 受限内容）
+        if (xAuth != null && baseUrlOverride == null) {
+            val authUrl = "https://api.x.com/1.1/statuses/show.json?id=$tweetId&tweet_mode=extended&include_entities=true"
+            val authBody = NetClient.getText(
+                authUrl,
+                connectMs = 6_000L,
+                readMs = 8_000L,
+                maxBytes = 512 * 1024,
+                accept = "application/json,*/*;q=0.8",
+                referer = "https://x.com/",
+                cookie = xAuth.cookieHeader,
+                extraHeaders = mapOf(
+                    "Authorization" to X_WEB_BEARER,
+                    "x-csrf-token" to xAuth.ct0,
+                    "x-twitter-auth-type" to "OAuth2Session",
+                    "x-twitter-active-user" to "yes"
+                )
             )
-        }.onFailure {
-            Log.d(TAG, "X fast extract skipped for $tweetId: ${it.message}")
-        }.getOrNull()
+            if (authBody != null) {
+                parseXResponse(tweetId, authBody)?.let { return it }
+            }
+        }
+        return null
     }
+
+    private fun parseXResponse(tweetId: String, body: String): FastMedia? = runCatching {
+        val json = JSONObject(body)
+        val hits = VideoJson.extract(body)
+        val bestMp4: String = when {
+            hits.size > 1 -> return@runCatching null
+            hits.size == 1 -> hits[0].url
+            else -> bestMp4FromTopVideo(json) ?: return@runCatching null
+        }
+
+        val user = json.optJSONObject("user")?.optString("screen_name").orEmpty()
+        val rawText = json.optString("text", "").ifBlank { json.optString("full_text", "") }
+        val text = TCO_RE.replace(rawText, "")
+            .replace(WS_RE, " ")
+            .trim()
+            .take(45)
+
+        val title = buildString {
+            if (user.isNotBlank()) append(user).append('_')
+            if (text.isNotBlank()) append(text) else append("x_").append(tweetId)
+        }
+        FastMedia(
+            mediaUrl = bestMp4,
+            title = title,
+            referer = "https://x.com/"
+        )
+    }.onFailure {
+        Log.d(TAG, "X fast extract skipped for $tweetId: ${it.message}")
+    }.getOrNull()
 
     /** 兜底：部分 syndication 响应直接带顶层 video.variants（不含 video_info 键） */
     private fun bestMp4FromTopVideo(json: JSONObject): String? {
@@ -207,41 +237,4 @@ object FastExtractors {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
-
-    private fun httpGetText(
-        url: String,
-        connectMs: Int,
-        readMs: Int,
-        maxBytes: Int,
-        accept: String = "text/html,*/*;q=0.8"
-    ): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = connectMs
-                readTimeout = readMs
-                setRequestProperty("User-Agent", UA)
-                setRequestProperty("Accept", accept)
-                setRequestProperty("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8")
-            }
-            if (conn.responseCode !in 200..299) return null
-            val baos = ByteArrayOutputStream(16 * 1024)
-            val buf = ByteArray(16 * 1024)
-            conn.inputStream.use { ins ->
-                var total = 0
-                while (total < maxBytes) {
-                    val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
-                    if (n <= 0) break
-                    baos.write(buf, 0, n)
-                    total += n
-                }
-            }
-            baos.toString(Charsets.UTF_8.name())
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
 }

@@ -13,7 +13,9 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.vidsave.app.util.CookieStore
+import com.vidsave.app.util.DirectDownloader
 import com.vidsave.app.util.FastExtractors
+import com.vidsave.app.util.NetClient
 import com.vidsave.app.util.FfmpegCheck
 import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
@@ -684,7 +686,7 @@ class DownloadService : Service() {
         onLine: (Float, Long, String?) -> Unit
     ): File? {
         val url = task.url
-        val resolved = when {
+        val resolved: FastExtractors.FastMedia = when {
             !task.directUrl.isNullOrBlank() -> {
                 stage("TG 频道直连快通道")
                 FastExtractors.FastMedia(
@@ -707,7 +709,8 @@ class DownloadService : Service() {
             }
             FastExtractors.parseXStatusId(url) != null -> {
                 stage("X 直连快通道解析")
-                FastExtractors.extractXPost(url)
+                val xAuth = if (task.useCookies) CookieStore.readXAuth(applicationContext) else null
+                FastExtractors.extractXPost(url, xAuth = xAuth)
             }
             else -> null
         } ?: return null
@@ -993,110 +996,6 @@ class DownloadService : Service() {
      * 这类站的 CDN 在没有有效 Referer/Cookie 时会回一个 200 的 HTML 拦截页，
      * 长度几十 KB。以前直接写盘，就成了「77KB 的 .mp4」，播放器报解密失败。
      */
-    private data class DirectMeta(val total: Long, val acceptRanges: Boolean, val contentType: String)
-
-    private fun probeDirectMeta(found: WebViewExtractor.Found): DirectMeta? {
-        var conn: java.net.HttpURLConnection? = null
-        return try {
-            conn = (java.net.URL(found.url).openConnection() as java.net.HttpURLConnection).apply {
-                requestMethod = "HEAD"
-                instanceFollowRedirects = true
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                browserize(found.referer, found.cookie)
-            }
-            if (conn.responseCode !in 200..299) return null
-            val total = conn.contentLengthLong
-            val ar = (conn.getHeaderField("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
-            val ctype = (conn.contentType ?: "").lowercase()
-            DirectMeta(total, ar, ctype)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
-
-    private suspend fun httpFetchParallel(
-        found: WebViewExtractor.Found,
-        out: File,
-        total: Long,
-        workers: Int,
-        onLine: (Float, Long, String?) -> Unit
-    ): Boolean = coroutineScope {
-        val partSize = (total + workers - 1) / workers
-        val doneBytes = AtomicLong(0L)
-        val startedMs = System.currentTimeMillis()
-        val lastEmitMs = AtomicLong(0L)
-        val headerChecked = AtomicBoolean(false)
-        val headerBadReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
-
-        RandomAccessFile(out, "rw").use { raf ->
-            raf.setLength(total)
-            val channel = raf.channel
-            val jobs = (0 until workers).map { idx ->
-                val start = idx * partSize
-                val end = minOf(total - 1, start + partSize - 1)
-                async(Dispatchers.IO) {
-                    if (start > end) return@async true
-                    var conn: java.net.HttpURLConnection? = null
-                    try {
-                        conn = (java.net.URL(found.url).openConnection() as java.net.HttpURLConnection).apply {
-                            instanceFollowRedirects = true
-                            connectTimeout = 20_000
-                            readTimeout = 30_000
-                            browserize(found.referer, found.cookie)
-                            setRequestProperty("Range", "bytes=$start-$end")
-                        }
-                        if (conn.responseCode != 206) return@async false
-                        conn.inputStream.use { ins ->
-                            val buf = ByteArray(128 * 1024)
-                            var pos = start
-                            var firstChunk = (idx == 0)
-                            while (pos <= end && headerBadReason.get() == null) {
-                                val want = minOf(buf.size.toLong(), end - pos + 1).toInt()
-                                val n = ins.read(buf, 0, want)
-                                if (n <= 0) break
-                                if (firstChunk) {
-                                    firstChunk = false
-                                    val head = buf.copyOf(minOf(n, 64))
-                                    val ascii = String(head, Charsets.ISO_8859_1)
-                                    when {
-                                        ascii.startsWith("#EXTM3U") -> headerBadReason.compareAndSet(null, "M3U8")
-                                        isTextual(head) -> headerBadReason.compareAndSet(null, "TEXT:${ascii.replace(Regex("\\s+"), " ").take(90)}")
-                                        !looksLikeMedia(head) -> headerBadReason.compareAndSet(null, "HEX:${hexOf(head, 12)}")
-                                    }
-                                    headerChecked.set(true)
-                                    if (headerBadReason.get() != null) return@async false
-                                }
-                                val bb = ByteBuffer.wrap(buf, 0, n)
-                                while (bb.hasRemaining()) {
-                                    pos += channel.write(bb, pos)
-                                }
-                                val done = doneBytes.addAndGet(n.toLong())
-                                val now = System.currentTimeMillis()
-                                val prev = lastEmitMs.get()
-                                if (now - prev > 350 && lastEmitMs.compareAndSet(prev, now)) {
-                                    val elapsedSec = maxOf(0.2, (now - startedMs) / 1000.0)
-                                    val speed = maxOf(1.0, done / elapsedSec)
-                                    val eta = ((total - done) / speed).toLong().coerceAtLeast(0L)
-                                    onLine(done * 100f / total, eta, "${humanSize(done)} / ${humanSize(total)}")
-                                }
-                            }
-                            pos > end
-                        }
-                    } catch (_: Throwable) {
-                        false
-                    } finally {
-                        runCatching { conn?.disconnect() }
-                    }
-                }
-            }
-            val allOk = jobs.awaitAll().all { it }
-            allOk && headerChecked.get() && headerBadReason.get() == null && doneBytes.get() >= total
-        }
-    }
-
     private suspend fun httpFetch(
         found: WebViewExtractor.Found,
         outDir: File,
@@ -1104,141 +1003,21 @@ class DownloadService : Service() {
         before: Set<String>,
         procId: String,
         onLine: (Float, Long, String?) -> Unit
-    ): File? {
-        // 大于 2MB 且支持 Range 的直链，按体积自动启用 4~6 路并发分片拉取
-        val meta = probeDirectMeta(found)
-        if (meta != null && meta.acceptRanges && meta.total >= 2L * 1024 * 1024) {
-            val workers = if (meta.total >= 4L * 1024 * 1024) 6 else 4
-            val out = File(outDir, "$base.${extFor(meta.contentType, found.url)}")
-            emit(Event.Log("直链支持断点续传（${humanSize(meta.total)}），启用 $workers 路并发下载…"))
-            val ok = runCatching { httpFetchParallel(found, out, meta.total, workers, onLine) }.getOrDefault(false)
-            if (ok && out.length() > 0L) {
-                emit(Event.Log("直链并发下完（${humanSize(out.length())}）"))
-                return out
-            }
-            runCatching { out.delete() }
-            emit(Event.Log("并发分片未通过，自动回落单连接直链下载…"))
-        }
-
-        var conn: java.net.HttpURLConnection? = null
-        try {
-            conn = (java.net.URL(found.url).openConnection() as java.net.HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 20_000
-                readTimeout = 30_000
-                browserize(found.referer, found.cookie)
-            }
-
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                emit(Event.Log("直链返回 HTTP $code（可能被防盗链挡了）"))
-                return null
-            }
-
-            val ctype = (conn.contentType ?: "").lowercase()
-            val out = File(outDir, "$base.${extFor(ctype, found.url)}")
-            val total = conn.contentLengthLong
-            val startedMs = System.currentTimeMillis()
-            var earlyReject: String? = null
-            var redirectedToHls = false
-
-            conn.inputStream.use { ins ->
-                BufferedOutputStream(java.io.FileOutputStream(out), 256 * 1024).use { fos ->
-                    val buf = ByteArray(128 * 1024)
-                    var done = 0L
-                    var lastEmit = 0L
-                    var first = true
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n <= 0) break
-                        if (first) {
-                            first = false
-                            val h = buf.copyOf(minOf(n, 64))
-                            val ascii = String(h, Charsets.ISO_8859_1)
-                            if (ascii.startsWith("#EXTM3U")) {
-                                redirectedToHls = true
-                                break
-                            }
-                            if (isTextual(h)) {
-                                earlyReject = "拿到的不是视频而是网页（已拦截）：${ascii.replace(Regex("\\s+"), " ").take(90)}"
-                                break
-                            }
-                            if (!looksLikeMedia(h)) {
-                                earlyReject = "文件头不认识（${hexOf(h, 12)}），按失败处理"
-                                break
-                            }
-                        }
-                        fos.write(buf, 0, n)
-                        done += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastEmit > 350) {
-                            lastEmit = now
-                            val pct = if (total > 0) done * 100f / total else -1f
-                            val elapsedSec = maxOf(0.2, (now - startedMs) / 1000.0)
-                            val speed = maxOf(1.0, done / elapsedSec)
-                            val eta = if (total > 0) ((total - done) / speed).toLong().coerceAtLeast(0L) else -1L
-                            onLine(
-                                pct, eta,
-                                "${humanSize(done)} / ${if (total > 0) humanSize(total) else "?"}"
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (redirectedToHls) {
-                runCatching { out.delete() }
-                emit(Event.Log("这个地址返回的是播放列表，改走 HLS"))
-                return downloadHls(found, outDir, base, before, procId, onLine)
-            }
-            if (earlyReject != null) {
-                runCatching { out.delete() }
-                emit(Event.Log(earlyReject!!))
-                return null
-            }
-
-            if (out.length() <= 0L) {
-                runCatching { out.delete() }
-                emit(Event.Log("直链下下来是空文件"))
-                return null
-            }
-
-            emit(Event.Log("直链下完（${humanSize(out.length())}）"))
-            return out
-        } catch (t: Throwable) {
-            Log.w(TAG, "direct fetch failed", t)
-            emit(Event.Log("直链下载失败：${t.javaClass.simpleName}: ${t.message ?: ""}"))
-            return null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+    ): File? = when (
+        val res = DirectDownloader.download(
+            url = found.url,
+            referer = found.referer,
+            cookie = found.cookie,
+            outDir = outDir,
+            baseName = base,
+            onLog = { msg -> emit(Event.Log(msg)) },
+            onProgress = onLine
+        )
+    ) {
+        is DirectDownloader.Result.Success -> res.file
+        is DirectDownloader.Result.RedirectToHls -> downloadHls(found, outDir, base, before, procId, onLine)
+        is DirectDownloader.Result.Failed -> null
     }
-
-    private fun isTextual(head: ByteArray): Boolean {
-        var i = 0
-        while (i < head.size && (head[i] == 0x20.toByte() || head[i] == 0x0A.toByte() ||
-                head[i] == 0x0D.toByte() || head[i] == 0x09.toByte())
-        ) i++
-        if (i >= head.size) return true
-        val c = head[i].toInt().toChar()
-        return c == '<' || c == '{' || c == '[' || c == '#'
-    }
-
-    private fun looksLikeMedia(head: ByteArray): Boolean {
-        fun b(i: Int) = head[i].toInt() and 0xFF
-        if (head.size < 4) return false
-        if (b(0) == 0x1A && b(1) == 0x45 && b(2) == 0xDF && b(3) == 0xA3) return true // webm/mkv
-        if (b(0) == 0x46 && b(1) == 0x4C && b(2) == 0x56) return true                  // FLV
-        if (b(0) == 0x47) return true                                                  // MPEG-TS
-        if (b(0) == 0x4F && b(1) == 0x67 && b(2) == 0x67 && b(3) == 0x53) return true   // OggS
-        if (head.size >= 8 && b(4) == 0x66 && b(5) == 0x74 && b(6) == 0x79 && b(7) == 0x70) {
-            return true                                                                // ftyp
-        }
-        return false
-    }
-
-    private fun hexOf(head: ByteArray, n: Int): String =
-        head.take(n).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
 
     /**
      * 下完再验一遍。三道关，过不了就删：
