@@ -1,5 +1,7 @@
 package com.vidsave.app
 
+import com.vidsave.app.util.EdgeToEdgeHelper
+
 import android.annotation.SuppressLint
 import android.os.Bundle
 import android.text.InputType
@@ -32,6 +34,7 @@ class CookieActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         b = ActivityCookieBinding.inflate(layoutInflater)
         setContentView(b.root)
+        EdgeToEdgeHelper.applySystemBarPadding(b.root)
 
         b.btnExport.setOnClickListener { export() }
         b.btnClear.setOnClickListener { clear() }

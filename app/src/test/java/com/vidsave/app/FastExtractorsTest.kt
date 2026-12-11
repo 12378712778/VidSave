@@ -112,4 +112,103 @@ class FastExtractorsTest {
         val base = server.url("/").toString().trimEnd('/')
         assertNull(FastExtractors.extractXPost("https://x.com/tester/status/1890123456789012345", base))
     }
+
+    @Test
+    fun tweetResultUrl_containsQueryIdAndEncodedVariables() {
+        val url = FastExtractors.tweetResultUrl("https://x.com/i/api/graphql", "QID_42", "1890123456789012345")
+        assertTrue(url.contains("/QID_42/TweetResultByRestId"))
+        assertTrue(url.contains("tweetId%22%3A%221890123456789012345"))
+        assertTrue(url.contains("features="))
+        assertTrue(url.contains("fieldToggles="))
+    }
+
+    @Test
+    fun extractXPostAll_fallsBackToGraphqlWhenSyndicationMisses() {
+        val graphql = """
+            {
+              "data": {
+                "tweetResult": {
+                  "result": {
+                    "__typename": "TweetWithVisibilityResults",
+                    "tweet": {
+                      "legacy": {
+                        "full_text": "Age restricted clip",
+                        "extended_entities": {
+                          "media": [{
+                            "video_info": {
+                              "variants": [
+                                { "bitrate": 100, "content_type": "video/mp4", "url": "https://video.twimg.com/low.mp4" },
+                                { "bitrate": 900, "content_type": "video/mp4", "url": "https://video.twimg.com/high.mp4" }
+                              ]
+                            }
+                          }]
+                        }
+                      },
+                      "core": {
+                        "user_results": { "result": { "legacy": { "screen_name": "adultuser" } } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return if (path.contains("/tweet-result")) {
+                    MockResponse().setResponseCode(200).setBody("""{"data":{}}""")
+                } else if (path.contains("/TweetResultByRestId")) {
+                    MockResponse().setResponseCode(200).setBody(graphql)
+                } else {
+                    MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val root = server.url("/").toString().trimEnd('/')
+        val auth = com.vidsave.app.util.CookieStore.XAuth(
+            authToken = "token",
+            ct0 = "csrf",
+            cookieHeader = "auth_token=token; ct0=csrf"
+        )
+        val res = FastExtractors.extractXPostAll(
+            rawUrl = "https://x.com/adultuser/status/1890123456789012345",
+            baseUrlOverride = root,
+            xAuth = auth,
+            graphqlQueryId = "QID_42",
+            graphqlBaseUrlOverride = root
+        )
+
+        assertEquals(1, res.size)
+        assertEquals("https://video.twimg.com/high.mp4", res[0].mediaUrl)
+        assertEquals("adultuser_Age restricted clip", res[0].title)
+    }
+
+    @Test
+    fun extractXPostAll_graphql400FallsBackQuietly() {
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.contains("/tweet-result") ->
+                        MockResponse().setResponseCode(200).setBody("""{"data":{}}""")
+                    path.contains("/TweetResultByRestId") -> MockResponse().setResponseCode(400)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val root = server.url("/").toString().trimEnd('/')
+        val auth = com.vidsave.app.util.CookieStore.XAuth("t", "c", "auth_token=t; ct0=c")
+        val res = FastExtractors.extractXPostAll(
+            rawUrl = "https://x.com/adultuser/status/1890123456789012345",
+            baseUrlOverride = root,
+            xAuth = auth,
+            graphqlQueryId = "OLD_QID",
+            graphqlBaseUrlOverride = root
+        )
+        assertTrue("400 不应抛异常，应静默回落", res.isEmpty())
+    }
 }

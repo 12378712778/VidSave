@@ -12,6 +12,8 @@ import android.os.FileUtils
 import android.provider.MediaStore
 import android.util.Log
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 
 /**
  * 把下载好的文件放进「下载/VidSave」。
@@ -113,7 +115,7 @@ object MediaExport {
 
         val dst = File(dir, displayName)
         return try {
-            file.copyTo(dst, overwrite = true)
+            copyFileZeroCopy(file, dst)
             MediaScannerConnection.scanFile(context, arrayOf(dst.absolutePath), null, null)
             Uri.fromFile(dst)
         } catch (e: Exception) {
@@ -174,6 +176,21 @@ object MediaExport {
         } catch (e: Exception) {
             Log.e(TAG, "shareFile failed", e)
             false
+        }
+    }
+
+    /** 使用 FileChannel.transferTo 零拷贝复制文件，绕过 JVM 堆缓冲 */
+    fun copyFileZeroCopy(src: File, dst: File) {
+        FileInputStream(src).channel.use { inCh ->
+            FileOutputStream(dst).channel.use { outCh ->
+                val size = inCh.size()
+                var pos = 0L
+                while (pos < size) {
+                    val moved = inCh.transferTo(pos, size - pos, outCh)
+                    if (moved <= 0L) break
+                    pos += moved
+                }
+            }
         }
     }
 

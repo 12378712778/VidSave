@@ -1,6 +1,8 @@
 # VidSave · 安卓视频下载器
 
-自己编译的安卓 App，内核是 [yt-dlp](https://github.com/yt-dlp/yt-dlp)（199k stars），
+> 当前版本 **3.2.0**（versionCode 46）
+>
+> 自己编译的安卓 App，内核是 [yt-dlp](https://github.com/yt-dlp/yt-dlp)（199k stars），
 Android 运行时封装用 [youtubedl-android](https://github.com/yausername/youtubedl-android) 的
 Maven Central 发布版（`io.github.junkfood02.youtubedl-android`，Seal 作者维护的 fork）。
 
@@ -19,6 +21,20 @@ Maven Central 发布版（`io.github.junkfood02.youtubedl-android`，Seal 作者
 只能下 `t.me` 单条公开帖。频道历史不靠 tdl —— 公开频道有服务端渲染的网页预览
 `t.me/s/<频道>`，v2.4.3 起直接扒它列帖子，再逐条交给 yt-dlp（见下文 v2.4.3）。
 私密频道 / 群组仍然要 MTProto（tdl + API 凭据），没做。
+
+## v3.2.0 更新
+
+- **调度解耦**：`DownloadService` 从 1436 行瘦到 414 行，拆出 `DownloadQueue`（队列状态机 + 2 路并发槽位）
+  和 `YtDlpRunner`（yt-dlp 封装）；单任务下载流水线独立成 `DownloadEngine`。
+- **单任务暂停 / 继续 / 取消**：主页队列区每条任务都有独立按钮。暂停保留 `.part` 断点，继续接着下，
+  取消才清残片；私密模式按随机 id 前缀清，绝不碰公开目录。
+- **X 登录态 GraphQL**：`FastExtractors` 新增带认证头的 `TweetResultByRestId`，
+  复用 `VideoJson.extract()` 挑最高码率；`queryId` 存 `Prefs`，在内置浏览器里拦截到真实请求时自动更新，
+  400/404 时静默回落 v1.1 / yt-dlp。多视频推文仍然并发展开。
+- **播放器升级 Media3**：`VaultPlayerActivity` 从 `MediaPlayer` 换成 `androidx.media3:media3-exoplayer`；
+  新增 `VaultChunkedDataSource` 把 VSE2 分块解密接到 ExoPlayer，拖进度仍只解一块、不落临时文件。
+  双击 / 长按 2 倍速 / 水平滑动缩略图预览等手势全部保留。
+- **测试**：L1 95 例、L2 37 项、L3 6 例（新增 VSE2→ExoPlayer 真机播放用例）。
 
 ## 两个核心页面
 
@@ -125,28 +141,33 @@ X 官方没有通用的观看历史（iOS 的 History 页只收 10 分钟以上�
 ```
 app/src/main/java/com/vidsave/app/
 ├── App.kt                 引擎初始化（YoutubeDL + FFmpeg）
-├── MainActivity.kt        粘链接下载、私密空间开关、崩溃日志展示
-├── SniffActivity.kt       可见 WebView 嗅探（X 双通道 + 当前页链接直达）
+├── MainActivity.kt        粘链接下载、任务队列（暂停/继续/取消）、私密空间开关
+├── SniffActivity.kt       可见 WebView 嗅探（X 双通道 + 当前页链接直达 + 学习 GraphQL queryId）
 ├── HistoryActivity.kt     抓取历史（订阅事件实时刷新进度）
 ├── VaultActivity.kt       私密空间列表 / 门禁
-├── VaultPlayerActivity.kt 播放（SurfaceView + 手势）
+├── VaultPlayerActivity.kt 播放（Media3 ExoPlayer + SurfaceView + 手势）
 ├── CookieActivity.kt      X 登录态导出
-├── DownloadService.kt     前台服务：队列 / yt-dlp / 兜底 / 校验 / 入库（最核心）
+├── DownloadService.kt     前台服务：生命周期 / 通知 / 调度（只留壳）
 └── util/
+    ├── DownloadQueue.kt   队列状态机 + 并发槽位 + 单任务暂停/继续/取消
+    ├── DownloadEngine.kt  单任务流水线：四条通道 / 校验 / 落地 / 清理
+    ├── YtDlpRunner.kt     yt-dlp 请求构建 / 执行 / HLS 回落 / 音画合流
     ├── LinkParser.kt      URL 识别与嗅探打分
+    ├── FastExtractors.kt  X / Telegram 直连快通道（含登录态 GraphQL）
     ├── VideoJson.kt       X GraphQL → 最高码率 mp4
     ├── PageSniffer.kt     HTTP 扒 HTML 找直链（SSR 站点）
     ├── WebViewExtractor.kt 不可见 WebView 嗅探（页面型站点）
     ├── PagePuller.kt      页面内取 HLS 分片（外部下载器拿不到分片时的兜底）
-    ├── TelegramChannel.kt Telegram 公开频道历史（扒 t.me/s/ 列帖子）
+    ├── TelegramChannel.kt Telegram 公开频道历史（边翻页边流式入队）
     ├── WindowSniffer.kt   把嗅探 WebView 挂到可见 Activity 最底层
     ├── FfmpegCheck.kt     启动时实跑 libffmpeg.so -version
     ├── Mp4Mux.kt          无 ffmpeg 的本机合流 + 重封装 + 时长读取
     ├── HistoryStore.kt    抓取历史持久化
     ├── VaultStore.kt      私密空间元数据 / 导入导出 / 播放路径判定
-    ├── VaultCrypto.kt     遗留 VSE1/VSE2 加解密（已非主路径）
+    ├── VaultCrypto.kt     遗留 VSE1 整文件加解密（已非主路径）
     ├── VaultAuth.kt       密码派生与校验
-    ├── VaultChunked.kt    遗留分块加密 MediaDataSource
+    ├── VaultChunked.kt    VSE2 分块加密 + 流式 MediaDataSource
+    ├── VaultChunkedDataSource.kt  Media3 DataSource 适配（ExoPlayer 流式解密）
     ├── MediaExport.kt     落到 下载/VidSave
     ├── Prefs.kt / CookieStore.kt / CrashLog.kt
     └── widget/AspectSurfaceView.kt  按比例 + 旋转的 SurfaceView
@@ -197,9 +218,9 @@ Maven Central），之后 `--offline` 就能一直用。
 
 | 层 | 命令 | 覆盖什么 | 要不要设备 |
 |---|---|---|---|
-| L1 | `gradle.bat testDebugUnitTest --offline` | LinkParser / VideoJson / TelegramChannel / CustomAdapter / PageSniffer / PagePuller.Bridge（真 AES）/ VaultStore·VaultAuth·HistoryStore·CookieStore | 不要 |
+| L1 | `gradle.bat testDebugUnitTest --offline` | LinkParser / VideoJson / FastExtractors GraphQL / TelegramChannel / CustomAdapter / PageSniffer / DownloadQueue / PagePuller.Bridge（真 AES）/ VaultStore·VaultAuth·HistoryStore·CookieStore | 不要 |
 | L2 | `python tools/test_js_e2e.py` | 从 Kotlin 源码里抽出注入 JS，在真 Chromium 里跑：主列表选码率、AES-128 + EXT-X-MAP、无 ENDLIST 滑动窗口追片、序号断号、前置遮罩 + fetch/XHR 钩子、跨域 CORS | 不要（用本机 Chrome） |
-| L3 | `gradle.bat connectedDebugAndroidTest -Pvidsave.emu=true --offline` | 真 Android WebView 跑整条链路：不可见挂载不穿模、页面内取分片→解密→重封装→三道校验、失败清残片、私密空间回环 | 要模拟器/真机 |
+| L3 | `gradle.bat connectedDebugAndroidTest -Pvidsave.emu=true --offline` | 真 Android WebView 跑整条链路：不可见挂载不穿模、页面内取分片→解密→重封装→三道校验、失败清残片、私密空间回环、VSE2→ExoPlayer 播放 | 要模拟器/真机 |
 | L4 | `python tools/verify_release.py` | 正式包的 versionCode/versionName、`lib/` 只有 arm64-v8a + armeabi-v7a、dex 里含本轮关键字符串、SHA-256 | 不要 |
 
 几条硬规矩：
@@ -208,7 +229,8 @@ Maven Central），之后 `--offline` 就能一直用。
   `SniffActivity.kt` 里按函数名抽当前字符串，改源码就等于改测试，避免测试和线上跑的不是同一份。
 - **L3 的 `-Pvidsave.emu=true` 只放开 debug 的 x86_64**，release 永远只有 ARM 两个 ABI。
   测试素材 `app/src/androidTest/assets/sample.ts` 由 `tools/make_android_test_assets.py` 现编，
-  1.7 MB / 5 秒 / H.264，够过 `validateMedia` 的 300 KB + 4 秒两条线。
+  1.7 MB / 5 秒 / H.264，够过 `validateMedia` 的 300 KB + 4 秒两条线；
+  `sample.mp4` 是给 Media3 用例准备的小样片（H.264/AAC，约 27 KB）。
 - **L3 起模拟器**（一次性，装完就不用再管）：
 
   ```powershell

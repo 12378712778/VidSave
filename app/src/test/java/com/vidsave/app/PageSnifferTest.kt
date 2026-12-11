@@ -110,6 +110,30 @@ class PageSnifferTest {
     }
 
     @Test
+    fun fetch_prefersHighestMp4OverM3u8OnTwimg() {
+        serve(
+            pad(
+                """
+                <html><body>
+                <script>
+                  var hls = {"url":"https://video.twimg.com/amplify_video/123/pl/abc.m3u8?tag=14"};
+                  var low = {"url":"https://video.twimg.com/amplify_video/123/vid/avc1/640x360/low.mp4?tag=14"};
+                  var hd  = {"url":"https://video.twimg.com/amplify_video/123/vid/avc1/1280x720/hd.mp4?tag=14"};
+                </script>
+                </body></html>
+                """.trimIndent()
+            )
+        )
+
+        val snap = PageSniffer.fetch(context, server.url("/status/123").toString())
+        assertNotNull(snap.hit)
+        assertEquals(
+            "https://video.twimg.com/amplify_video/123/vid/avc1/1280x720/hd.mp4?tag=14",
+            snap.hit!!.url
+        )
+    }
+
+    @Test
     fun fetch_dropsPosterCoverPreview() {
         serve(
             pad(

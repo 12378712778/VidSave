@@ -33,6 +33,15 @@ object VaultCrypto {
     private const val TAG_BITS = 128
     private const val BUF = 256 * 1024
 
+    private class CryptoBuffers {
+        val inBuf = ByteArray(BUF)
+        var outBuf = ByteArray(BUF + 64)
+    }
+
+    private val THREAD_BUFFERS = object : ThreadLocal<CryptoBuffers>() {
+        override fun initialValue(): CryptoBuffers = CryptoBuffers()
+    }
+
     @Volatile
     private var cachedKey: SecretKey? = null
     private val keyLock = Any()
@@ -125,10 +134,13 @@ object VaultCrypto {
         }
     }
 
-    /** 大块循环 + 复用输出缓冲，最后 doFinal 把 GCM tag 收尾 */
+    /** 大块循环 + ThreadLocal 复用输入输出缓冲，最后 doFinal 把 GCM tag 收尾 */
     private fun pump(input: InputStream, out: OutputStream, cipher: Cipher) {
-        val buf = ByteArray(BUF)
-        val outBuf = ByteArray(maxOf(BUF + 32, cipher.getOutputSize(BUF) + 32))
+        val bufs = THREAD_BUFFERS.get()!!
+        val buf = bufs.inBuf
+        val need = maxOf(BUF + 32, cipher.getOutputSize(BUF) + 32)
+        if (bufs.outBuf.size < need) bufs.outBuf = ByteArray(need)
+        val outBuf = bufs.outBuf
         while (true) {
             val n = input.read(buf)
             if (n < 0) break

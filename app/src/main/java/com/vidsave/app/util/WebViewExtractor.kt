@@ -197,27 +197,70 @@ object WebViewExtractor {
      */
     private val STATIC_JUNK_EXT = setOf(
         "woff", "woff2", "ttf", "otf", "eot", "ico",
-        "png", "jpg", "jpeg", "webp", "gif", "svg"
+        "png", "jpg", "jpeg", "webp", "gif", "svg", "css", "map"
+    )
+
+    private val TRACKER_OR_AD_HOSTS = listOf(
+        "googlesyndication", "doubleclick", "google-analytics", "googletagmanager",
+        "adnet-a", "adnet-b", "adnet-c", "popads", "adserver",
+        "facebook.net", "connect.facebook", "hotjar", "clarity.ms", "mc.yandex",
+        "hm.baidu.com", "cnzz.com"
     )
 
     private fun isStaticNonMedia(url: String): Boolean {
-        val path = url.substringBefore('?').lowercase()
+        val l = url.lowercase()
+        // 放行伪装成 .png/.jpg 等后缀的 HLS 播放列表与分片，避免误拦导致播放器拉流失败
+        if (l.contains("/hls/") || l.contains("m3u8") || l.contains("/api/hls/") ||
+            l.contains("auth=") || l.contains("exp=") || l.contains("token=") || l.contains("sign=")
+        ) {
+            return false
+        }
+        if (TRACKER_OR_AD_HOSTS.any { l.contains(it) }) return true
+        val path = l.substringBefore('?')
         val dot = path.lastIndexOf('.')
         if (dot < 0 || dot >= path.length - 1) return false
         return path.substring(dot + 1) in STATIC_JUNK_EXT
     }
 
-    private fun mediaScore(u: String): Int {
-        val p = u.substringBefore('?').lowercase()
+    private val AD_OR_JUNK_TOKENS = listOf(
+        "playhubconnect", "bkcdn.net", "adnet-a", "adnet-b", "adnet-c", "popads",
+        "doubleclick", "googlesyndication", "adserver",
+        "/bn/", "/banner", "/ads/", "/ad/", "-alt.mp4",
+        "poster", "thumb", "preview", "trailer", "sample", "advert"
+    )
+
+    private val EMPTY_BYTES = ByteArray(0)
+
+    private fun isAdOrJunkMediaLower(l: String): Boolean =
+        AD_OR_JUNK_TOKENS.any { l.contains(it) }
+
+    private fun mediaScore(u: String, hlsOnly: Boolean = false): Int {
         val l = u.lowercase()
+        if (isAdOrJunkMediaLower(l)) return 0
+        val p = l.substringBefore('?')
+        if (hlsOnly) {
+            // rou 一系正片永远是 HLS 流；网页里的 .mp4 全是贴片/横幅广告，直接忽略
+            val hasSig = l.contains("auth=") || l.contains("exp=") || l.contains("token=") || l.contains("sign=")
+            val isHlsIndex = p.contains("/hls/") && (
+                p.contains("index") || p.contains("master") || p.contains("playlist")
+                )
+            return when {
+                (l.contains("m3u8") || isHlsIndex) && hasSig -> 110
+                l.contains("m3u8") -> 94
+                isHlsIndex -> 90
+                l.contains("playlist") || l.contains("manifest") -> 84
+                p.contains("/hls/") -> 60
+                else -> 0
+            }
+        }
         val lp = LinkParser.sniffPriority(u)
         return when {
-            lp >= 50 -> lp
             l.contains("m3u8") -> 94
-            l.contains("mp4") -> 92
             p.contains("/hls/") && (
                 p.contains("index") || p.contains("master") || p.contains("playlist")
                 ) -> 90
+            l.contains("mp4") -> 92
+            lp >= 50 -> minOf(lp, 92)
             l.contains("playlist") || l.contains("manifest") -> 84
             p.contains("/hls/") -> 60
             else -> 0
@@ -247,16 +290,18 @@ object WebViewExtractor {
         context: Context,
         pageUrl: String,
         timeoutMs: Long = 26_000,
-        probeUrls: List<String> = emptyList()
+        probeUrls: List<String> = emptyList(),
+        hlsOnly: Boolean = false
     ): Outcome = withContext(Dispatchers.Main) {
-        extractOnMain(context, pageUrl, timeoutMs, probeUrls)
+        extractOnMain(context, pageUrl, timeoutMs, probeUrls, hlsOnly)
     }
 
     private suspend fun extractOnMain(
         context: Context,
         pageUrl: String,
         timeoutMs: Long,
-        probeUrls: List<String>
+        probeUrls: List<String>,
+        hlsOnly: Boolean
     ): Outcome = suspendCancellableCoroutine { cont ->
         val handler = Handler(Looper.getMainLooper())
         val lock = Any()
@@ -324,7 +369,7 @@ object WebViewExtractor {
             if (url.isNullOrBlank()) return
             val u = url.trim()
             if (!u.startsWith("http")) return
-            val score = if (force > 0) force else mediaScore(u)
+            val score = if (force > 0) force else mediaScore(u, hlsOnly)
             if (score < 50) return
             var instantWin = false
             synchronized(lock) {
@@ -333,7 +378,7 @@ object WebViewExtractor {
                     bestScore = score
                     lastNewAt = SystemClock.elapsedRealtime()
                     Log.i(TAG, "webview sniff -> [$score] $u")
-                    if (score >= 100) instantWin = true
+                    if (score >= 110) instantWin = true
                 }
             }
             // 已经拿到经 #EXTM3U 验证的播放列表，立即结束，省去数秒空等
@@ -369,14 +414,14 @@ object WebViewExtractor {
                                 // 页面内 fetch 探测成功的播放列表，优先级最高
                                 val pk = o.optJSONArray("k")
                                 if (pk != null) {
-                                    for (i in 0 until pk.length()) pick(pk.optString(i), 100)
+                                    for (i in 0 until pk.length()) pick(pk.optString(i), 120)
                                 }
                                 // 钩子抓到、响应体以 #EXTM3U 开头的请求
                                 val pl = o.optJSONArray("p")
                                 if (pl != null) {
                                     for (i in 0 until pl.length()) {
                                         val e = pl.optJSONObject(i) ?: continue
-                                        pick(e.optString("u"), 100)
+                                        pick(e.optString("u"), 120)
                                     }
                                 }
                                 val xs = o.optJSONArray("x")
@@ -401,7 +446,7 @@ object WebViewExtractor {
                 } else if (now - startedAt > timeoutMs) {
                     finish(snapshot())
                 } else {
-                    handler.postDelayed(this, 600)
+                    handler.postDelayed(this, 350)
                 }
             }
         }
@@ -433,6 +478,15 @@ object WebViewExtractor {
         // 【唯一的 WebViewClient】所有回调集中在这里，不要再在别处覆盖
         wv.webViewClient = object : WebViewClient() {
 
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                // 拦掉 tg: / intent: 等唤端协议，避免页面被重定向成 ERR_UNKNOWN_URL_SCHEME
+                val scheme = request?.url?.scheme?.lowercase()
+                return scheme != null && scheme != "http" && scheme != "https"
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -446,7 +500,7 @@ object WebViewExtractor {
                     pick(u)
                     // 隐藏嗅探 WebView 跳过图片与字体下载，加快页面与播放器初始化
                     if (isStaticNonMedia(u)) {
-                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
                     }
                 }
                 return null
@@ -508,9 +562,9 @@ object WebViewExtractor {
         handler.postDelayed({
             if (!finished) {
                 wv.evaluateJavascript(GATE_JS, null)
-                handler.postDelayed({ runCatching { tick.run() } }, 800)
+                handler.postDelayed({ runCatching { tick.run() } }, 500)
             }
-        }, 800)
+        }, 500)
 
         handler.postDelayed({ if (!finished) finish(snapshot()) }, timeoutMs + 2000)
     }
@@ -526,6 +580,7 @@ object WebViewExtractor {
         s.domStorageEnabled = true
         s.mediaPlaybackRequiresUserGesture = false
         s.loadsImagesAutomatically = false
+        s.blockNetworkImage = true
         s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         s.userAgentString = MOBILE_UA
         s.cacheMode = WebSettings.LOAD_NO_CACHE

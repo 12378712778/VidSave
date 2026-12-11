@@ -1,6 +1,7 @@
 package com.vidsave.app.util
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,7 @@ object VaultStore {
     private const val TAG = "VidSave"
     private const val PREF = "vidsave_vault_items"
     private const val KEY = "items"
+    private const val HLS_CACHE_PREFIX = ".hls_cache_"
 
     private val TIME_FMT = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat =
@@ -38,12 +40,11 @@ object VaultStore {
     private val FRAGMENT_RE = Regex("""\.f\d+\.""")
     private val SANITIZE_RE = Regex("[\\\\/:*?\"<>|]")
 
-    /** 内存快照缓存：避免每次列表刷新或统计体积重复解析整份 JSON */
-    @Volatile
-    private var cachedRaw: String? = null
+    /** 原子内存快照缓存：避免多线程预热与列表读取时出现撕裂读或重复解析 JSON */
+    private data class CacheSnapshot(val raw: String, val items: List<Item>, val byId: Map<String, Item> = items.associateBy { it.id })
 
     @Volatile
-    private var cachedItems: List<Item> = emptyList()
+    private var cache: CacheSnapshot? = null
 
     data class Item(
         val id: String,
@@ -53,12 +54,31 @@ object VaultStore {
         val mime: String,
         val ext: String = "",
         /** 老版本加密过的文件。新导入的都是 false */
-        val encrypted: Boolean = false
+        val encrypted: Boolean = false,
+        /** 视频时长（毫秒）；-1 表示未探测，0 表示探测失败/无时长 */
+        val durationMs: Long = -1L,
+        /** 星标收藏（置顶显示，支持只看收藏） */
+        val starred: Boolean = false
     ) {
         fun sizeText(): String = HistoryStore.humanSize(sizeBytes)
 
         fun timeText(): String =
             TIME_FMT.get()!!.format(Date(addedAt))
+
+        fun durationText(): String = formatDuration(durationMs)
+    }
+
+    fun formatDuration(ms: Long): String {
+        if (ms <= 0L) return ""
+        val totalSec = ms / 1000L
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
+        }
     }
 
     // ---------------------------------------------------------------- 路径
@@ -69,6 +89,13 @@ object VaultStore {
     /** 老格式解密出来的临时文件放这里 */
     fun tmpDir(context: Context): File =
         File(context.cacheDir, "vault_tmp").apply { mkdirs() }
+
+    /** 列表缩略图磁盘缓存目录（避免每次重进私密空间重复解码视频帧） */
+    fun thumbDir(context: Context): File =
+        File(context.cacheDir, "vault_thumbs").apply { mkdirs() }
+
+    fun thumbFile(context: Context, id: String): File =
+        File(thumbDir(context), "$id.jpg")
 
     /**
      * 实际数据文件。
@@ -112,13 +139,30 @@ object VaultStore {
         }.getOrDefault(false)
     }
 
+    /** 探测明文视频时长（毫秒）；失败返回 0L，避免反复探测 */
+    fun probeDurationMs(file: File): Long {
+        if (!looksLikeMedia(file)) return 0L
+        var mmr: MediaMetadataRetriever? = null
+        return try {
+            mmr = MediaMetadataRetriever()
+            mmr.setDataSource(file.absolutePath)
+            val d = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (d > 0L) d else 0L
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { mmr?.release() }
+        }
+    }
+
     // ---------------------------------------------------------------- 元数据
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
     fun all(context: Context): List<Item> {
         val raw = prefs(context).getString(KEY, null) ?: return emptyList()
-        if (raw == cachedRaw) return cachedItems
+        val snap = cache
+        if (snap != null && snap.raw == raw) return snap.items
         val parsed = runCatching {
             val arr = JSONArray(raw)
             val out = ArrayList<Item>(arr.length())
@@ -129,6 +173,7 @@ object VaultStore {
                 val ext = o.optString("ext", "")
                 // 老记录没有 ext/encrypted 字段，一律视为加密遗留
                 val encrypted = o.optBoolean("encrypted", ext.isBlank())
+                val durationMs = o.optLong("durationMs", -1L)
                 out += Item(
                     id = id,
                     name = o.optString("name"),
@@ -136,13 +181,14 @@ object VaultStore {
                     addedAt = o.optLong("addedAt"),
                     mime = o.optString("mime", "video/mp4"),
                     ext = ext,
-                    encrypted = encrypted
+                    encrypted = encrypted,
+                    durationMs = durationMs,
+                    starred = o.optBoolean("starred", false)
                 )
             }
             out.sortedByDescending { it.addedAt }
         }.getOrDefault(emptyList())
-        cachedRaw = raw
-        cachedItems = parsed
+        cache = CacheSnapshot(raw, parsed)
         return parsed
     }
 
@@ -159,18 +205,28 @@ object VaultStore {
                     put("mime", it.mime)
                     put("ext", it.ext)
                     put("encrypted", it.encrypted)
+                    if (it.durationMs >= 0L) put("durationMs", it.durationMs)
+                    if (it.starred) put("starred", true)
                 }
             )
         }
         val json = arr.toString()
-        cachedRaw = json
-        cachedItems = sorted
+        cache = CacheSnapshot(json, sorted)
         prefs(context).edit().putString(KEY, json).apply()
     }
 
     @Synchronized
     private fun add(context: Context, item: Item) {
         write(context, listOf(item) + all(context).filterNot { it.id == item.id })
+    }
+
+    /** O(1) 按 id 查找条目（命中内存快照哈希表，避免线性扫描） */
+    fun findById(context: Context, id: String): Item? {
+        if (id.isBlank()) return null
+        val list = all(context)
+        val snap = cache
+        if (snap != null && snap.items === list) return snap.byId[id]
+        return list.firstOrNull { it.id == id }
     }
 
     fun totalSize(context: Context): Long = all(context).sumOf { it.sizeBytes }
@@ -194,10 +250,114 @@ object VaultStore {
             addedAt = System.currentTimeMillis(),
             mime = MediaExport.mimeOf(file),
             ext = file.extension.lowercase(Locale.ROOT).ifBlank { "mp4" },
-            encrypted = false
+            encrypted = false,
+            durationMs = probeDurationMs(file)
         )
         add(context, item)
         return item
+    }
+
+    /** 批量登记已落盘的私密视频（单次原子落盘，避免多选导入重复序列化） */
+    @Synchronized
+    fun registerMany(context: Context, items: List<Item>) {
+        if (items.isEmpty()) return
+        val incomingIds = items.mapTo(HashSet(items.size)) { it.id }
+        write(context, items + all(context).filterNot { it.id in incomingIds })
+    }
+
+    /** 回填单条记录的时长（供旧记录懒加载或播放器就绪时补齐） */
+    @Synchronized
+    fun updateDuration(context: Context, id: String, durationMs: Long): Boolean {
+        if (id.isBlank() || durationMs < 0L) return false
+        val list = all(context)
+        var changed = false
+        val updated = list.map {
+            if (it.id == id && it.durationMs != durationMs) {
+                changed = true
+                it.copy(durationMs = durationMs)
+            } else {
+                it
+            }
+        }
+        if (changed) write(context, updated)
+        return changed
+    }
+
+    /** 批量回填视频时长（单次原子落盘，替代逐条重写 JSON） */
+    @Synchronized
+    fun updateDurationsMany(context: Context, durations: Map<String, Long>): Int {
+        if (durations.isEmpty()) return 0
+        val list = all(context)
+        var changedCount = 0
+        val updated = list.map {
+            val dur = durations[it.id]
+            if (dur != null && dur >= 0L && it.durationMs != dur) {
+                changedCount++
+                it.copy(durationMs = dur)
+            } else {
+                it
+            }
+        }
+        if (changedCount > 0) write(context, updated)
+        return changedCount
+    }
+
+
+    /** 切换星标收藏状态，返回切换后的新状态 */
+    @Synchronized
+    fun toggleStar(context: Context, id: String): Boolean {
+        if (id.isBlank()) return false
+        val list = all(context)
+        var newState = false
+        var changed = false
+        val updated = list.map {
+            if (it.id == id) {
+                changed = true
+                newState = !it.starred
+                it.copy(starred = newState)
+            } else {
+                it
+            }
+        }
+        if (changed) write(context, updated)
+        return newState
+    }
+
+    /** 批量设置星标收藏状态（单次原子落盘） */
+    @Synchronized
+    fun setStarredMany(context: Context, ids: Set<String>, starred: Boolean): Int {
+        if (ids.isEmpty()) return 0
+        val list = all(context)
+        var changedCount = 0
+        val updated = list.map {
+            if (it.id in ids && it.starred != starred) {
+                changedCount++
+                it.copy(starred = starred)
+            } else {
+                it
+            }
+        }
+        if (changedCount > 0) write(context, updated)
+        return changedCount
+    }
+
+    /** 重命名私密空间条目的显示名称（不改动底层随机文件名） */
+    @Synchronized
+    fun rename(context: Context, id: String, newName: String): Boolean {
+        val trimmed = newName.trim()
+        if (id.isBlank() || trimmed.isEmpty()) return false
+        val list = all(context)
+        var changed = false
+        val updated = list.map {
+            if (it.id == id) {
+                changed = true
+                it.copy(name = trimmed)
+            } else {
+                it
+            }
+        }
+        if (changed) write(context, updated)
+        return changed
     }
 
     /** 清掉下载中断留下的碎片（.part / .ytdl / 空文件 / yt-dlp 的 .f137.mp4 中间片） */
@@ -213,6 +373,64 @@ object VaultStore {
                 if (junk) runCatching { f.delete() }
             }
         }
+    }
+
+    // ---------------------------------------------------------------- HLS 断点缓存统计与清理
+
+    private fun hlsCacheDirs(context: Context): List<File> {
+        val found = ArrayList<File>()
+        runCatching {
+            dir(context).listFiles()?.forEach { f ->
+                if (f.isDirectory && f.name.startsWith(HLS_CACHE_PREFIX)) {
+                    found += f
+                }
+            }
+        }
+        runCatching {
+            val base = context.getExternalFilesDir(null) ?: context.filesDir
+            val workDir = File(base, "work")
+            if (workDir.isDirectory) {
+                workDir.listFiles()?.forEach { child ->
+                    if (!child.isDirectory) return@forEach
+                    if (child.name.startsWith(HLS_CACHE_PREFIX)) {
+                        found += child
+                    } else {
+                        child.listFiles()?.forEach { grand ->
+                            if (grand.isDirectory && grand.name.startsWith(HLS_CACHE_PREFIX)) {
+                                found += grand
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    private fun dirSizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
+        var sum = 0L
+        dir.listFiles()?.forEach { f ->
+            sum += if (f.isDirectory) dirSizeBytes(f) else f.length()
+        }
+        return sum
+    }
+
+    /** 统计当前所有 `.hls_cache_*` 断点缓存目录占用的总字节数 */
+    fun hlsCacheSizeBytes(context: Context): Long =
+        hlsCacheDirs(context).sumOf { dirSizeBytes(it) }
+
+    /** 一键清理所有 `.hls_cache_*` 断点缓存目录，返回释放的字节数 */
+    fun clearHlsCache(context: Context): Long {
+        var freed = 0L
+        hlsCacheDirs(context).forEach { d ->
+            val sz = dirSizeBytes(d)
+            if (runCatching { d.deleteRecursively() }.getOrDefault(false)) {
+                freed += sz
+            }
+        }
+        return freed
     }
 
     /**
@@ -245,7 +463,8 @@ object VaultStore {
             addedAt = System.currentTimeMillis(),
             mime = MediaExport.mimeOf(dst),
             ext = ext,
-            encrypted = false
+            encrypted = false,
+            durationMs = probeDurationMs(dst)
         )
         add(context, item)
         item
@@ -271,7 +490,7 @@ object VaultStore {
 
         Log.w(TAG, "vault: rename 失败，改用复制 $src -> $dst")
         return runCatching {
-            src.copyTo(dst, overwrite = true)
+            MediaExport.copyFileZeroCopy(src, dst)
             src.delete()
             true
         }.onFailure {
@@ -329,16 +548,42 @@ object VaultStore {
     @Synchronized
     fun delete(context: Context, item: Item): Boolean {
         val removed = runCatching { dataFile(context, item).delete() }.getOrDefault(false)
+        runCatching { thumbFile(context, item.id).delete() }
+        Prefs.clearPlaybackPosition(context, item.id)
         write(context, all(context).filterNot { it.id == item.id })
         return removed
+    }
+
+    /** 批量删除指定 id 的条目与底层文件，返回删除的条目数量 */
+    @Synchronized
+    fun deleteMany(context: Context, ids: Set<String>): Int {
+        if (ids.isEmpty()) return 0
+        val current = all(context)
+        val keep = ArrayList<Item>(current.size)
+        var removedCount = 0
+        for (item in current) {
+            if (item.id in ids) {
+                runCatching { dataFile(context, item).delete() }
+                runCatching { thumbFile(context, item.id).delete() }
+                Prefs.clearPlaybackPosition(context, item.id)
+                removedCount++
+            } else {
+                keep += item
+            }
+        }
+        if (removedCount > 0) {
+            write(context, keep)
+        }
+        return removedCount
     }
 
     /** 清空：删所有数据 + 元数据 */
     @Synchronized
     fun clearAll(context: Context) {
-        runCatching { dir(context).listFiles()?.forEach { it.delete() } }
-        cachedRaw = null
-        cachedItems = emptyList()
+        runCatching { dir(context).listFiles()?.forEach { it.deleteRecursively() } }
+        runCatching { thumbDir(context).listFiles()?.forEach { it.delete() } }
+        Prefs.clearAllPlaybackPositions(context)
+        cache = null
         write(context, emptyList())
     }
 

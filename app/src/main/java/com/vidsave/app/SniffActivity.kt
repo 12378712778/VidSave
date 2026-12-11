@@ -1,5 +1,7 @@
 package com.vidsave.app
 
+import com.vidsave.app.util.EdgeToEdgeHelper
+
 import android.annotation.SuppressLint
 import android.os.Bundle
 import android.os.Handler
@@ -29,6 +31,7 @@ import com.vidsave.app.databinding.ActivitySniffBinding
 import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
+import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VideoJson
 import java.net.URI
 import java.util.Collections
@@ -49,13 +52,21 @@ class SniffActivity : AppCompatActivity() {
         private const val MAX_PAYLOAD = 3_000_000
         /** 主页输入框里已经粘了链接时，直接带过来打开，省得再输一遍 */
         const val EXTRA_START_URL = "start_url"
+        private val HANDLE_RE = Regex("^[A-Za-z0-9_]{1,15}$")
     }
 
     private lateinit var b: ActivitySniffBinding
     private val handler = Handler(Looper.getMainLooper())
     private val parser = Executors.newSingleThreadExecutor()
 
-    private class Found(val url: String, val priority: Int, val fromApi: Boolean)
+    private class Found(
+        val url: String,
+        val priority: Int,
+        val fromApi: Boolean,
+        val summary: String
+    )
+
+    private class RowBind(var url: String = "", var referer: String? = null)
 
     private val found = Collections.synchronizedMap(LinkedHashMap<String, Found>())
     private val persisted = HashSet<String>()
@@ -78,6 +89,7 @@ class SniffActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         b = ActivitySniffBinding.inflate(layoutInflater)
         setContentView(b.root)
+        EdgeToEdgeHelper.applySystemBarPadding(b.root)
 
         b.btnGo.setOnClickListener { openInput() }
         b.etUrl.setOnEditorActionListener { _, _, _ ->
@@ -132,7 +144,11 @@ class SniffActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val u = request?.url?.toString()
-                if (!u.isNullOrBlank()) consider(u, fromApi = false)
+                if (!u.isNullOrBlank()) {
+                    // 顺手学习 X 最新的 GraphQL queryId（TweetResultByRestId），供直连快通道使用
+                    Prefs.captureXGraphqlQueryId(this@SniffActivity, u)
+                    consider(u, fromApi = false)
+                }
                 return null
             }
 
@@ -145,7 +161,11 @@ class SniffActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
-            ): Boolean = false
+            ): Boolean {
+                // 拦掉 tg: / intent: / twitter: 等唤起 App 协议，防止 t.me 自动跳转把页面炸成 ERR_UNKNOWN_URL_SCHEME
+                val scheme = request?.url?.scheme?.lowercase()
+                return scheme != null && scheme != "http" && scheme != "https"
+            }
         }
 
         b.webView.webChromeClient = object : WebChromeClient() {
@@ -287,7 +307,7 @@ class SniffActivity : AppCompatActivity() {
                     for (h in hits) {
                         if (found.size >= MAX_ITEMS) break
                         if (found.containsKey(h.url)) continue
-                        found[h.url] = Found(h.url, 1000 + h.bitrate / 1000, fromApi = true)
+                        found[h.url] = Found(h.url, 1000 + h.bitrate / 1000, fromApi = true, summary = describe(h.url, true))
                         added++
                     }
                 }
@@ -315,7 +335,7 @@ class SniffActivity : AppCompatActivity() {
         synchronized(found) {
             if (found.containsKey(url)) return
             if (found.size >= MAX_ITEMS) return
-            found[url] = Found(url, p, fromApi)
+            found[url] = Found(url, p, fromApi, describe(url, fromApi))
         }
         scheduleRefresh()
     }
@@ -330,32 +350,33 @@ class SniffActivity : AppCompatActivity() {
     }
 
     private fun rebuildList() {
-        val items = synchronized(found) {
-            found.values.sortedWith(
-                compareByDescending<Found> { it.priority }.thenBy { it.url }
-            )
-        }
+        val snapshot = synchronized(found) { ArrayList(found.values) }
+        snapshot.sortWith(compareByDescending<Found> { it.priority }.thenBy { it.url })
+        val items = snapshot
 
         val apiCount = items.count { it.fromApi }
-        b.tvFound.text = when {
+        val header = when {
             items.isEmpty() -> getString(R.string.sniff_idle)
             apiCount > 0 -> "共 ${items.size} 个（接口解析 $apiCount）"
             else -> "抓到 ${items.size} 个地址"
         }
+        if (b.tvFound.text != header) b.tvFound.text = header
 
         persistNew(items)
 
         val referer = b.webView.url
         val existingCount = b.mediaList.childCount
-        // 复用已创建的列表行 View，避免每次滚动销毁重建多达 600 个 View 引起主线程卡顿
+        // 复用已创建的列表行 View 与点击绑定，避免每次刷新重复构造 URI 与 200 个闭包
         items.forEachIndexed { idx, item ->
             val row: LinearLayout
             val title: TextView
             val btn: MaterialButton
+            val bind: RowBind
             if (idx < existingCount) {
                 row = b.mediaList.getChildAt(idx) as LinearLayout
                 title = row.getChildAt(0) as TextView
                 btn = row.getChildAt(1) as MaterialButton
+                bind = btn.tag as RowBind
             } else {
                 row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -368,6 +389,7 @@ class SniffActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.MIDDLE
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
+                bind = RowBind()
                 btn = MaterialButton(this).apply {
                     text = "下载"
                     textSize = 11f
@@ -379,14 +401,19 @@ class SniffActivity : AppCompatActivity() {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)
                     )
+                    tag = bind
+                    setOnClickListener {
+                        if (bind.url.isNotEmpty()) download(bind.url, bind.referer)
+                    }
                 }
                 row.addView(title)
                 row.addView(btn)
                 b.mediaList.addView(row)
             }
-            val label = "${idx + 1}. ${describe(item)}"
+            bind.url = item.url
+            bind.referer = referer
+            val label = "${idx + 1}. ${item.summary}"
             if (title.text != label) title.text = label
-            btn.setOnClickListener { download(item.url, referer) }
         }
         if (existingCount > items.size) {
             b.mediaList.removeViews(items.size, existingCount - items.size)
@@ -416,9 +443,9 @@ class SniffActivity : AppCompatActivity() {
         parser.execute { runCatching { HistoryStore.recordMany(appCtx, fresh) } }
     }
 
-    private fun describe(item: Found): String {
-        val host = runCatching { URI(item.url).host }.getOrNull() ?: ""
-        val path = item.url.substringBefore('?')
+    private fun describe(url: String, fromApi: Boolean): String {
+        val host = runCatching { URI(url).host }.getOrNull() ?: ""
+        val path = url.substringBefore('?')
         val kind = when {
             path.endsWith(".m3u8") -> "HLS"
             path.endsWith(".mpd") -> "DASH"
@@ -426,7 +453,7 @@ class SniffActivity : AppCompatActivity() {
             else -> "MP4"
         }
         val tail = path.substringAfterLast('/').take(34)
-        val tag = if (item.fromApi) "接口" else "请求"
+        val tag = if (fromApi) "接口" else "请求"
         return "$kind·$tag · $host\n$tail"
     }
 
@@ -473,7 +500,7 @@ class SniffActivity : AppCompatActivity() {
             if (base.contains("/media")) return base
             return "$base/media"
         }
-        if (s.matches(Regex("^[A-Za-z0-9_]{1,15}$"))) {
+        if (HANDLE_RE.matches(s)) {
             return "https://x.com/$s/media"
         }
         return null

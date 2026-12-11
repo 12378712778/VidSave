@@ -98,6 +98,7 @@ object PagePuller {
             private set
 
         private var started = false
+        private var hasInitSegment = false
         private var fos: FileOutputStream? = null
         private var key: ByteArray? = null
         private var keySpec: SecretKeySpec? = null
@@ -155,7 +156,10 @@ object PagePuller {
                     )
                 }
 
-                if (initB64.isNotBlank()) write(Base64.decode(initB64, Base64.DEFAULT))
+                if (initB64.isNotBlank()) {
+                    hasInitSegment = true
+                    write(Base64.decode(initB64, Base64.DEFAULT))
+                }
             } catch (t: Throwable) {
                 fail("初始化失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
             }
@@ -182,7 +186,8 @@ object PagePuller {
                     return
                 }
                 val raw = Base64.decode(b64, Base64.DEFAULT)
-                val plain = if (key == null || keyMethod == "NONE") raw else decrypt(raw, seq)
+                val decoded = if (key == null || keyMethod == "NONE") raw else decrypt(raw, seq)
+                val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
                 write(plain)
                 nextSeq = seq + 1
                 lastAt = SystemClock.elapsedRealtime()
@@ -327,6 +332,7 @@ object PagePuller {
             var finished = false
             var webView: WebView? = null
             var pageLoaded = false
+            var pageStartedAt = 0L
             var loadedAt = 0L
             var injectedAt = 0L
             var pageError: String? = null
@@ -385,6 +391,14 @@ object PagePuller {
                             finish(null)
                         }
 
+                        !pageLoaded && pageStartedAt > 0L && now - pageStartedAt > 6_000L -> {
+                            // 主文档已开始加载满 6 秒（被第三方广告/统计脚本拖住 onPageFinished），直接注入脚本开拉
+                            onLog("页面加载满 6s，提前注入拉分片脚本")
+                            pageLoaded = true
+                            loadedAt = now
+                            handler.post(this)
+                        }
+
                         !pageLoaded && now - startedAt > PAGE_TIMEOUT_MS -> {
                             val why = pageError?.let { "：$it" } ?: ""
                             onLog("页面 ${PAGE_TIMEOUT_MS / 1000}s 内没加载完$why")
@@ -422,6 +436,46 @@ object PagePuller {
             if (host != null) WindowSniffer.mount(host, wv)
             wv.addJavascriptInterface(bridge, BRIDGE)
             wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase()
+                    return scheme != null && scheme != "http" && scheme != "https"
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val rawUrl = request?.url?.toString() ?: return null
+                    val u = rawUrl.lowercase()
+                    // 严禁拦截伪装成 .png/.jpg/.gif 等图片后缀的 HLS 播放列表与媒体分片
+                    val looksLikeMedia = u.contains("/hls/") || u.contains("m3u8") ||
+                        u.contains("/api/hls/") || u.contains("/stream/") ||
+                        u.contains("auth=") || u.contains("exp=") ||
+                        u.contains("token=") || u.contains("sign=") ||
+                        playlistUrls.any { it.equals(rawUrl, ignoreCase = true) }
+                    if (looksLikeMedia) return null
+                    val path = u.substringBefore('?')
+                    val staticExt = path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+                        path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg") ||
+                        path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") ||
+                        path.endsWith(".css") || path.endsWith(".ico")
+                    val adHost = u.contains("playhubconnect") || u.contains("bkcdn.net") ||
+                        u.contains("adnet-a") || u.contains("adnet-b") ||
+                        u.contains("doubleclick") || u.contains("googlesyndication")
+                    if (staticExt || adHost) {
+                        return WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                    }
+                    return null
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (pageStartedAt == 0L) pageStartedAt = SystemClock.elapsedRealtime()
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (!pageLoaded) {
@@ -509,16 +563,31 @@ object PagePuller {
     return s.substring(i);
   }
   function wait(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
+  function fetchFlex(u){
+    return fetch(u, {credentials:'include'}).catch(function(){
+      // CDN 返回 Access-Control-Allow-Origin: * 时，credentials:'include' 会直接抛 Failed to fetch
+      return fetch(u, {credentials:'omit'});
+    });
+  }
   function getText(u){
-    return fetch(u, {credentials:'include'}).then(function(r){
+    return fetchFlex(u).then(function(r){
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.text().then(function(t){ return {text: t, st: r.status}; });
+      return r.text().then(function(t){ return {text: t, st: r.status, finalUrl: r.url || u}; });
     });
   }
   function getBytes(u){
-    return fetch(u, {credentials:'include'}).then(function(r){
+    return fetchFlex(u).then(function(r){
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.arrayBuffer().then(function(ab){ return {ab: ab, st: r.status}; });
+    });
+  }
+  function tryBytes(u, tries){
+    return getBytes(u).catch(function(e){
+      if (tries <= 1) {
+        var msg = (e && e.message) ? e.message : String(e);
+        throw new Error(msg + ' (' + String(u).slice(-48) + ')');
+      }
+      return wait(400).then(function(){ return tryBytes(u, tries - 1); });
     });
   }
   // 刚加载完时 Cloudflare 验证可能还没过，401 是暂时的
@@ -636,7 +705,7 @@ object PagePuller {
           (function(slot){
             var s = list[slot];
             inFlight++;
-            getBytes(s.uri).then(function(g){
+            tryBytes(s.uri, 2).then(function(g){
               inFlight--;
               if (failed) return;
               ready[slot] = g;
@@ -728,25 +797,47 @@ object PagePuller {
     });
   }
 
-  function runOne(u){
+  function extractJsonM3u8(raw){
+    try {
+      var s = String(raw || '').replace(/\\\//g, '/');
+      var m = /https?:\/\/[^"'\s<>\\]+?(?:\.m3u8|\/hls\/)[^"'\s<>\\]*/i.exec(s);
+      return m ? m[0] : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function runOne(u, depth){
+    depth = depth || 0;
     return tryText(u, 3).then(function(g){
+      var baseUrl = g.finalUrl || u;
       var body = cleanM3u(g.text);
-      if (body.indexOf('#EXTM3U') !== 0) throw new Error('拿到的不是播放列表');
-      var p = parse(body, u);
+      if (body.indexOf('#EXTM3U') !== 0) {
+        if (depth < 2 && body.charAt(0) === '{') {
+          var inner = extractJsonM3u8(body);
+          if (inner && inner !== u) {
+            log('接口返回 JSON，跟进真实播放地址：' + inner.slice(0, 110));
+            return runOne(inner, depth + 1);
+          }
+        }
+        throw new Error('拿到的不是播放列表（开头：' + body.slice(0, 60) + '）');
+      }
+      var p = parse(body, baseUrl);
       if (p.variants.length) {
         p.variants.sort(function(x, y){ return y.bw - x.bw; });
         var v = p.variants[0];
         log('主列表有 ' + p.variants.length + ' 个 variant，选 BANDWIDTH=' + v.bw + ' 的那个');
         return tryText(v.uri, 2).then(function(g2){
+          var subBase = g2.finalUrl || v.uri;
           var b2 = cleanM3u(g2.text);
           if (b2.indexOf('#EXTM3U') !== 0) throw new Error('子播放列表不是 m3u8');
-          var q = parse(b2, v.uri);
+          var q = parse(b2, subBase);
           if (!q.segs.length) throw new Error('子播放列表里没有分片');
-          return proceed(q, diagOf(q, v.uri, b2, v));
+          return proceed(q, diagOf(q, subBase, b2, v));
         });
       }
       if (!p.segs.length) throw new Error('播放列表里没有分片');
-      return proceed(p, diagOf(p, u, body, null));
+      return proceed(p, diagOf(p, baseUrl, body, null));
     });
   }
 

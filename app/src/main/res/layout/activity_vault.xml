@@ -128,6 +128,9 @@
         android:id="@+id/contentView"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:background="@color/page_bg"
+        android:focusable="true"
+        android:focusableInTouchMode="true"
         android:orientation="vertical"
         android:visibility="gone">
 
@@ -137,7 +140,7 @@
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingStart="14dp"
-            android:paddingTop="12dp"
+            android:paddingTop="4dp"
             android:paddingEnd="14dp"
             android:paddingBottom="4dp">
 
@@ -148,7 +151,7 @@
                 android:background="?android:attr/selectableItemBackground"
                 android:paddingStart="2dp"
                 android:paddingTop="8dp"
-                android:paddingEnd="14dp"
+                android:paddingEnd="12dp"
                 android:paddingBottom="8dp"
                 android:text="← 返回"
                 android:textColor="@color/brand"
@@ -163,29 +166,95 @@
                 android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/tvLockNow"
+                android:id="@+id/tvMore"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="?android:attr/selectableItemBackground"
-                android:paddingStart="10dp"
+                android:paddingStart="8dp"
                 android:paddingTop="8dp"
-                android:paddingEnd="2dp"
+                android:paddingEnd="8dp"
                 android:paddingBottom="8dp"
-                android:text="锁定"
-                android:textSize="12sp"
-                android:textColor="?android:attr/textColorSecondary" />
-        </LinearLayout>
+                android:text="设置"
+                android:textColor="@color/brand"
+                android:textSize="12.5sp" />
+</LinearLayout>
 
-        <TextView
-            android:id="@+id/tvSummary"
+        <!-- 体积概览 + 断点缓存一键清理 -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             android:paddingStart="16dp"
-            android:paddingEnd="16dp"
-            android:paddingBottom="8dp"
-            android:text="存放在应用专属目录，其他应用和相册都看不到"
-            android:textSize="11.5sp"
-            android:textColor="?android:attr/textColorSecondary" />
+            android:paddingEnd="14dp"
+            android:paddingBottom="6dp">
+
+            <TextView
+                android:id="@+id/tvSummary"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="存放在应用专属目录，其他应用和相册都看不到"
+                android:textSize="11.5sp"
+                android:textColor="?android:attr/textColorSecondary" />
+
+            <TextView
+                android:id="@+id/tvClearCache"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="?android:attr/selectableItemBackground"
+                android:paddingStart="8dp"
+                android:paddingTop="4dp"
+                android:paddingEnd="4dp"
+                android:paddingBottom="4dp"
+                android:text="清缓存"
+                android:textColor="@color/brand"
+                android:textSize="11.5sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- 搜索 + 排序 + 多选栏 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="8dp">
+
+            <EditText
+                android:id="@+id/etSearch"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_search_box"
+                android:hint="搜索标题…"
+                android:imeOptions="actionSearch"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:textSize="12.5sp" />
+
+            <TextView
+                android:id="@+id/tvStarFilter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:background="?android:attr/selectableItemBackground"
+                android:foreground="?android:attr/selectableItemBackground"
+                android:paddingStart="9dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="9dp"
+                android:paddingBottom="6dp"
+                android:text="☆收藏"
+                android:textColor="?android:attr/textColorSecondary"
+                android:textSize="11.5sp" />
+
+
+        </LinearLayout>
 
         <FrameLayout
             android:layout_width="match_parent"
@@ -197,7 +266,8 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:clipToPadding="false"
-                android:paddingBottom="12dp" />
+                android:paddingTop="2dp"
+                android:paddingBottom="16dp" />
 
             <TextView
                 android:id="@+id/tvEmpty"
@@ -212,18 +282,99 @@
                 android:visibility="gone" />
         </FrameLayout>
 
-        <TextView
-            android:id="@+id/tvTip"
+        <!-- 多选批量操作底栏 -->
+        <LinearLayout
+            android:id="@+id/batchBar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="@drawable/bg_log"
+            android:background="?android:attr/colorBackground"
+            android:elevation="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             android:paddingStart="14dp"
-            android:paddingTop="9dp"
+            android:paddingTop="8dp"
             android:paddingEnd="14dp"
-            android:paddingBottom="9dp"
-            android:text="点条目播放 · 长按可导出到下载目录或删除"
-            android:textSize="11sp"
-            android:textColor="?android:attr/textColorSecondary" />
+            android:paddingBottom="10dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvBatchCount"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="已选 0 项"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvBatchStar"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="?android:attr/selectableItemBackground"
+                android:paddingStart="8dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="8dp"
+                android:text="收藏"
+                android:textColor="@color/brand"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvBatchRename"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="?android:attr/selectableItemBackground"
+                android:paddingStart="8dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="8dp"
+                android:text="重命名"
+                android:textColor="@color/brand"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvSelectAll"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="?android:attr/selectableItemBackground"
+                android:paddingStart="10dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="8dp"
+                android:text="全选"
+                android:textColor="@color/brand"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvBatchExport"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="?android:attr/selectableItemBackground"
+                android:paddingStart="10dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="8dp"
+                android:text="导出"
+                android:textColor="@color/brand"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvBatchDelete"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="?android:attr/selectableItemBackground"
+                android:paddingStart="10dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="4dp"
+                android:paddingBottom="8dp"
+                android:text="删除"
+                android:textColor="#D32F2F"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
     </LinearLayout>
 
 </FrameLayout>

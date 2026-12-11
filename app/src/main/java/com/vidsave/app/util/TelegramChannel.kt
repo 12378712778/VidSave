@@ -1,32 +1,22 @@
 package com.vidsave.app.util
 
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 
 /**
  * Telegram 公开频道的历史帖子。
  *
- * yt-dlp 的 `telegram:embed` 只能下 `t.me/<频道>/<帖子号>` 这一条公开帖（它取
- * `?embed=1` 的页面里的 `<video src>`）。要「把频道最近的视频都抓下来」，缺的是
- * 「把帖子号列出来」这一步 —— 公开频道有服务端渲染的网页预览 `https://t.me/s/<频道>`，
- * 不用登录、不用 API 凭据，HTML 里每条消息都带 `data-post="频道/号"`，
- * 往前翻页用 `?before=<本页最小的号>`。
+ * 公开频道有服务端渲染的网页预览 `https://t.me/s/<频道>`，不用登录、不用 API 凭据，
+ * HTML 里每条消息都带 `data-post="频道/号"`，往前翻页用 `?before=<本页最小的号>`。
  *
- * 限制：只支持开着网页预览的公开频道；私密频道、群组、关了预览的频道列不出东西。
- * 一页大约 20 条，翻页之间要停一下，别把 t.me 打到 429。
+ * 3.1.0 升级：
+ * - 支持流式回调 [onPageVideos]：第 1 页一扒完立刻入队开下，无需干等 15 页全翻完；
+ * - 翻页遇到 HTTP 429 自动指数退避重试（2s → 4s）。
  */
 object TelegramChannel {
-
-    private const val TAG = "VidSave"
-    private const val UA =
-        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     /** t.me 上的功能路径，不是频道名 */
     private val RESERVED = setOf(
@@ -36,7 +26,6 @@ object TelegramChannel {
 
     private val NAME_RE = Regex("""^[A-Za-z0-9_]{3,40}$""")
     private val POST_RE = Regex("""data-post="([^"/]+)/(\d+)"""")
-
     private val INLINE_VIDEO_SRC_RE =
         Regex("""<video[^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
 
@@ -51,7 +40,7 @@ object TelegramChannel {
 
     /**
      * 这个链接是不是「频道本身」。是就返回频道名；是某一条帖子、私密邀请、
-     * 或者根本不是 Telegram 链接，返回 null —— 单条帖子交给 yt-dlp 的 telegram:embed。
+     * 或者根本不是 Telegram 链接，返回 null —— 单条帖子交给直连快通道 / yt-dlp。
      */
     fun channelOf(raw: String): String? {
         val t = raw.trim()
@@ -72,16 +61,16 @@ object TelegramChannel {
         return name.takeIf { NAME_RE.matches(it) }
     }
 
-    /** 把频道最近的帖子列出来，新的在前 */
+    /**
+     * 把频道最近的帖子列出来，新的在前。
+     * 传入 [onPageVideos] 时，每翻完一页立刻回调本页新增的带视频帖子，实现边扒边下。
+     */
     suspend fun collect(
         channel: String,
         maxPosts: Int = 200,
         maxPages: Int = 15,
-        /**
-         * 频道预览站点的根地址。线上永远是 `https://t.me`；
-         * 留这个参数只是为了本地 `MockWebServer` 能真跑一遍翻页逻辑。
-         */
         baseUrl: String = "https://t.me",
+        onPageVideos: ((List<Post>) -> Unit)? = null,
         onLog: (String) -> Unit
     ): List<Post> = withContext(Dispatchers.IO) {
         val out = LinkedHashMap<Long, Post>()
@@ -94,7 +83,7 @@ object TelegramChannel {
             } else {
                 "$root/s/$channel?before=$before"
             }
-            val html = fetch(url)
+            val html = fetchWithBackoff(url, onLog)
             if (html == null) {
                 onLog("第 $page 页拉不下来（网络 / 代理 / 被限流），停止翻页")
                 break
@@ -106,11 +95,17 @@ object TelegramChannel {
                 break
             }
 
-            var added = 0
-            for (p in posts) if (out.putIfAbsent(p.id, p) == null) added++
+            val newlyAdded = ArrayList<Post>(posts.size)
+            for (p in posts) {
+                if (out.putIfAbsent(p.id, p) == null) newlyAdded.add(p)
+            }
+            val pageVideos = newlyAdded.filter { it.hasVideo }.sortedByDescending { it.id }
             onLog("第 $page 页：${posts.size} 条，带视频 ${posts.count { it.hasVideo }} 条")
+            if (pageVideos.isNotEmpty()) {
+                onPageVideos?.invoke(pageVideos)
+            }
 
-            if (added == 0) {
+            if (newlyAdded.isEmpty()) {
                 onLog("这一页没有新帖子，停止翻页")
                 break
             }
@@ -135,7 +130,6 @@ object TelegramChannel {
             if (!ch.equals(channel, ignoreCase = true)) continue
             val id = m.groupValues[2].toLongOrNull() ?: continue
 
-            // 原地扫描 [start, limit) 区间，避免每条消息分配最多 80KB 的 substring
             val start = m.range.first
             val nextStart = if (i + 1 < hits.size) hits[i + 1].range.first else html.length
             val limit = minOf(nextStart, start + 80_000)
@@ -152,12 +146,38 @@ object TelegramChannel {
         return out
     }
 
-    private fun fetch(url: String): String? =
-        NetClient.getText(
-            url = url,
-            connectMs = 20_000L,
-            readMs = 20_000L,
-            maxBytes = 4 * 1024 * 1024,
-            accept = "text/html,*/*;q=0.8"
-        )
+    private suspend fun fetchWithBackoff(url: String, onLog: (String) -> Unit): String? {
+        val client = NetClient.withTimeouts(20_000L, 20_000L)
+        val maxBytes = 4 * 1024 * 1024
+        for (attempt in 0..2) {
+            try {
+                val req = NetClient.browserRequest(url, accept = "text/html,*/*;q=0.8").build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 && attempt < 2) {
+                        val waitMs = 2000L * (1 shl attempt)
+                        onLog("Telegram 限流（429），退避 ${waitMs / 1000} 秒后重试…")
+                        delay(waitMs)
+                        return@use
+                    }
+                    if (!resp.isSuccessful) return null
+                    val body = resp.body ?: return null
+                    val baos = ByteArrayOutputStream(128 * 1024)
+                    val buf = ByteArray(32 * 1024)
+                    body.byteStream().use { ins ->
+                        var total = 0
+                        while (total < maxBytes) {
+                            val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
+                            if (n <= 0) break
+                            baos.write(buf, 0, n)
+                            total += n
+                        }
+                    }
+                    return baos.toString(Charsets.UTF_8.name())
+                }
+            } catch (_: Throwable) {
+                return null
+            }
+        }
+        return null
+    }
 }

@@ -3,9 +3,6 @@ package com.vidsave.app.util
 import android.content.Context
 import android.util.Log
 import android.webkit.CookieManager
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * 先把页面 HTML 拉下来，直接在源码里找流地址 —— 不依赖 WebView。
@@ -17,10 +14,6 @@ import java.net.URL
 object PageSniffer {
 
     private const val TAG = "VidSave"
-
-    private const val UA =
-        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     /** 裸的媒体地址；容忍 \/ 转义和 query string */
     private val MEDIA_RE = Regex(
@@ -115,8 +108,19 @@ object PageSniffer {
             p.contains(".m3u8") || p.contains("/hls/") || p.contains("/mp4/")
     }
 
+    private val RES_RE = Regex("""/(\d{3,4})x(\d{3,4})/""")
+
     private fun score(url: String): Int {
         val u = url.lowercase()
+        // X/Twitter 的 video.twimg.com 直链 mp4 就是完整正片，比塞回 yt-dlp 跑 HLS 稳得多
+        if (u.contains("twimg.com") && u.contains(".mp4")) {
+            val resBonus = RES_RE.find(u)?.let { m ->
+                val w = m.groupValues[1].toLongOrNull() ?: 0L
+                val h = m.groupValues[2].toLongOrNull() ?: 0L
+                ((w * h) / 100_000L).toInt().coerceIn(0, 30)
+            } ?: 0
+            return 110 + resBonus
+        }
         return when {
             u.contains(".m3u8") -> 96
             u.contains(".mp4") -> 92
@@ -125,41 +129,19 @@ object PageSniffer {
         }
     }
 
+    /**
+     * 复用 NetClient 全局 OkHttpClient（HTTP/2 多路复用 + 48 连接池 + 透明 GZIP + 5 分钟 DNS 缓存），
+     * 避免裸 HttpURLConnection 每次建连/TLS 握手带来的额外延迟。
+     */
     private fun get(pageUrl: String): String {
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(pageUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 20_000
-                setRequestProperty("User-Agent", UA)
-                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-                runCatching {
-                    CookieManager.getInstance().getCookie(pageUrl)?.let {
-                        setRequestProperty("Cookie", it)
-                    }
-                }
-            }
-            if (conn.responseCode !in 200..299) {
-                return ""
-            }
-            // 一次性字节缓冲再解码 UTF-8，避免按 8KB 分片解码产生多字节字符截断与多余字符串分配
-            val maxBytes = 4 * 1024 * 1024
-            val baos = ByteArrayOutputStream(64 * 1024)
-            val buf = ByteArray(32 * 1024)
-            conn.inputStream.use { ins ->
-                var total = 0
-                while (total < maxBytes) {
-                    val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
-                    if (n <= 0) break
-                    baos.write(buf, 0, n)
-                    total += n
-                }
-            }
-            return baos.toString(Charsets.UTF_8.name())
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+        val cookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+        return NetClient.getText(
+            url = pageUrl,
+            connectMs = 15_000L,
+            readMs = 20_000L,
+            maxBytes = 4 * 1024 * 1024,
+            accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            cookie = cookie
+        ) ?: ""
     }
 }

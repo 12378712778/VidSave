@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand">#64B5F6</color>
+    <color name="brand_light">#1B2D44</color>
+    <color name="brand_dark">#90CAF9</color>
+    <color name="surface_muted">#181D25</color>
+    <color name="page_bg">#10141A</color>
+    <color name="card_bg">#161B23</color>
+    <color name="card_stroke">#262E3B</color>
+    <color name="pill_bg">#1B2D44</color>
+    <color name="pill_neutral_bg">#1D232E</color>
+    <color name="search_bg">#161B23</color>
+    <color name="console_bg">#171C24</color>
+    <color name="console_stroke">#00000000</color>
+    <color name="console_text">#CBD5E1</color>
+    <color name="divider_soft">#222A36</color>
+</resources>

@@ -1,6 +1,7 @@
 package com.vidsave.app.util
 
 import android.media.MediaCodec
+import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -21,7 +22,12 @@ import java.nio.ByteBuffer
 object Mp4Mux {
 
     private const val TAG = "VidSave"
-    private const val BUF_SIZE = 1 shl 20
+    private const val BUF_SIZE = 4 shl 20
+
+    /** 复用 4MB 堆外直接缓冲区，减少百兆/GB 级封装时的 JNI 拷贝与内存抖动 */
+    private val DIRECT_BUF = object : ThreadLocal<ByteBuffer>() {
+        override fun initialValue(): ByteBuffer = ByteBuffer.allocateDirect(BUF_SIZE)
+    }
 
     class Result(val ok: Boolean, val message: String = "")
 
@@ -134,7 +140,7 @@ object Mp4Mux {
             m.start()
             started = true
 
-            val buf = ByteBuffer.allocateDirect(BUF_SIZE)
+            val buf = DIRECT_BUF.get()!!
             val info = MediaCodec.BufferInfo()
 
             var vTime = vEx.sampleTime
@@ -197,13 +203,25 @@ object Mp4Mux {
      * 主要用来收拾 HLS 下来的 .ts —— 没有 ffmpeg 时 yt-dlp 只能落一个 ts，
      * 而 MediaExtractor 认 MPEG-TS，所以这里能把它转成通用的 mp4。
      */
+    /**
+     * 零中间文件直封：直接从 [MediaDataSource]（如 [SegmentedMediaDataSource]）读取多片 TS/fMP4
+     * 并封装成单个 mp4，彻底省去 GB 级临时 .ts 文件的磁盘读写。
+     */
+    fun remuxToMp4(dataSource: MediaDataSource, out: File): Result {
+        return remuxWithSetup(out) { ex -> ex.setDataSource(dataSource) }
+    }
+
     fun remuxToMp4(src: File, out: File): Result {
+        return remuxWithSetup(out) { ex -> ex.setDataSource(src.absolutePath) }
+    }
+
+    private fun remuxWithSetup(out: File, attach: (MediaExtractor) -> Unit): Result {
         val ex = MediaExtractor()
         var muxer: MediaMuxer? = null
         var started = false
         var ok = false
         try {
-            ex.setDataSource(src.absolutePath)
+            attach(ex)
             val trackCount = ex.trackCount
             val trackMap = IntArray(trackCount) { -1 }
             var pickedCount = 0
@@ -231,7 +249,7 @@ object Mp4Mux {
             m.start()
             started = true
 
-            val buf = ByteBuffer.allocateDirect(BUF_SIZE)
+            val buf = DIRECT_BUF.get()!!
             val info = MediaCodec.BufferInfo()
             while (true) {
                 buf.clear()

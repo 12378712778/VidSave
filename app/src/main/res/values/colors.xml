@@ -1,7 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="brand">#185FA5</color>
-    <color name="brand_light">#E6F1FB</color>
-    <color name="brand_dark">#0C447C</color>
-    <color name="surface_muted">#F1EFE8</color>
+    <color name="brand">#1565C0</color>
+    <color name="brand_light">#E8F1FC</color>
+    <color name="brand_dark">#0D47A1</color>
+    <color name="surface_muted">#F2F3EE</color>
+    <color name="page_bg">#FFFFFF</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="card_stroke">#E5E7EB</color>
+    <color name="pill_bg">#E8F1FC</color>
+    <color name="pill_neutral_bg">#F3F4F6</color>
+    <color name="search_bg">#FFFFFF</color>
+    <color name="console_bg">#F2F3EE</color>
+    <color name="console_stroke">#00000000</color>
+    <color name="console_text">#374151</color>
+    <color name="divider_soft">#EEF0F3</color>
 </resources>

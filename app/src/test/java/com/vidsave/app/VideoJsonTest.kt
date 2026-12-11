@@ -123,4 +123,29 @@ class VideoJsonTest {
         """.trimIndent()
         assertTrue(VideoJson.extract(noUrl).isEmpty())
     }
+
+    @Test
+    fun extract_handlesBracesInsideStringsAndLargePayload() {
+        val noise = "x".repeat(50_000)
+        val payload = """
+            {
+              "padding": "$noise",
+              "tweet": {
+                "full_text": "hello \"video_info\": { fake } } world",
+                "video_info": {
+                  "aspect_ratio": [16, 9],
+                  "note": "brace } inside string",
+                  "variants": [
+                    {"bitrate": 432000, "content_type": "video/mp4", "url": "https://video.twimg.com/low.mp4"},
+                    {"bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/best.mp4"}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val hits = VideoJson.extract(payload)
+        assertEquals(1, hits.size)
+        assertEquals("https://video.twimg.com/best.mp4", hits[0].url)
+        assertEquals(2176000, hits[0].bitrate)
+    }
 }

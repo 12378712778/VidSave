@@ -138,4 +138,61 @@ class DirectDownloaderTest {
         assertTrue(res is DirectDownloader.Result.Failed)
         assertEquals(0, tmpDir.listFiles()?.size ?: 0)
     }
+
+    @Test
+    fun download_resumesFromPersistedPartAndMeta() = runBlocking {
+        val payload = fakeMp4(128 * 1024)
+        // 预先写入前两块完整内容到 .part，并在 .part.meta 标记前 2 个 worker 已完成
+        val partFile = File(tmpDir, "resumed.mp4.part")
+        val metaFile = File(tmpDir, "resumed.mp4.part.meta")
+        val workers = 4
+        val partSize = (payload.size + workers - 1) / workers
+        val partial = ByteArray(payload.size)
+        System.arraycopy(payload, 0, partial, 0, partSize * 2)
+        partFile.writeBytes(partial)
+        metaFile.writeText("${payload.size}|$workers|${partSize};${partSize * 2};${partSize * 2};${partSize * 3}")
+
+        val rangeRequests = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "HEAD") {
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Length", payload.size)
+                        .addHeader("Accept-Ranges", "bytes")
+                        .addHeader("Content-Type", "video/mp4")
+                }
+                rangeRequests.incrementAndGet()
+                val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(400)
+                val parts = range.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt()
+                val slice = payload.copyOfRange(start, end + 1)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .addHeader("Content-Length", slice.size)
+                    .setBody(Buffer().write(slice))
+            }
+        }
+
+        val logs = mutableListOf<String>()
+        val res = DirectDownloader.download(
+            url = server.url("/resumed.mp4").toString(),
+            referer = null,
+            cookie = null,
+            outDir = tmpDir,
+            baseName = "resumed",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> },
+            rangeThresholdBytes = 32 * 1024L
+        )
+
+        assertTrue("断点续传应成功，实际 $res", res is DirectDownloader.Result.Success)
+        val out = (res as DirectDownloader.Result.Success).file
+        assertArrayEquals(payload, out.readBytes())
+        assertEquals("应只请求剩余 2 个分片", 2, rangeRequests.get())
+        assertTrue(logs.any { it.contains("断点进度") })
+        assertTrue("完成后应清理 meta 文件", !metaFile.exists())
+    }
 }

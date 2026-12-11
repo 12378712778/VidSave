@@ -5,6 +5,8 @@ import android.webkit.CookieManager
 import androidx.test.core.app.ApplicationProvider
 import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.HistoryStore
+import com.vidsave.app.util.DirectDownloader
+import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VaultAuth
 import com.vidsave.app.util.VaultStore
 import org.junit.Assert.assertEquals
@@ -333,6 +335,21 @@ class StoresTest {
     }
 
     @Test
+    fun historyStore_resetStaleDownloadingOnlyResetsInactive() {
+        HistoryStore.markStatus(context, "https://a.com/stale.mp4", HistoryStore.STATUS_DOWNLOADING)
+        HistoryStore.markStatus(context, "https://a.com/active.mp4", HistoryStore.STATUS_DOWNLOADING)
+        HistoryStore.markStatus(context, "https://a.com/done.mp4", HistoryStore.STATUS_DONE)
+
+        val changed = HistoryStore.resetStaleDownloading(context, setOf("https://a.com/active.mp4"))
+        assertEquals(1, changed)
+
+        val byUrl = HistoryStore.all(context).associateBy { it.url }
+        assertEquals(HistoryStore.STATUS_FAILED, byUrl["https://a.com/stale.mp4"]?.status)
+        assertEquals(HistoryStore.STATUS_DOWNLOADING, byUrl["https://a.com/active.mp4"]?.status)
+        assertEquals(HistoryStore.STATUS_DONE, byUrl["https://a.com/done.mp4"]?.status)
+    }
+
+    @Test
     fun historyStore_helpersUsePureLogic() {
         assertEquals("HLS", HistoryStore.kindOfUrl("https://a.com/x.m3u8?t=1"))
         assertEquals("DASH", HistoryStore.kindOfUrl("https://a.com/x.mpd"))
@@ -346,5 +363,165 @@ class StoresTest {
         assertEquals("1 KB", HistoryStore.humanSize(1024))
         assertEquals("1.0 MB", HistoryStore.humanSize(1024L * 1024))
         assertEquals("1.00 GB", HistoryStore.humanSize(1024L * 1024 * 1024))
+    }
+
+    @Test
+    fun vaultStore_renameUpdateDurationAndDeleteMany() {
+        val dir = VaultStore.dir(context)
+        val f1 = writeFakeMp4(dir, "id1.mp4")
+        val f2 = writeFakeMp4(dir, "id2.mp4")
+        val f3 = writeFakeMp4(dir, "id3.mp4")
+
+        val i1 = VaultStore.register(context, "id1", f1, "原始一.mp4")
+        val i2 = VaultStore.register(context, "id2", f2, "原始二.mp4")
+        val i3 = VaultStore.register(context, "id3", f3, "原始三.mp4")
+
+        assertTrue(VaultStore.rename(context, i1.id, "改名一.mp4"))
+        assertFalse(VaultStore.rename(context, i1.id, "   "))
+        assertTrue(VaultStore.updateDuration(context, i1.id, 1_770_000L))
+
+        val loaded1 = VaultStore.all(context).first { it.id == i1.id }
+        assertEquals("改名一.mp4", loaded1.name)
+        assertEquals(1_770_000L, loaded1.durationMs)
+        assertEquals("29:30", loaded1.durationText())
+        assertEquals("1:05:12", VaultStore.formatDuration(3_912_000L))
+        assertEquals("", VaultStore.formatDuration(0L))
+
+        Prefs.setPlaybackPositionMs(context, i1.id, 45_000L)
+        Prefs.setPlaybackPositionMs(context, i2.id, 90_000L)
+
+        val removed = VaultStore.deleteMany(context, setOf(i1.id, i2.id))
+        assertEquals(2, removed)
+        assertFalse(f1.exists())
+        assertFalse(f2.exists())
+        assertTrue(f3.exists())
+        assertEquals(listOf(i3.id), VaultStore.all(context).map { it.id })
+        assertEquals(0L, Prefs.playbackPositionMs(context, i1.id))
+        assertEquals(0L, Prefs.playbackPositionMs(context, i2.id))
+    }
+
+    @Test
+    fun vaultStore_hlsCacheSizeAndClear() {
+        val vaultCache = File(VaultStore.dir(context), ".hls_cache_abcd1234").apply { mkdirs() }
+        File(vaultCache, "000000.seg").writeBytes(ByteArray(1024))
+        File(vaultCache, "000001.seg").writeBytes(ByteArray(2048))
+
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        val workCache = File(File(base, "work/job1"), ".hls_cache_99887766").apply { mkdirs() }
+        File(workCache, "000000.seg").writeBytes(ByteArray(512))
+
+        assertEquals(3584L, VaultStore.hlsCacheSizeBytes(context))
+
+        val freed = VaultStore.clearHlsCache(context)
+        assertEquals(3584L, freed)
+        assertEquals(0L, VaultStore.hlsCacheSizeBytes(context))
+        assertFalse(vaultCache.exists())
+        assertFalse(workCache.exists())
+    }
+
+    @Test
+    fun prefs_privacySortAndPlaybackPosition() {
+        assertTrue(Prefs.vaultPrivacyMask(context))
+        Prefs.setVaultPrivacyMask(context, false)
+        assertFalse(Prefs.vaultPrivacyMask(context))
+        Prefs.setVaultPrivacyMask(context, true)
+
+        assertEquals(Prefs.SORT_TIME, Prefs.vaultSortMode(context))
+        Prefs.setVaultSortMode(context, Prefs.SORT_SIZE)
+        assertEquals(Prefs.SORT_SIZE, Prefs.vaultSortMode(context))
+        Prefs.setVaultSortMode(context, Prefs.SORT_NAME)
+        assertEquals(Prefs.SORT_NAME, Prefs.vaultSortMode(context))
+        Prefs.setVaultSortMode(context, "unknown")
+        assertEquals(Prefs.SORT_TIME, Prefs.vaultSortMode(context))
+
+        assertEquals(0L, Prefs.playbackPositionMs(context, "vid_x"))
+        Prefs.setPlaybackPositionMs(context, "vid_x", 123_456L)
+        assertEquals(123_456L, Prefs.playbackPositionMs(context, "vid_x"))
+        Prefs.clearPlaybackPosition(context, "vid_x")
+        assertEquals(0L, Prefs.playbackPositionMs(context, "vid_x"))
+    }
+
+    @Test
+    fun vaultAuth_decoyPasswordVerifyModeAndClear() {
+        VaultAuth.setPassword(context, "real1234")
+        assertFalse(VaultAuth.hasDecoyPassword(context))
+
+        VaultAuth.setDecoyPassword(context, "fake5678")
+        assertTrue(VaultAuth.hasDecoyPassword(context))
+
+        assertEquals(VaultAuth.RESULT_REAL, VaultAuth.verifyMode(context, "real1234"))
+        assertEquals(VaultAuth.RESULT_DECOY, VaultAuth.verifyMode(context, "fake5678"))
+        assertEquals(0, VaultAuth.failCount(context))
+
+        assertEquals(VaultAuth.RESULT_FAIL, VaultAuth.verifyMode(context, "wrong000"))
+        assertEquals(1, VaultAuth.failCount(context))
+
+        // Decoy login also clears fail count
+        assertEquals(VaultAuth.RESULT_DECOY, VaultAuth.verifyMode(context, "fake5678"))
+        assertEquals(0, VaultAuth.failCount(context))
+
+        VaultAuth.clearDecoyPassword(context)
+        assertFalse(VaultAuth.hasDecoyPassword(context))
+        assertEquals(VaultAuth.RESULT_FAIL, VaultAuth.verifyMode(context, "fake5678"))
+    }
+
+    @Test
+    fun prefs_thumbsConcurrencyAndQualityDefaults() {
+        assertFalse("缩略图必须默认关闭", Prefs.vaultShowThumbnails(context))
+        Prefs.setVaultShowThumbnails(context, true)
+        assertTrue(Prefs.vaultShowThumbnails(context))
+        Prefs.setVaultShowThumbnails(context, false)
+
+        assertEquals(3, Prefs.maxConcurrentTasks(context))
+        Prefs.setMaxConcurrentTasks(context, 2)
+        assertEquals(2, Prefs.maxConcurrentTasks(context))
+        Prefs.setMaxConcurrentTasks(context, 99)
+        assertEquals(3, Prefs.maxConcurrentTasks(context))
+        Prefs.setMaxConcurrentTasks(context, 0)
+        assertEquals(1, Prefs.maxConcurrentTasks(context))
+        Prefs.setMaxConcurrentTasks(context, 3)
+
+        assertEquals(Prefs.QUALITY_BEST, Prefs.qualityPref(context))
+        Prefs.setQualityPref(context, Prefs.QUALITY_720)
+        assertEquals(Prefs.QUALITY_720, Prefs.qualityPref(context))
+        Prefs.setQualityPref(context, Prefs.QUALITY_480)
+        assertEquals(Prefs.QUALITY_480, Prefs.qualityPref(context))
+        Prefs.setQualityPref(context, "invalid")
+        assertEquals(Prefs.QUALITY_BEST, Prefs.qualityPref(context))
+    }
+
+    @Test
+    fun vaultStore_toggleStarPersists() {
+        val dir = VaultStore.dir(context)
+        val f = writeFakeMp4(dir, "star01.mp4")
+        val item = VaultStore.register(context, "star01", f, "收藏测试.mp4")
+        assertFalse(item.starred)
+
+        assertTrue(VaultStore.toggleStar(context, item.id))
+        assertTrue(VaultStore.all(context).first { it.id == item.id }.starred)
+
+        assertFalse(VaultStore.toggleStar(context, item.id))
+        assertFalse(VaultStore.all(context).first { it.id == item.id }.starred)
+    }
+
+    @Test
+    fun prefs_playerSpeedAndAutoNext() {
+        assertEquals(1.0f, Prefs.playerSpeed(context), 0.001f)
+        Prefs.setPlayerSpeed(context, 1.5f)
+        assertEquals(1.5f, Prefs.playerSpeed(context), 0.001f)
+        Prefs.setPlayerSpeed(context, 1.0f)
+
+        assertFalse(Prefs.playerAutoNext(context))
+        Prefs.setPlayerAutoNext(context, true)
+        assertTrue(Prefs.playerAutoNext(context))
+        Prefs.setPlayerAutoNext(context, false)
+    }
+
+    @Test
+    fun directDownloader_workStealingChunkAndWorkerSizing() {
+        assertEquals(2L * 1024 * 1024, DirectDownloader.computeChunkSize(40L * 1024 * 1024))
+        assertEquals(12, DirectDownloader.computeWorkers(40L * 1024 * 1024, 20))
+        assertEquals(8, DirectDownloader.computeWorkers(12L * 1024 * 1024, 6).coerceAtMost(6).let { DirectDownloader.computeWorkers(12L * 1024 * 1024, 10) })
+        assertEquals(6, DirectDownloader.computeWorkers(6L * 1024 * 1024, 8))
     }
 }

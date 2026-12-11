@@ -11,6 +11,7 @@ import java.util.Locale
  * 抓取/下载历史。X 官方不给观看记录，我们自己留一份。
  *
  * 存在 SharedPreferences 的一个 JSON 数组里，最多 [MAX_ITEMS] 条，按时间倒序。
+ * v3.8.0 架构优化：原子内存快照 + O(1) URL 哈希索引，消除多线程撕裂读与高频查重线性扫描。
  */
 object HistoryStore {
 
@@ -28,12 +29,15 @@ object HistoryStore {
             SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     }
 
-    /** 内存快照缓存：避免每次读取都全量 JSONArray 反序列化 */
-    @Volatile
-    private var cachedRaw: String? = null
+    /** 原子内存快照缓存：同时持有列表与 O(1) URL 索引，避免反复反序列化与线性查重 */
+    private data class CacheSnapshot(
+        val raw: String,
+        val items: List<Item>,
+        val byUrl: Map<String, Item>
+    )
 
     @Volatile
-    private var cachedItems: List<Item> = emptyList()
+    private var cache: CacheSnapshot? = null
 
     data class Item(
         val url: String,
@@ -59,9 +63,21 @@ object HistoryStore {
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
-    fun all(context: Context): List<Item> {
-        val raw = prefs(context).getString(KEY, null) ?: return emptyList()
-        if (raw == cachedRaw) return cachedItems
+    private fun buildIndex(items: List<Item>): Map<String, Item> {
+        val map = HashMap<String, Item>(items.size * 2 + 8)
+        for (item in items) {
+            map.putIfAbsent(item.url, item)
+            if (item.pageUrl.isNotBlank()) {
+                map.putIfAbsent(item.pageUrl, item)
+            }
+        }
+        return map
+    }
+
+    private fun snapshot(context: Context): CacheSnapshot? {
+        val raw = prefs(context).getString(KEY, null) ?: return null
+        val snap = cache
+        if (snap != null && snap.raw == raw) return snap
         val parsed = runCatching {
             val arr = JSONArray(raw)
             val out = ArrayList<Item>(arr.length())
@@ -83,9 +99,15 @@ object HistoryStore {
             }
             out
         }.getOrDefault(emptyList())
-        cachedRaw = raw
-        cachedItems = parsed
-        return parsed
+        return CacheSnapshot(raw, parsed, buildIndex(parsed)).also { cache = it }
+    }
+
+    fun all(context: Context): List<Item> = snapshot(context)?.items ?: emptyList()
+
+    /** O(1) 按 URL 或 pageUrl 查重/查询历史记录 */
+    fun findByUrl(context: Context, url: String): Item? {
+        if (url.isBlank()) return null
+        return snapshot(context)?.byUrl?.get(url)
     }
 
     private fun write(context: Context, items: List<Item>) {
@@ -107,8 +129,7 @@ object HistoryStore {
             )
         }
         val json = arr.toString()
-        cachedRaw = json
-        cachedItems = trimmed
+        cache = CacheSnapshot(json, trimmed, buildIndex(trimmed))
         prefs(context).edit().putString(KEY, json).apply()
     }
 
@@ -241,6 +262,26 @@ object HistoryStore {
         write(context, list)
     }
 
+    /**
+     * 把进程重启或异常中断后遗留的「下载中…」重置成「失败」，避免历史页永远卡在「排队中」点不动。
+     * [activeUrls] 里的 URL 正在当前队列中运行或排队，保持不动。
+     */
+    @Synchronized
+    fun resetStaleDownloading(context: Context, activeUrls: Set<String> = emptySet()): Int {
+        val list = all(context)
+        var changed = 0
+        val updated = list.map { item ->
+            if (item.status == STATUS_DOWNLOADING && item.url !in activeUrls) {
+                changed++
+                item.copy(status = STATUS_FAILED)
+            } else {
+                item
+            }
+        }
+        if (changed > 0) write(context, updated)
+        return changed
+    }
+
     @Synchronized
     fun delete(context: Context, url: String) {
         write(context, all(context).filterNot { it.url == url })
@@ -248,8 +289,7 @@ object HistoryStore {
 
     @Synchronized
     fun clear(context: Context) {
-        cachedRaw = null
-        cachedItems = emptyList()
+        cache = null
         prefs(context).edit().remove(KEY).apply()
     }
 

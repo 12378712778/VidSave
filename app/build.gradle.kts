@@ -26,8 +26,8 @@ android {
         applicationId = "com.vidsave.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 44
-        versionName = "3.0.0"
+        versionCode = 69
+        versionName = "4.2.1"
 
         // ABI 过滤下沉到各 buildType：release 固定 ARM，debug 才可能临时带 x86_64
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -35,8 +35,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -109,6 +109,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-service:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Media3 ExoPlayer：私密空间播放器（支持自定义 DataSource 流式解密 VSE2）
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
 
     implementation("androidx.biometric:biometric:1.1.0")
 

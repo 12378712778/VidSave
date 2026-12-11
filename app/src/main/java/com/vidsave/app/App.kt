@@ -4,6 +4,9 @@ import android.app.Application
 import android.util.Log
 import com.vidsave.app.util.CrashLog
 import com.vidsave.app.util.FfmpegCheck
+import com.vidsave.app.util.HistoryStore
+import com.vidsave.app.util.NetClient
+import com.vidsave.app.util.VaultStore
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
@@ -41,7 +44,17 @@ class App : Application() {
             System.setProperty("http.maxConnections", "24")
         }
         CrashLog.install(this)
+        // 冷启动优化：状态复位与本地索引预热全部移出主线程，首屏渲染零阻塞
+        warmLocalStoresAsync()
         bootEngines()
+    }
+
+    private fun warmLocalStoresAsync() {
+        io.launch {
+            runCatching { HistoryStore.resetStaleDownloading(this@App) }
+            runCatching { VaultStore.all(this@App) }
+            runCatching { NetClient.client }
+        }
     }
 
     private fun bootEngines() {

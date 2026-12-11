@@ -6,20 +6,29 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.vidsave.app.databinding.ActivityMainBinding
-import com.vidsave.app.util.WindowSniffer
 import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.CrashLog
+import com.vidsave.app.util.DownloadQueue
+import com.vidsave.app.util.EdgeToEdgeHelper
+import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
-import com.vidsave.app.util.TelegramChannel
+import com.vidsave.app.util.MotionFx
 import com.vidsave.app.util.Prefs
+import com.vidsave.app.util.TelegramChannel
 import com.vidsave.app.util.VaultAuth
+import com.vidsave.app.util.WindowSniffer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -30,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var b: ActivityMainBinding
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val logLines = ArrayDeque<String>()
+    private var lastSyncedLogSeq = 0L
     private var logFlushScheduled = false
     private val flushLogRunnable = Runnable {
         logFlushScheduled = false
@@ -41,6 +51,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
+        EdgeToEdgeHelper.applySystemBarPadding(b.root)
 
         // 2.0.3 起默认直下私密空间，老用户强制对齐一次
         Prefs.migrateToDirectVault(this)
@@ -52,17 +63,26 @@ class MainActivity : AppCompatActivity() {
             LinkParser.firstUrl(b.etUrl.text?.toString())?.let { u ->
                 i.putExtra(SniffActivity.EXTRA_START_URL, u)
             }
-            startActivity(i)
+            MotionFx.launchFromView(this, b.btnSniff, i)
         }
         b.tvVault.setOnClickListener {
-            startActivity(Intent(this, VaultActivity::class.java))
+            MotionFx.launchFromView(this, b.tvVault, Intent(this, VaultActivity::class.java))
         }
         b.tvHistory.setOnClickListener {
-            startActivity(Intent(this, HistoryActivity::class.java))
+            MotionFx.launchFromView(this, b.tvHistory, Intent(this, HistoryActivity::class.java))
         }
         b.tvCookie.setOnClickListener {
-            startActivity(Intent(this, CookieActivity::class.java))
+            MotionFx.launchFromView(this, b.tvCookie, Intent(this, CookieActivity::class.java))
         }
+
+        MotionFx.attachPressScale(b.btnDownload, 0.96f)
+        MotionFx.attachPressScale(b.btnSniff, 0.96f)
+        MotionFx.attachPressScale(b.tvVault, 0.95f)
+        MotionFx.attachPressScale(b.tvHistory, 0.95f)
+        MotionFx.attachPressScale(b.tvCancel, 0.95f)
+        MotionFx.attachPressScale(b.tvClear, 0.95f)
+
+        DownloadService.syncMaxConcurrent(this)
 
         b.swVault.isChecked = Prefs.saveToVault(this)
         b.swVault.setOnCheckedChangeListener { _, checked ->
@@ -82,6 +102,7 @@ class MainActivity : AppCompatActivity() {
             b.tvLog.removeCallbacks(flushLogRunnable)
             logFlushScheduled = false
             logLines.clear()
+            DownloadService.clearLogs()
             b.tvLog.text = ""
         }
         b.tvCancel.setOnClickListener {
@@ -90,13 +111,13 @@ class MainActivity : AppCompatActivity() {
         }
         b.tvLog.setOnLongClickListener { true }
 
-        bindEngineState()
         bindDownloadEvents()
+        bindQueue()
         refreshCookieLabel()
         handleIncoming(intent)
         askPermissions()
 
-        appendLog("就绪。粘链接 → 下载；或者点「浏览器嗅探」进网页里抓。")
+        appendLog("就绪")
 
         // 上次要是崩过，把栈摆出来 —— 闪退不留痕迹是最难查的
         CrashLog.take(this)?.let { text ->
@@ -178,6 +199,22 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val dup = HistoryStore.findByUrl(this, url)?.takeIf {
+            it.status == HistoryStore.STATUS_DONE
+        }
+        if (dup != null) {
+            AlertDialog.Builder(this)
+                .setTitle("这条链接已经下载过")
+                .setMessage("历史记录显示「${dup.title.ifBlank { url }}」已于 ${dup.timeText()} 下载完成。\n\n还要重新下载吗？")
+                .setPositiveButton("继续重下") { _, _ -> enqueueUrl(url) }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        enqueueUrl(url)
+    }
+
+    private fun enqueueUrl(url: String) {
         val kind = LinkParser.kindOf(url)
         appendLog("识别为 ${LinkParser.label(kind)}")
 
@@ -207,84 +244,192 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ 状态绑定
 
-    private fun bindEngineState() {
+    private fun bindDownloadEvents() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                App.instance.engineState.collect { st ->
-                    b.tvEngine.text = when {
-                        st == null -> "引擎初始化中…"
-                        st.startsWith("ERR") -> "引擎异常"
-                        st.isBlank() -> "引擎就绪"
-                        else -> "yt-dlp ${st.take(26)}"
+                syncServiceLogs()
+                DownloadService.events.collect { e ->
+                    when (e) {
+                        is DownloadService.Event.Log -> syncServiceLogs()
+
+                        is DownloadService.Event.Progress -> Unit
+
+                        is DownloadService.Event.Done -> {
+                            syncServiceLogs()
+                            toast(if (e.vaulted) "已加密存入私密空间" else "已存到 下载/VidSave")
+                        }
+
+                        is DownloadService.Event.Failed -> syncServiceLogs()
+
+                        is DownloadService.Event.Queued -> syncServiceLogs()
+
+                        DownloadService.Event.Finished -> syncServiceLogs()
                     }
                 }
             }
         }
     }
 
-    private fun bindDownloadEvents() {
+    // ------------------------------------------------------------------ 任务队列
+
+    private fun bindQueue() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                DownloadService.events.collect { e ->
-                    when (e) {
-                        is DownloadService.Event.Log -> appendLog(e.text)
+                DownloadService.queue.updates.collect { entries -> renderQueue(entries) }
+            }
+        }
+    }
 
-                        is DownloadService.Event.Progress -> {
-                            b.progressBox.visibility = View.VISIBLE
-                            if (e.percent >= 0f) {
-                                b.pbProgress.isIndeterminate = false
-                                b.pbProgress.progress = e.percent.toInt().coerceIn(0, 100)
-                                b.tvPercent.text = "${e.percent.toInt()}%"
-                            } else {
-                                // 有些下载器只给文字不给百分比，那就显示滚动条 + 原文
-                                b.pbProgress.isIndeterminate = true
-                                b.tvPercent.text = "···"
-                            }
-                            b.tvProgressDetail.text = e.detail
-                        }
+    private class QueueRowHolder(
+        val id: Int,
+        val row: View,
+        val tvTitle: TextView,
+        val tvState: TextView,
+        val pb: ProgressBar,
+        val pause: TextView,
+        val resume: TextView,
+        val cancel: TextView,
+        var latestTitle: String = ""
+    )
 
-                        is DownloadService.Event.Done -> {
-                            b.progressBox.visibility = View.GONE
-                            appendLog(
-                                if (e.vaulted) "🔒 已加密存入私密空间：${e.fileName}"
-                                else "✅ 完成：${e.fileName}"
-                            )
-                            toast(if (e.vaulted) "已加密存入私密空间" else "已存到 下载/VidSave")
-                        }
+    private fun renderQueue(entries: List<DownloadQueue.Entry>) {
+        val boxVis = if (entries.isEmpty()) View.GONE else View.VISIBLE
+        if (b.queueBox.visibility != boxVis) b.queueBox.visibility = boxVis
+        if (entries.isEmpty()) {
+            if (b.queueList.childCount > 0) b.queueList.removeAllViews()
+            return
+        }
+        val existing = HashMap<Int, QueueRowHolder>(b.queueList.childCount)
+        for (i in 0 until b.queueList.childCount) {
+            val h = b.queueList.getChildAt(i).tag as? QueueRowHolder ?: continue
+            existing[h.id] = h
+        }
+        val activeIds = HashSet<Int>(entries.size)
+        entries.forEachIndexed { index, e ->
+            activeIds.add(e.id)
+            val h = existing[e.id] ?: layoutInflater.inflate(R.layout.item_queue, b.queueList, false).let { row ->
+                val holder = QueueRowHolder(
+                    id = e.id,
+                    row = row,
+                    tvTitle = row.findViewById(R.id.tvQueueTitle),
+                    tvState = row.findViewById(R.id.tvQueueState),
+                    pb = row.findViewById(R.id.pbQueueProgress),
+                    pause = row.findViewById(R.id.tvQueuePause),
+                    resume = row.findViewById(R.id.tvQueueResume),
+                    cancel = row.findViewById(R.id.tvQueueCancel),
+                    latestTitle = e.title
+                )
+                holder.pause.setOnClickListener {
+                    DownloadService.pauseTask(this, holder.id)
+                    appendLog("已请求暂停：${holder.latestTitle}")
+                }
+                holder.resume.setOnClickListener {
+                    DownloadService.resumeTask(this, holder.id)
+                    appendLog("继续下载：${holder.latestTitle}")
+                }
+                holder.cancel.setOnClickListener {
+                    DownloadService.cancelTask(this, holder.id)
+                    appendLog("已取消：${holder.latestTitle}")
+                }
+                row.tag = holder
+                b.queueList.addView(row, minOf(index, b.queueList.childCount))
+                holder
+            }
+            val curIdx = b.queueList.indexOfChild(h.row)
+            if (curIdx != index && curIdx >= 0) {
+                b.queueList.removeViewAt(curIdx)
+                b.queueList.addView(h.row, minOf(index, b.queueList.childCount))
+            }
 
-                        is DownloadService.Event.Failed -> {
-                            b.progressBox.visibility = View.GONE
-                            appendLog("❌ ${e.message}")
-                        }
+            h.latestTitle = e.title
+            if (h.tvTitle.text != e.title) h.tvTitle.text = e.title
 
-                        is DownloadService.Event.Queued -> {
-                            appendLog("已排队，前面还有 ${e.remaining} 个")
-                            b.progressBox.visibility = View.VISIBLE
-                            b.pbProgress.isIndeterminate = true
-                            b.tvPercent.text = "···"
-                            b.tvProgressDetail.text = "排队中，前面还有 ${e.remaining} 个"
-                        }
-
-                        DownloadService.Event.Finished -> {
-                            b.progressBox.visibility = View.GONE
-                            appendLog("队列跑完了")
-                        }
+            val stateText = when (e.state) {
+                DownloadQueue.State.QUEUED -> "排队中"
+                DownloadQueue.State.RUNNING -> {
+                    val d = e.detail.trim()
+                    when {
+                        e.progress >= 0f && d.contains("%") -> d
+                        e.progress >= 0f -> "${e.progress.toInt()}%  $d".trim()
+                        else -> d.ifBlank { "下载中" }
                     }
                 }
+                DownloadQueue.State.PAUSED -> "已暂停（断点保留）"
+                DownloadQueue.State.DONE -> "已完成"
+                DownloadQueue.State.FAILED -> "失败：${e.error ?: ""}"
             }
+            if (h.tvState.text != stateText) h.tvState.text = stateText
+
+            when (e.state) {
+                DownloadQueue.State.RUNNING -> {
+                    if (h.pb.visibility != View.VISIBLE) h.pb.visibility = View.VISIBLE
+                    if (e.progress >= 0f) {
+                        if (h.pb.isIndeterminate) h.pb.isIndeterminate = false
+                        val p = e.progress.toInt().coerceIn(0, 100)
+                        if (h.pb.progress != p) h.pb.progress = p
+                    } else if (!h.pb.isIndeterminate) {
+                        h.pb.isIndeterminate = true
+                    }
+                }
+                DownloadQueue.State.PAUSED -> {
+                    if (e.progress >= 0f) {
+                        if (h.pb.visibility != View.VISIBLE) h.pb.visibility = View.VISIBLE
+                        if (h.pb.isIndeterminate) h.pb.isIndeterminate = false
+                        val p = e.progress.toInt().coerceIn(0, 100)
+                        if (h.pb.progress != p) h.pb.progress = p
+                    } else if (h.pb.visibility != View.GONE) {
+                        h.pb.visibility = View.GONE
+                    }
+                }
+                else -> if (h.pb.visibility != View.GONE) h.pb.visibility = View.GONE
+            }
+
+            val pauseVis =
+                if (e.state == DownloadQueue.State.QUEUED || e.state == DownloadQueue.State.RUNNING) View.VISIBLE
+                else View.GONE
+            val resumeVis = if (e.state == DownloadQueue.State.PAUSED) View.VISIBLE else View.GONE
+            val cancelVis =
+                if (e.state == DownloadQueue.State.DONE || e.state == DownloadQueue.State.FAILED) View.GONE
+                else View.VISIBLE
+
+            if (h.pause.visibility != pauseVis) h.pause.visibility = pauseVis
+            if (h.resume.visibility != resumeVis) h.resume.visibility = resumeVis
+            if (h.cancel.visibility != cancelVis) h.cancel.visibility = cancelVis
+        }
+        for (i in b.queueList.childCount - 1 downTo 0) {
+            val h = b.queueList.getChildAt(i).tag as? QueueRowHolder
+            if (h == null || h.id !in activeIds) b.queueList.removeViewAt(i)
         }
     }
 
     private fun refreshCookieLabel() {
-        b.tvCookie.text = "Cookies：${CookieStore.summary(this)}"
+        lifecycleScope.launch {
+            val summary = withContext(Dispatchers.IO) { CookieStore.summary(this@MainActivity) }
+            b.tvCookie.text = "Cookies：$summary"
+        }
     }
 
     // ------------------------------------------------------------------ 日志
+
+    private fun syncServiceLogs() {
+        val missed = DownloadService.logsAfter(lastSyncedLogSeq)
+        if (missed.isEmpty()) return
+        missed.forEach { rec ->
+            logLines.addLast(rec.formatted)
+            lastSyncedLogSeq = rec.seq
+        }
+        while (logLines.size > 400) logLines.removeFirst()
+        scheduleLogFlush()
+    }
 
     private fun appendLog(line: String) {
         val stamp = timeFmt.format(Date())
         logLines.addLast("[$stamp] $line")
         while (logLines.size > 400) logLines.removeFirst()
+        scheduleLogFlush()
+    }
+
+    private fun scheduleLogFlush() {
         // 合并短时间内的连续日志重绘，避免高频日志反复拼接 400 行字符串触发全量 TextView 排版
         if (!logFlushScheduled) {
             logFlushScheduled = true
