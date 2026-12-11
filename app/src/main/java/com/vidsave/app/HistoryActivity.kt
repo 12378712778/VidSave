@@ -10,6 +10,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.vidsave.app.databinding.ActivityHistoryBinding
@@ -147,6 +148,7 @@ class HistoryActivity : AppCompatActivity() {
         private val progressMap = HashMap<String, Int>()
 
         fun submit(items: List<HistoryStore.Item>) {
+            val old = ArrayList(data)
             data.clear()
             data.addAll(items)
 
@@ -157,7 +159,13 @@ class HistoryActivity : AppCompatActivity() {
                 .toSet()
             progressMap.keys.retainAll(live)
 
-            notifyDataSetChanged()
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize(): Int = old.size
+                override fun getNewListSize(): Int = data.size
+                override fun areItemsTheSame(o: Int, n: Int): Boolean = old[o].url == data[n].url
+                override fun areContentsTheSame(o: Int, n: Int): Boolean = old[o] == data[n]
+            })
+            diff.dispatchUpdatesTo(this)
         }
 
         /** @return false 表示列表里还没有这条，调用方应整体刷新 */

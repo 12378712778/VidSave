@@ -10,7 +10,9 @@ import android.view.ContextThemeWrapper
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import java.io.ByteArrayInputStream
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
@@ -193,6 +195,18 @@ object WebViewExtractor {
      * 无后缀的签名播放地址也要认。按扩展名过滤只对老式站有效，
      * 现代播放器（hls.js / MSE）经常用 `/hls/<id>/index?sig=...` 这种形式。
      */
+    private val STATIC_JUNK_EXT = setOf(
+        "woff", "woff2", "ttf", "otf", "eot", "ico",
+        "png", "jpg", "jpeg", "webp", "gif", "svg"
+    )
+
+    private fun isStaticNonMedia(url: String): Boolean {
+        val path = url.substringBefore('?').lowercase()
+        val dot = path.lastIndexOf('.')
+        if (dot < 0 || dot >= path.length - 1) return false
+        return path.substring(dot + 1) in STATIC_JUNK_EXT
+    }
+
     private fun mediaScore(u: String): Int {
         val p = u.substringBefore('?').lowercase()
         val l = u.lowercase()
@@ -265,22 +279,6 @@ object WebViewExtractor {
         var finished = false
         var webView: WebView? = null
 
-        fun pick(url: String?, force: Int = 0) {
-            if (url.isNullOrBlank()) return
-            val u = url.trim()
-            if (!u.startsWith("http")) return
-            val score = if (force > 0) force else mediaScore(u)
-            if (score < 50) return
-            synchronized(lock) {
-                if (score > bestScore) {
-                    best = u
-                    bestScore = score
-                    lastNewAt = SystemClock.elapsedRealtime()
-                    Log.i(TAG, "webview sniff -> [$score] $u")
-                }
-            }
-        }
-
         fun finish(out: Outcome) {
             if (finished) return
             finished = true
@@ -320,6 +318,28 @@ object WebViewExtractor {
                 "webview 嗅到 [$s]，共拦截 $netReq 个请求",
                 reqs
             )
+        }
+
+        fun pick(url: String?, force: Int = 0) {
+            if (url.isNullOrBlank()) return
+            val u = url.trim()
+            if (!u.startsWith("http")) return
+            val score = if (force > 0) force else mediaScore(u)
+            if (score < 50) return
+            var instantWin = false
+            synchronized(lock) {
+                if (score > bestScore) {
+                    best = u
+                    bestScore = score
+                    lastNewAt = SystemClock.elapsedRealtime()
+                    Log.i(TAG, "webview sniff -> [$score] $u")
+                    if (score >= 100) instantWin = true
+                }
+            }
+            // 已经拿到经 #EXTM3U 验证的播放列表，立即结束，省去数秒空等
+            if (instantWin) {
+                handler.post { if (!finished) finish(snapshot()) }
+            }
         }
 
         val tick = object : Runnable {
@@ -372,14 +392,16 @@ object WebViewExtractor {
 
                 val (u, s) = synchronized(lock) { best to bestScore }
                 val stable = now - lastNewAt
-                if (u != null && s >= 95 && stable > 2500) {
+                if (u != null && s >= 100) {
                     finish(snapshot())
-                } else if (u != null && s >= 70 && stable > 6000) {
+                } else if (u != null && s >= 95 && stable > 1000) {
+                    finish(snapshot())
+                } else if (u != null && s >= 70 && stable > 3500) {
                     finish(snapshot())
                 } else if (now - startedAt > timeoutMs) {
                     finish(snapshot())
                 } else {
-                    handler.postDelayed(this, 1200)
+                    handler.postDelayed(this, 600)
                 }
             }
         }
@@ -422,6 +444,10 @@ object WebViewExtractor {
                         if (allReq.size < 300 && u.startsWith("http")) allReq.add(u)
                     }
                     pick(u)
+                    // 隐藏嗅探 WebView 跳过图片与字体下载，加快页面与播放器初始化
+                    if (isStaticNonMedia(u)) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
                 }
                 return null
             }
@@ -482,9 +508,9 @@ object WebViewExtractor {
         handler.postDelayed({
             if (!finished) {
                 wv.evaluateJavascript(GATE_JS, null)
-                handler.postDelayed({ runCatching { tick.run() } }, 2500)
+                handler.postDelayed({ runCatching { tick.run() } }, 800)
             }
-        }, 1500)
+        }, 800)
 
         handler.postDelayed({ if (!finished) finish(snapshot()) }, timeoutMs + 2000)
     }

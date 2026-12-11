@@ -23,7 +23,7 @@ import javax.crypto.spec.GCMParameterSpec
  * 这里刻意**不用** CipherInputStream / CipherOutputStream：
  * 它们内部缓冲区只有 512 字节，每次 update 还会新分配数组，
  * 解一个 20MB 视频要跑四万多次，在手机上就是几十秒的卡死。
- * 改成自己拿 256KB 缓冲循环调 cipher.update，快两个数量级。
+ * 改成自己拿 256KB 缓冲 + 复用输出数组循环调 cipher.update，零循环内分配。
  */
 object VaultCrypto {
 
@@ -33,26 +33,38 @@ object VaultCrypto {
     private const val TAG_BITS = 128
     private const val BUF = 256 * 1024
 
+    @Volatile
+    private var cachedKey: SecretKey? = null
+    private val keyLock = Any()
+
     fun isAvailable(): Boolean = runCatching { obtainKey() }.isSuccess
 
-    /** 供 [VaultChunked] 复用同一把 Keystore 密钥 */
+    /** 供 [VaultChunked] 复用同一把 Keystore 密钥（内存缓存，避免每块都走 Binder IPC） */
     internal fun obtainKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        cachedKey?.let { return it }
+        synchronized(keyLock) {
+            cachedKey?.let { return it }
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val existing = (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+            if (existing != null) {
+                cachedKey = existing
+                return existing
+            }
 
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            gen.init(
+                KeyGenParameterSpec.Builder(
+                    KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .setRandomizedEncryptionRequired(true)
+                    .build()
             )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .setRandomizedEncryptionRequired(true)
-                .build()
-        )
-        return gen.generateKey()
+            return gen.generateKey().also { cachedKey = it }
+        }
     }
 
     /** 加密。失败会清掉半成品 */
@@ -113,18 +125,19 @@ object VaultCrypto {
         }
     }
 
-    /** 大块循环，最后 doFinal 把 GCM tag 收尾 */
+    /** 大块循环 + 复用输出缓冲，最后 doFinal 把 GCM tag 收尾 */
     private fun pump(input: InputStream, out: OutputStream, cipher: Cipher) {
         val buf = ByteArray(BUF)
+        val outBuf = ByteArray(maxOf(BUF + 32, cipher.getOutputSize(BUF) + 32))
         while (true) {
             val n = input.read(buf)
             if (n < 0) break
             if (n == 0) continue
-            val chunk = cipher.update(buf, 0, n)
-            if (chunk != null && chunk.isNotEmpty()) out.write(chunk)
+            val produced = cipher.update(buf, 0, n, outBuf, 0)
+            if (produced > 0) out.write(outBuf, 0, produced)
         }
-        val tail = cipher.doFinal()
-        if (tail != null && tail.isNotEmpty()) out.write(tail)
+        val tailLen = cipher.doFinal(outBuf, 0)
+        if (tailLen > 0) out.write(outBuf, 0, tailLen)
         out.flush()
     }
 
@@ -139,7 +152,10 @@ object VaultCrypto {
 
     /** 删掉 Keystore 里的密钥 —— 之前加密的文件全部作废 */
     fun destroyKey(): Boolean = runCatching {
-        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS)
+        synchronized(keyLock) {
+            cachedKey = null
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS)
+        }
         true
     }.getOrDefault(false)
 }

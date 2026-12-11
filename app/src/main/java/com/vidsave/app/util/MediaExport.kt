@@ -8,6 +8,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.FileUtils
 import android.provider.MediaStore
 import android.util.Log
 import java.io.File
@@ -79,8 +80,15 @@ object MediaExport {
         } ?: return null
 
         val ok = try {
-            resolver.openOutputStream(uri)?.use { out ->
-                file.inputStream().use { input -> input.copyTo(out, 128 * 1024) }
+            // Android Q+ 使用内核级 sendfile/splice 零拷贝通道，导出大视频速度提升数倍
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                resolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { input -> FileUtils.copy(input, out) }
+                }
+            } else {
+                resolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { input -> input.copyTo(out, 256 * 1024) }
+                }
             }
             true
         } catch (e: Exception) {

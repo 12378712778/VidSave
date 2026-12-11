@@ -30,6 +30,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var b: ActivityMainBinding
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val logLines = ArrayDeque<String>()
+    private var logFlushScheduled = false
+    private val flushLogRunnable = Runnable {
+        logFlushScheduled = false
+        b.tvLog.text = logLines.joinToString("\n")
+        b.scrollLog.post { b.scrollLog.fullScroll(View.FOCUS_DOWN) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,6 +79,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         b.tvClear.setOnClickListener {
+            b.tvLog.removeCallbacks(flushLogRunnable)
+            logFlushScheduled = false
             logLines.clear()
             b.tvLog.text = ""
         }
@@ -114,6 +122,11 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         WindowSniffer.detach(this)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        b.tvLog.removeCallbacks(flushLogRunnable)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -272,8 +285,11 @@ class MainActivity : AppCompatActivity() {
         val stamp = timeFmt.format(Date())
         logLines.addLast("[$stamp] $line")
         while (logLines.size > 400) logLines.removeFirst()
-        b.tvLog.text = logLines.joinToString("\n")
-        b.scrollLog.post { b.scrollLog.fullScroll(View.FOCUS_DOWN) }
+        // 合并短时间内的连续日志重绘，避免高频日志反复拼接 400 行字符串触发全量 TextView 排版
+        if (!logFlushScheduled) {
+            logFlushScheduled = true
+            b.tvLog.postDelayed(flushLogRunnable, 50L)
+        }
     }
 
     private fun toast(text: String) {

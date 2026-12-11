@@ -30,6 +30,21 @@ object VaultStore {
     private const val PREF = "vidsave_vault_items"
     private const val KEY = "items"
 
+    private val TIME_FMT = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    }
+
+    private val FRAGMENT_RE = Regex("""\.f\d+\.""")
+    private val SANITIZE_RE = Regex("[\\\\/:*?\"<>|]")
+
+    /** 内存快照缓存：避免每次列表刷新或统计体积重复解析整份 JSON */
+    @Volatile
+    private var cachedRaw: String? = null
+
+    @Volatile
+    private var cachedItems: List<Item> = emptyList()
+
     data class Item(
         val id: String,
         val name: String,
@@ -43,7 +58,7 @@ object VaultStore {
         fun sizeText(): String = HistoryStore.humanSize(sizeBytes)
 
         fun timeText(): String =
-            SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(addedAt))
+            TIME_FMT.get()!!.format(Date(addedAt))
     }
 
     // ---------------------------------------------------------------- 路径
@@ -103,16 +118,19 @@ object VaultStore {
 
     fun all(context: Context): List<Item> {
         val raw = prefs(context).getString(KEY, null) ?: return emptyList()
-        return runCatching {
+        if (raw == cachedRaw) return cachedItems
+        val parsed = runCatching {
             val arr = JSONArray(raw)
             val out = ArrayList<Item>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id")
+                if (id.isBlank()) continue
                 val ext = o.optString("ext", "")
                 // 老记录没有 ext/encrypted 字段，一律视为加密遗留
                 val encrypted = o.optBoolean("encrypted", ext.isBlank())
                 out += Item(
-                    id = o.optString("id"),
+                    id = id,
                     name = o.optString("name"),
                     sizeBytes = o.optLong("sizeBytes"),
                     addedAt = o.optLong("addedAt"),
@@ -121,13 +139,17 @@ object VaultStore {
                     encrypted = encrypted
                 )
             }
-            out.filter { it.id.isNotBlank() }.sortedByDescending { it.addedAt }
+            out.sortedByDescending { it.addedAt }
         }.getOrDefault(emptyList())
+        cachedRaw = raw
+        cachedItems = parsed
+        return parsed
     }
 
     private fun write(context: Context, items: List<Item>) {
+        val sorted = items.sortedByDescending { it.addedAt }
         val arr = JSONArray()
-        items.forEach { it ->
+        sorted.forEach { it ->
             arr.put(
                 JSONObject().apply {
                     put("id", it.id)
@@ -140,7 +162,10 @@ object VaultStore {
                 }
             )
         }
-        prefs(context).edit().putString(KEY, arr.toString()).apply()
+        val json = arr.toString()
+        cachedRaw = json
+        cachedItems = sorted
+        prefs(context).edit().putString(KEY, json).apply()
     }
 
     @Synchronized
@@ -177,7 +202,6 @@ object VaultStore {
 
     /** 清掉下载中断留下的碎片（.part / .ytdl / 空文件 / yt-dlp 的 .f137.mp4 中间片） */
     fun cleanPartials(context: Context) {
-        val fragment = Regex("""\.f\d+\.""")
         runCatching {
             dir(context).listFiles()?.forEach { f ->
                 if (!f.isFile) return@forEach
@@ -185,7 +209,7 @@ object VaultStore {
                     f.name.endsWith(".ytdl") ||
                     f.name.endsWith(".temp") ||
                     f.length() == 0L ||
-                    fragment.containsMatchIn(f.name)
+                    FRAGMENT_RE.containsMatchIn(f.name)
                 if (junk) runCatching { f.delete() }
             }
         }
@@ -313,6 +337,8 @@ object VaultStore {
     @Synchronized
     fun clearAll(context: Context) {
         runCatching { dir(context).listFiles()?.forEach { it.delete() } }
+        cachedRaw = null
+        cachedItems = emptyList()
         write(context, emptyList())
     }
 
@@ -329,5 +355,5 @@ object VaultStore {
     }
 
     private fun sanitize(name: String): String =
-        name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(80)
+        name.replace(SANITIZE_RE, "_").take(80)
 }

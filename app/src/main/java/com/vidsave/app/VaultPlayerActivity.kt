@@ -214,7 +214,11 @@ class VaultPlayerActivity : AppCompatActivity() {
                     return
                 }
                 tempPath = path
-                startPlayer(inspect(path), path) { it.setDataSource(path) }
+                b.pbLoading.visibility = View.VISIBLE
+                lifecycleScope.launch {
+                    val info = withContext(previewContext) { inspectAndWarmPreview(path) }
+                    startPlayer(info, path) { it.setDataSource(path) }
+                }
             }
 
             else -> fail("没有要播放的内容（mediaId 和 path 都为空）")
@@ -235,11 +239,15 @@ class VaultPlayerActivity : AppCompatActivity() {
         pendingKey.set(-1L)
         previewWorker?.cancel()
         previewWorker = null
-        previewExecutor.shutdown()
         frameCache.evictAll()
-        runCatching { previewRetriever?.release() }
-        previewRetriever = null
-        previewRetrieverPath = null
+        runCatching {
+            previewExecutor.execute {
+                runCatching { previewRetriever?.release() }
+                previewRetriever = null
+                previewRetrieverPath = null
+            }
+        }
+        previewExecutor.shutdown()
 
         runCatching {
             player?.let {
@@ -250,7 +258,9 @@ class VaultPlayerActivity : AppCompatActivity() {
         player = null
         runCatching { source?.close() }
         source = null
-        tempPath?.let { runCatching { File(it).delete() } }
+        tempPath?.let { p ->
+            Thread({ runCatching { File(p).delete() } }, "vault-tmp-clean").start()
+        }
         super.onDestroy()
     }
 
@@ -267,16 +277,19 @@ class VaultPlayerActivity : AppCompatActivity() {
         val f = VaultStore.dataFile(this, item)
         val directPath = VaultStore.playablePath(this, item)
         if (directPath != null) {
-            val info = inspect(directPath)
-            if (!info.ok) {
-                fail(
-                    "系统播放器读不了这个文件。\n\n文件：${f.name}\n" +
-                        "大小：${f.length()} 字节\n头部：${hexHead(f)}\n\n" +
-                        "头部不是标准 mp4/mkv 的话，多半是加密残留格式。"
-                )
-                return
+            b.pbLoading.visibility = View.VISIBLE
+            lifecycleScope.launch {
+                val info = withContext(previewContext) { inspectAndWarmPreview(directPath) }
+                if (!info.ok) {
+                    fail(
+                        "系统播放器读不了这个文件。\n\n文件：${f.name}\n" +
+                            "大小：${f.length()} 字节\n头部：${hexHead(f)}\n\n" +
+                            "头部不是标准 mp4/mkv 的话，多半是加密残留格式。"
+                    )
+                    return@launch
+                }
+                startPlayer(info, directPath) { it.setDataSource(directPath) }
             }
-            startPlayer(info, directPath) { it.setDataSource(directPath) }
             return
         }
 
@@ -301,7 +314,7 @@ class VaultPlayerActivity : AppCompatActivity() {
                 )
                 return@launch
             }
-            val info = inspect(out.absolutePath)
+            val info = withContext(previewContext) { inspectAndWarmPreview(out.absolutePath) }
             if (!info.ok) {
                 fail("解密出来了但系统播放器仍读不了：${hexHead(out)}")
                 return@launch
@@ -314,32 +327,28 @@ class VaultPlayerActivity : AppCompatActivity() {
     private data class MediaInfo(val ok: Boolean, val width: Int, val height: Int)
 
     /**
-     * 探测可解码性 + 取真实显示尺寸。
+     * 在预览专用线程里探测可解码性 + 取真实显示尺寸，并直接保留同一个
+     * [MediaMetadataRetriever] 作为常驻预览实例，避免拖动进度条时二次解析 moov。
      * 必须处理 rotation：竖拍视频常按「横屏 + rotation=90」存。
      */
-    private fun inspect(path: String): MediaInfo = runCatching {
-        val mmr = MediaMetadataRetriever()
-        try {
-            mmr.setDataSource(path)
+    private fun inspectAndWarmPreview(path: String): MediaInfo = runCatching {
+        val mmr = ensureRetriever(path) ?: return@runCatching MediaInfo(false, 0, 0)
 
-            val duration =
-                mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            val rawW =
-                mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            val rawH =
-                mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-            val rotation =
-                mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        val duration =
+            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        val rawW =
+            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        val rawH =
+            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        val rotation =
+            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
 
-            val rotated = rotation == 90 || rotation == 270
-            MediaInfo(
-                ok = duration > 0 && rawW > 0 && rawH > 0,
-                width = if (rotated) rawH else rawW,
-                height = if (rotated) rawW else rawH
-            )
-        } finally {
-            runCatching { mmr.release() }
-        }
+        val rotated = rotation == 90 || rotation == 270
+        MediaInfo(
+            ok = duration > 0 && rawW > 0 && rawH > 0,
+            width = if (rotated) rawH else rawW,
+            height = if (rotated) rawW else rawH
+        )
     }.getOrDefault(MediaInfo(false, 0, 0))
 
     // ---------------------------------------------------------------- 播放
@@ -624,6 +633,8 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- 进度 & 预览
 
+    private val tickRunnable = Runnable { tick() }
+
     private fun tick() {
         val p = player ?: return
         if (!seeking) {
@@ -631,13 +642,13 @@ class VaultPlayerActivity : AppCompatActivity() {
                 val dur = p.duration
                 val pos = p.currentPosition
                 if (dur > 0) {
-                    b.seekBar.max = dur
+                    if (b.seekBar.max != dur) b.seekBar.max = dur
                     b.seekBar.progress = pos
                     b.tvTime.text = "${fmt(pos.toLong())} / ${fmt(dur.toLong())}"
                 }
             }
         }
-        handler.postDelayed({ tick() }, 400)
+        handler.postDelayed(tickRunnable, 400)
     }
 
     private val seekListener = object : SeekBar.OnSeekBarChangeListener {

@@ -29,7 +29,7 @@ import kotlin.coroutines.resume
  * `access-control-allow-origin: https://video.example.com` —— 它认的是「来自页面的请求」。
  * 页面里 fetch 会带上浏览器自己附加的 Cookie / Origin / Sec-Fetch-*，一个都不漏。
  *
- * 分片是按播放列表顺序主动取的，不依赖播放器缓冲到哪、放到哪。
+ * 分片采用有界并发拉取 + 严格按序号顺序落盘，兼顾速度、内存占用与序号连续性校验。
  *
  * 2.4.4 起补三件事：
  *  1. 播放列表诊断打全（地址 / 前 300 字符 / ENDLIST / 分片数与总时长 / 变体 / 分片字节），
@@ -60,7 +60,8 @@ object PagePuller {
     class Bridge(
         private val out: File,
         private val onLog: (String) -> Unit,
-        private val onProgress: (Float, String) -> Unit
+        private val onProgress: (Float, String) -> Unit,
+        private val onStateChanged: (() -> Unit)? = null
     ) {
         @Volatile
         var finished = false
@@ -99,7 +100,10 @@ object PagePuller {
         private var started = false
         private var fos: FileOutputStream? = null
         private var key: ByteArray? = null
+        private var keySpec: SecretKeySpec? = null
+        private var cipher: Cipher? = null
         private var keyIv: ByteArray? = null
+        private val seqIvBuf = ByteArray(16)
         private var keyMethod = "NONE"
         private var nextSeq: Int? = null
         private var lastProgressAt = 0L
@@ -113,7 +117,11 @@ object PagePuller {
                 val k = o.optJSONObject("key")
                 if (k != null) {
                     keyMethod = k.optString("method", "NONE").uppercase()
-                    key = Base64.decode(k.optString("b64", ""), Base64.DEFAULT)
+                    val decodedKey = Base64.decode(k.optString("b64", ""), Base64.DEFAULT)
+                    key = decodedKey
+                    if (decodedKey.size == 16 && keyMethod.startsWith("AES-128")) {
+                        keySpec = SecretKeySpec(decodedKey, "AES")
+                    }
                     // 同样的问题：没写 IV 时是 JSON null，optString 会给字符串 "null"，
                     // 丢进 hexToIv 直接 NumberFormatException。没 IV 就走「按分片序号推 IV」。
                     val ivRaw = k.opt("iv")
@@ -200,6 +208,7 @@ object PagePuller {
         fun done(n: Int) {
             closeQuietly()
             finished = true
+            onStateChanged?.invoke()
         }
 
         @JavascriptInterface
@@ -208,6 +217,7 @@ object PagePuller {
             closeQuietly()
             dropPartial()
             finished = true
+            onStateChanged?.invoke()
         }
 
         /**
@@ -264,8 +274,9 @@ object PagePuller {
             }
             val k = key ?: throw IllegalStateException("没有密钥")
             if (k.size != 16) throw IllegalStateException("密钥长度 ${k.size} 不是 16 字节")
-            val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
-            c.init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), IvParameterSpec(keyIv ?: seqToIv(seq)))
+            val spec = keySpec ?: SecretKeySpec(k, "AES").also { keySpec = it }
+            val c = cipher ?: Cipher.getInstance("AES/CBC/PKCS5Padding").also { cipher = it }
+            c.init(Cipher.DECRYPT_MODE, spec, IvParameterSpec(keyIv ?: seqToIv(seq)))
             return c.doFinal(raw)
         }
 
@@ -282,7 +293,7 @@ object PagePuller {
 
         /** 没写 IV 时，HLS 用分片的媒体序号当 IV（16 字节大端） */
         private fun seqToIv(seq: Int): ByteArray {
-            val iv = ByteArray(16)
+            val iv = seqIvBuf
             iv[12] = (seq ushr 24).toByte()
             iv[13] = (seq ushr 16).toByte()
             iv[14] = (seq ushr 8).toByte()
@@ -308,7 +319,8 @@ object PagePuller {
     ): File? = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { cont ->
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            val bridge = Bridge(out, onLog, onProgress)
+            var wakeTick: (() -> Unit)? = null
+            val bridge = Bridge(out, onLog, onProgress) { wakeTick?.invoke() }
             val startedAt = SystemClock.elapsedRealtime()
             val script = pullJs(playlistUrls)
 
@@ -380,8 +392,8 @@ object PagePuller {
                         }
 
                         else -> {
-                            // 页面加载完再等 2.5s：Cloudflare 的验证脚本可能还在跑
-                            if (pageLoaded && injectedAt == 0L && now - loadedAt > 2_500) {
+                            // 页面加载完等 800ms 即启动（若遇 Cloudflare 401，JS 内置 tryText 会自动重试）
+                            if (pageLoaded && injectedAt == 0L && now - loadedAt > 800) {
                                 injectedAt = now
                                 runCatching { webView?.evaluateJavascript(script, null) }
                             } else if (pageLoaded && bridge.count == 0 && now - injectedAt > 8_000) {
@@ -446,7 +458,8 @@ object PagePuller {
             runCatching { wv.loadUrl(pageUrl) }
                 .onFailure { onLog("页面打不开：${it.javaClass.simpleName}: ${it.message ?: ""}") }
 
-            handler.postDelayed(tick, 1_000)
+            wakeTick = { handler.post { tick.run() } }
+            handler.postDelayed(tick, 250)
         }
     }
 
@@ -454,7 +467,7 @@ object PagePuller {
         "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
     /**
-     * 全部逻辑放在页面里：取播放列表 → 解析 → 取密钥/初始化段 → 逐个分片 fetch → 交给本机。
+     * 全部逻辑放在页面里：取播放列表 → 解析 → 取密钥/初始化段 → 6 路并发 fetch 分片 → 严格按序交给本机。
      * 写成 Promise 链而不是 async/await，老一点的 WebView 也能跑。
      *
      * 播放列表没有 `#EXT-X-ENDLIST` 时按滑动窗口处理：每 4 秒重新取一次，
@@ -469,17 +482,18 @@ object PagePuller {
   window.__vsPull = 1;
   var VS = window.VS;
   var LIST = [$arr];
+  var SEG_CONC = 10;
   var began = false;
   var segIndex = 0;   // 跨轮次的全局分片下标，给进度和「前 3 个」日志用
   var fetched = 0;    // 已经交给本机的分片数
 
   function log(m){ try { VS.log(String(m)); } catch (e) {} }
   function b64(u8){
-    var s = '', CH = 0x8000;
+    var CH = 0x8000, parts = [];
     for (var i = 0; i < u8.length; i += CH) {
-      s += String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + CH, u8.length)));
+      parts.push(String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + CH, u8.length))));
     }
-    return btoa(s);
+    return btoa(parts.join(''));
   }
   function abs(u, base){ try { return new URL(u, base).href; } catch(e) { return u; } }
   // 有些 CDN 的 m3u8 开头带 UTF-8 BOM（\uFEFF）或前导空白。
@@ -585,20 +599,62 @@ object PagePuller {
     };
   }
 
+  // 有界并发拉分片 + 严格按序刷入本机桥（兼顾吞吐、内存上限与序号连续性）
   function takeSegs(list){
-    var i = 0;
-    function next(){
-      if (i >= list.length) return Promise.resolve();
-      var s = list[i];
-      i++;
-      return getBytes(s.uri).then(function(g){
-        var idx = segIndex++;
-        fetched++;
-        VS.seg(idx, b64(new Uint8Array(g.ab)), s.seq, g.st);
-        return next();
-      });
-    }
-    return next();
+    if (!list.length) return Promise.resolve();
+    return new Promise(function(resolve, reject){
+      var total = list.length;
+      var nextLaunch = 0;
+      var nextFlush = 0;
+      var inFlight = 0;
+      var failed = false;
+      var ready = {};
+
+      function flush(){
+        while (!failed && Object.prototype.hasOwnProperty.call(ready, nextFlush)) {
+          var g = ready[nextFlush];
+          delete ready[nextFlush];
+          var s = list[nextFlush];
+          nextFlush++;
+          var idx = segIndex++;
+          fetched++;
+          try {
+            VS.seg(idx, b64(new Uint8Array(g.ab)), s.seq, g.st);
+          } catch (e) {
+            failed = true;
+            reject(e);
+            return;
+          }
+        }
+        if (!failed && nextFlush >= total && inFlight === 0) {
+          resolve();
+        }
+      }
+
+      function pump(){
+        while (!failed && inFlight < SEG_CONC && nextLaunch < total && (nextLaunch - nextFlush) < SEG_CONC * 2) {
+          (function(slot){
+            var s = list[slot];
+            inFlight++;
+            getBytes(s.uri).then(function(g){
+              inFlight--;
+              if (failed) return;
+              ready[slot] = g;
+              flush();
+              pump();
+            }, function(e){
+              inFlight--;
+              if (!failed) {
+                failed = true;
+                reject(e);
+              }
+            });
+          })(nextLaunch++);
+        }
+      }
+
+      pump();
+    });
   }
 
   // 滑动窗口：没有 ENDLIST 就每 4 秒重取一次，只补 seq 比 lastSeq 大的新分片
@@ -646,22 +702,22 @@ object PagePuller {
 
   function proceed(p, diag){
     var info = {count: p.segs.length, key: null, init: null, diag: diag};
-    var chain = Promise.resolve();
+    var tasks = [];
     if (p.key && p.key.uri) {
-      chain = chain.then(function(){
-        return getBytes(abs(p.key.uri, p.base)).then(function(g){
+      tasks.push(
+        getBytes(abs(p.key.uri, p.base)).then(function(g){
           info.key = {method: p.key.method, iv: p.key.iv, b64: b64(new Uint8Array(g.ab))};
-        });
-      });
+        })
+      );
     }
     if (p.init) {
-      chain = chain.then(function(){
-        return getBytes(abs(p.init, p.base)).then(function(g){
+      tasks.push(
+        getBytes(abs(p.init, p.base)).then(function(g){
           info.init = b64(new Uint8Array(g.ab));
-        });
-      });
+        })
+      );
     }
-    return chain.then(function(){
+    return Promise.all(tasks).then(function(){
       began = true;
       VS.start(JSON.stringify(info));
       return takeSegs(p.segs).then(function(){

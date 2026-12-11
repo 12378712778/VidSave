@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -36,7 +37,15 @@ object TelegramChannel {
     private val NAME_RE = Regex("""^[A-Za-z0-9_]{3,40}$""")
     private val POST_RE = Regex("""data-post="([^"/]+)/(\d+)"""")
 
-    data class Post(val channel: String, val id: Long, val hasVideo: Boolean) {
+    private val INLINE_VIDEO_SRC_RE =
+        Regex("""<video[^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+
+    data class Post(
+        val channel: String,
+        val id: Long,
+        val hasVideo: Boolean,
+        val videoUrl: String? = null
+    ) {
         val url: String get() = "https://t.me/$channel/$id"
     }
 
@@ -111,13 +120,13 @@ object TelegramChannel {
             }
 
             before = posts.minOf { it.id }
-            delay(1_200)
+            delay(800)
         }
 
         out.values.sortedByDescending { it.id }
     }
 
-    /** 一页 HTML → 帖子列表（保持页面里的先后顺序） */
+    /** 一页 HTML → 帖子列表（零 substring 拷贝原地扫描） */
     private fun parse(html: String, channel: String): List<Post> {
         val hits = POST_RE.findAll(html).toList()
         val out = ArrayList<Post>(hits.size)
@@ -126,11 +135,19 @@ object TelegramChannel {
             if (!ch.equals(channel, ignoreCase = true)) continue
             val id = m.groupValues[2].toLongOrNull() ?: continue
 
-            // 这条消息的整块：从它的 data-post 到下一条的 data-post
+            // 原地扫描 [start, limit) 区间，避免每条消息分配最多 80KB 的 substring
             val start = m.range.first
-            val end = if (i + 1 < hits.size) hits[i + 1].range.first else html.length
-            val block = html.substring(start, minOf(end, start + 80_000))
-            out.add(Post(ch, id, block.contains("tgme_widget_message_video", ignoreCase = true)))
+            val nextStart = if (i + 1 < hits.size) hits[i + 1].range.first else html.length
+            val limit = minOf(nextStart, start + 80_000)
+            val hitIdx = html.indexOf("tgme_widget_message_video", start, ignoreCase = true)
+            val hasVideo = hitIdx in start until limit
+            var videoUrl: String? = null
+            if (hasVideo) {
+                val sliceEnd = minOf(limit, hitIdx + 1024)
+                val mSrc = INLINE_VIDEO_SRC_RE.find(html.substring(maxOf(start, hitIdx - 256), sliceEnd))
+                videoUrl = mSrc?.groupValues?.get(1)?.replace("&amp;", "&")
+            }
+            out.add(Post(ch, id, hasVideo, videoUrl))
         }
         return out
     }
@@ -151,19 +168,19 @@ object TelegramChannel {
                 Log.w(TAG, "tg preview HTTP $code for $url")
                 return null
             }
-            val sb = StringBuilder(128 * 1024)
+            val maxBytes = 4 * 1024 * 1024
+            val baos = ByteArrayOutputStream(128 * 1024)
+            val buf = ByteArray(32 * 1024)
             conn.inputStream.use { ins ->
-                val buf = ByteArray(16 * 1024)
                 var total = 0
-                while (true) {
-                    val n = ins.read(buf)
+                while (total < maxBytes) {
+                    val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
                     if (n <= 0) break
+                    baos.write(buf, 0, n)
                     total += n
-                    sb.append(String(buf, 0, n, Charsets.UTF_8))
-                    if (total > 4 * 1024 * 1024) break
                 }
             }
-            sb.toString()
+            baos.toString(Charsets.UTF_8.name())
         } catch (t: Throwable) {
             Log.w(TAG, "tg preview fetch failed", t)
             null

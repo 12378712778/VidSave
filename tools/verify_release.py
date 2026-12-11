@@ -29,6 +29,7 @@ ALLOWED_ABI = {"arm64-v8a", "armeabi-v7a"}
 
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
 PROBES = [
+    "直连快通道命中",               # 2.4.6：X/Telegram 纯 Kotlin 直连快通道
     "播放列表里有多个不同的密钥",   # 2.4.5：EXT-X-KEY 重复声明容错
     "已删除未完成的临时文件",       # 2.4.4：失败清残片
     "滑动窗口新增",                 # 2.4.4：无 ENDLIST 追片
@@ -45,7 +46,7 @@ def ok(cond: bool, msg: str, detail: str = ""):
 
 
 def main() -> int:
-    want = sys.argv[1] if len(sys.argv) > 1 else "2.4.5"
+    want = sys.argv[1] if len(sys.argv) > 1 else "2.4.6"
     print("=" * 72)
     print(f"VidSave L4 · 正式包二进制核验（期望 {want}）")
     print("=" * 72)
@@ -61,7 +62,7 @@ def main() -> int:
     code = int(el["versionCode"])
     name = str(el["versionName"])
     print(f"  output-metadata: versionCode={code} versionName={name}")
-    ok(code == 42, "versionCode == 42", str(code))
+    ok(code == 43, "versionCode == 43", str(code))
     ok(name == want, f"versionName == {want}", name)
 
     # ---------- 2. ABI

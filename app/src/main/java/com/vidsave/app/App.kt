@@ -9,6 +9,8 @@ import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -33,6 +35,11 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // 放宽 Android HttpURLConnection 默认仅 5 条的连接池上限，支撑并发 Range 与多路探测
+        runCatching {
+            System.setProperty("http.keepAlive", "true")
+            System.setProperty("http.maxConnections", "24")
+        }
         CrashLog.install(this)
         bootEngines()
     }
@@ -41,30 +48,42 @@ class App : Application() {
         io.launch {
             try {
                 val t0 = System.currentTimeMillis()
-                YoutubeDL.getInstance().init(this@App)
-                Log.i(TAG, "yt-dlp runtime ready in ${System.currentTimeMillis() - t0}ms")
+                coroutineScope {
+                    // 并行初始化 YoutubeDL 与 FFmpeg（两者解压到独立子目录，互不阻塞）
+                    val ytInit = async(Dispatchers.IO) {
+                        YoutubeDL.getInstance().init(this@App)
+                        Log.i(TAG, "yt-dlp runtime ready in ${System.currentTimeMillis() - t0}ms")
+                    }
+                    val ffProbe = async(Dispatchers.IO) {
+                        try {
+                            FFmpeg.getInstance().init(this@App)
+                            Log.i(TAG, "ffmpeg ready in ${System.currentTimeMillis() - t0}ms")
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "ffmpeg init failed (merge may not work)", e)
+                        } finally {
+                            // 让下载服务知道「初始化已经跑完了」，否则它会误判成 ffmpeg 缺失
+                            FfmpegCheck.markReady()
+                        }
+                        // 光 init 成功不代表能跑：真跑一次 `-version` 才知道这台机到底能不能用
+                        FfmpegCheck.status(this@App)
+                    }
 
-                try {
-                    FFmpeg.getInstance().init(this@App)
-                    Log.i(TAG, "ffmpeg ready")
-                } catch (e: Throwable) {
-                    Log.w(TAG, "ffmpeg init failed (merge may not work)", e)
-                } finally {
-                    // 让下载服务知道「初始化已经跑完了」，否则它会误判成 ffmpeg 缺失
-                    FfmpegCheck.markReady()
+                    ytInit.await()
+                    // YoutubeDL 就绪后立即与 ffmpeg 探测并行取版本号
+                    val versionJob = async(Dispatchers.IO) {
+                        runCatching { YoutubeDL.getInstance().version(this@App) }.getOrNull()
+                    }
+
+                    val ff = ffProbe.await()
+                    Log.i(TAG, "ffmpeg usable=${ff.usable} page=${ff.pageSize} why=${ff.reason}")
+
+                    val version = versionJob.await()
+                    Log.i(TAG, "yt-dlp version = $version (total boot ${System.currentTimeMillis() - t0}ms)")
+                    engineState.value = (version ?: "") + if (ff.usable) " · 合并✓" else " · 合并✗"
                 }
-
-                // 光 init 成功不代表能跑：二进制在 nativeLibraryDir，依赖库在 noBackupFilesDir，
-                // 真跑一次 `-version` 才知道这台机到底能不能用（16KB 页机型上老库会直接加载失败）
-                val ff = FfmpegCheck.status(this@App)
-                Log.i(TAG, "ffmpeg usable=${ff.usable} page=${ff.pageSize} why=${ff.reason}")
-
-                val version = runCatching { YoutubeDL.getInstance().version(this@App) }
-                    .getOrNull()
-                Log.i(TAG, "yt-dlp version = $version")
-                engineState.value = (version ?: "") + if (ff.usable) " · 合并✓" else " · 合并✗"
             } catch (e: Throwable) {
                 Log.e(TAG, "engine init failed", e)
+                FfmpegCheck.markReady()
                 engineState.value = "ERR: ${e.message ?: e.javaClass.simpleName}"
             }
         }

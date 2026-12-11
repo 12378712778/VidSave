@@ -23,6 +23,18 @@ object HistoryStore {
     const val STATUS_DONE = "done"
     const val STATUS_FAILED = "failed"
 
+    private val TIME_FMT = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    }
+
+    /** 内存快照缓存：避免每次读取都全量 JSONArray 反序列化 */
+    @Volatile
+    private var cachedRaw: String? = null
+
+    @Volatile
+    private var cachedItems: List<Item> = emptyList()
+
     data class Item(
         val url: String,
         val title: String,
@@ -42,20 +54,23 @@ object HistoryStore {
         }
 
         fun timeText(): String =
-            SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(foundAt))
+            TIME_FMT.get()!!.format(Date(foundAt))
     }
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
     fun all(context: Context): List<Item> {
         val raw = prefs(context).getString(KEY, null) ?: return emptyList()
-        return runCatching {
+        if (raw == cachedRaw) return cachedItems
+        val parsed = runCatching {
             val arr = JSONArray(raw)
             val out = ArrayList<Item>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val u = o.optString("url")
+                if (u.isBlank()) continue
                 out += Item(
-                    url = o.optString("url"),
+                    url = u,
                     title = o.optString("title"),
                     pageUrl = o.optString("pageUrl"),
                     kind = o.optString("kind", "MP4"),
@@ -66,13 +81,17 @@ object HistoryStore {
                     sizeBytes = o.optLong("sizeBytes")
                 )
             }
-            out.filter { it.url.isNotBlank() }
+            out
         }.getOrDefault(emptyList())
+        cachedRaw = raw
+        cachedItems = parsed
+        return parsed
     }
 
     private fun write(context: Context, items: List<Item>) {
+        val trimmed = if (items.size > MAX_ITEMS) items.subList(0, MAX_ITEMS).toList() else items.toList()
         val arr = JSONArray()
-        items.take(MAX_ITEMS).forEach { it ->
+        trimmed.forEach { it ->
             arr.put(
                 JSONObject().apply {
                     put("url", it.url)
@@ -87,7 +106,10 @@ object HistoryStore {
                 }
             )
         }
-        prefs(context).edit().putString(KEY, arr.toString()).apply()
+        val json = arr.toString()
+        cachedRaw = json
+        cachedItems = trimmed
+        prefs(context).edit().putString(KEY, json).apply()
     }
 
     /** 记录一条，同 URL 覆盖（保留原来的下载状态） */
@@ -133,36 +155,54 @@ object HistoryStore {
         write(context, list)
     }
 
-    /** 批量记录（一次读写，避免抓一堆地址时反复落盘） */
+    /** 批量记录（一次读写 + HashMap 索引 O(N+M)，避免抓一堆地址时反复落盘和 O(N*M) 扫描） */
     @Synchronized
     fun recordMany(context: Context, entries: List<Item>) {
         if (entries.isEmpty()) return
-        val list = all(context).toMutableList()
+        val existing = all(context).toMutableList()
+        val indexByUrl = HashMap<String, Int>(existing.size * 2 + 16)
+        existing.forEachIndexed { idx, item -> indexByUrl[item.url] = idx }
         val now = System.currentTimeMillis()
+        val prepended = ArrayList<Item>()
+        val prependedIndex = HashMap<String, Int>()
 
         for (e in entries) {
             if (e.url.isBlank()) continue
-            val idx = list.indexOfFirst { it.url == e.url }
-            if (idx >= 0) {
-                val old = list[idx]
-                list[idx] = old.copy(
+            val existingIdx = indexByUrl[e.url]
+            if (existingIdx != null) {
+                val old = existing[existingIdx]
+                existing[existingIdx] = old.copy(
                     title = e.title.ifBlank { old.title },
                     pageUrl = e.pageUrl.ifBlank { old.pageUrl },
                     kind = e.kind.ifBlank { old.kind }
                 )
             } else {
-                list.add(
-                    0,
-                    e.copy(
-                        foundAt = if (e.foundAt > 0) e.foundAt else now,
-                        status = STATUS_NEW,
-                        fileName = "",
-                        sizeBytes = 0L
+                val newIdx = prependedIndex[e.url]
+                if (newIdx != null) {
+                    val old = prepended[newIdx]
+                    prepended[newIdx] = old.copy(
+                        title = e.title.ifBlank { old.title },
+                        pageUrl = e.pageUrl.ifBlank { old.pageUrl },
+                        kind = e.kind.ifBlank { old.kind }
                     )
-                )
+                } else {
+                    prependedIndex[e.url] = prepended.size
+                    prepended.add(
+                        e.copy(
+                            foundAt = if (e.foundAt > 0) e.foundAt else now,
+                            status = STATUS_NEW,
+                            fileName = "",
+                            sizeBytes = 0L
+                        )
+                    )
+                }
             }
         }
-        write(context, list)
+
+        val merged = ArrayList<Item>(prepended.size + existing.size)
+        for (i in prepended.lastIndex downTo 0) merged.add(prepended[i])
+        merged.addAll(existing)
+        write(context, merged)
     }
 
     @Synchronized
@@ -208,6 +248,8 @@ object HistoryStore {
 
     @Synchronized
     fun clear(context: Context) {
+        cachedRaw = null
+        cachedItems = emptyList()
         prefs(context).edit().remove(KEY).apply()
     }
 

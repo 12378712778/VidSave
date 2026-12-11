@@ -197,11 +197,14 @@ class SniffActivity : AppCompatActivity() {
         if (url.isNullOrBlank()) return
         if (!url.contains("x.com") && !url.contains("twitter.com")) return
 
-        runCatching {
-            val r = CookieStore.exportFromWebView(this, CookieStore.X_URLS)
-            if (r.hasAuthToken && !cookiesSynced) {
-                cookiesSynced = true
-                toast("已同步 X 登录态，主页粘链接也能下了")
+        val appCtx = applicationContext
+        parser.execute {
+            runCatching {
+                val r = CookieStore.exportFromWebView(appCtx, CookieStore.X_URLS)
+                if (r.hasAuthToken && !cookiesSynced) {
+                    cookiesSynced = true
+                    handler.post { toast("已同步 X 登录态，主页粘链接也能下了") }
+                }
             }
         }
     }
@@ -342,41 +345,51 @@ class SniffActivity : AppCompatActivity() {
 
         persistNew(items)
 
-        b.mediaList.removeAllViews()
         val referer = b.webView.url
-
+        val existingCount = b.mediaList.childCount
+        // 复用已创建的列表行 View，避免每次滚动销毁重建多达 600 个 View 引起主线程卡顿
         items.forEachIndexed { idx, item ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(5), 0, dp(5))
+            val row: LinearLayout
+            val title: TextView
+            val btn: MaterialButton
+            if (idx < existingCount) {
+                row = b.mediaList.getChildAt(idx) as LinearLayout
+                title = row.getChildAt(0) as TextView
+                btn = row.getChildAt(1) as MaterialButton
+            } else {
+                row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(5), 0, dp(5))
+                }
+                title = TextView(this).apply {
+                    textSize = 11.5f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                btn = MaterialButton(this).apply {
+                    text = "下载"
+                    textSize = 11f
+                    minWidth = 0
+                    minimumWidth = 0
+                    insetTop = 0
+                    insetBottom = 0
+                    setPadding(dp(14), 0, dp(14), 0)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)
+                    )
+                }
+                row.addView(title)
+                row.addView(btn)
+                b.mediaList.addView(row)
             }
-
-            val title = TextView(this).apply {
-                text = "${idx + 1}. ${describe(item)}"
-                textSize = 11.5f
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val btn = MaterialButton(this).apply {
-                text = "下载"
-                textSize = 11f
-                minWidth = 0
-                minimumWidth = 0
-                insetTop = 0
-                insetBottom = 0
-                setPadding(dp(14), 0, dp(14), 0)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)
-                )
-                setOnClickListener { download(item.url, referer) }
-            }
-
-            row.addView(title)
-            row.addView(btn)
-            b.mediaList.addView(row)
+            val label = "${idx + 1}. ${describe(item)}"
+            if (title.text != label) title.text = label
+            btn.setOnClickListener { download(item.url, referer) }
+        }
+        if (existingCount > items.size) {
+            b.mediaList.removeViews(items.size, existingCount - items.size)
         }
     }
 
@@ -399,7 +412,8 @@ class SniffActivity : AppCompatActivity() {
             if (fresh.size >= 40) break
         }
         if (fresh.isEmpty()) return
-        runCatching { HistoryStore.recordMany(this, fresh) }
+        val appCtx = applicationContext
+        parser.execute { runCatching { HistoryStore.recordMany(appCtx, fresh) } }
     }
 
     private fun describe(item: Found): String {

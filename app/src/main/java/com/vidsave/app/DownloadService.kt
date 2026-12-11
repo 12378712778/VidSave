@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.vidsave.app.util.CookieStore
+import com.vidsave.app.util.FastExtractors
 import com.vidsave.app.util.FfmpegCheck
 import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
@@ -27,19 +28,31 @@ import com.vidsave.app.util.VaultStore
 import com.vidsave.app.util.WebViewExtractor
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 前台服务：真正跑 yt-dlp 的地方。UI 通过 [events] 订阅日志和进度。
@@ -71,7 +84,8 @@ class DownloadService : Service() {
             val url: String,
             val referer: String? = null,
             val useCookies: Boolean = false,
-            val hint: String? = null
+            val hint: String? = null,
+            val directUrl: String? = null
         )
 
         val events = MutableSharedFlow<Event>(
@@ -80,7 +94,13 @@ class DownloadService : Service() {
             onBufferOverflow = BufferOverflow.DROP_OLDEST
         )
 
+        private const val MAX_CONCURRENT_TASKS = 2
+
         private val busy = AtomicBoolean(false)
+        private val activeWorkers = AtomicInteger(0)
+        private val taskSeq = AtomicInteger(0)
+        private val activeProcs = ConcurrentHashMap.newKeySet<String>()
+        private val webViewMutex = Mutex()
         private val queue = ConcurrentLinkedQueue<Task>()
 
         fun isBusy(): Boolean = busy.get()
@@ -139,7 +159,7 @@ class DownloadService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var job: Job? = null
+    private val workerJobs = ConcurrentHashMap.newKeySet<Job>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -153,8 +173,14 @@ class DownloadService : Service() {
             ACTION_CANCEL -> {
                 queue.clear()
                 emit(Event.Log("已请求中断，队列也清空了"))
+                activeProcs.forEach { pid ->
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }
+                }
+                activeProcs.clear()
                 runCatching { YoutubeDL.getInstance().destroyProcessById(PROCESS_ID) }
-                job?.cancel()
+                workerJobs.forEach { it.cancel() }
+                workerJobs.clear()
+                activeWorkers.set(0)
                 busy.set(false)
                 stopForegroundCompat()
                 stopSelfSafely()
@@ -175,17 +201,16 @@ class DownloadService : Service() {
                     hint = intent.getStringExtra(EXTRA_TITLE)
                 )
 
-                if (!busy.compareAndSet(false, true)) {
-                    queue.add(task)
-                    // 就算是排队，也得调一次 startForeground，否则 FGS 启动超时会崩
-                    startForegroundCompat("排队中，前面还有 ${queue.size} 个")
+                queue.add(task)
+                val firstStart = busy.compareAndSet(false, true)
+                startForegroundCompat(
+                    if (firstStart) "准备中…" else "并发下载中（队列 ${queue.size}）"
+                )
+                if (!firstStart) {
                     emit(Event.Queued(queue.size))
-                    emit(Event.Log("已入队（前面 ${queue.size} 个）"))
-                    return START_NOT_STICKY
+                    emit(Event.Log("已入队（待处理 ${queue.size} 个，最多 $MAX_CONCURRENT_TASKS 路并发）"))
                 }
-
-                startForegroundCompat("准备中…")
-                job = scope.launch { runAll(task) }
+                launchWorkersIfNeeded()
                 return START_NOT_STICKY
             }
 
@@ -197,33 +222,55 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
-        job?.cancel()
+        workerJobs.forEach { it.cancel() }
+        workerJobs.clear()
+        activeWorkers.set(0)
         busy.set(false)
         super.onDestroy()
     }
 
-    // ---------------------------------------------------------------- 队列主循环
+    // ---------------------------------------------------------------- 队列主循环（多路并发）
 
-    private suspend fun runAll(first: Task) = withContext(Dispatchers.IO) {
+    private fun launchWorkersIfNeeded() {
+        while (activeWorkers.get() < MAX_CONCURRENT_TASKS && queue.isNotEmpty()) {
+            val cur = activeWorkers.get()
+            if (cur >= MAX_CONCURRENT_TASKS) break
+            if (!activeWorkers.compareAndSet(cur, cur + 1)) continue
+            lateinit var j: Job
+            j = scope.launch {
+                try {
+                    runWorkerLoop()
+                } finally {
+                    workerJobs.remove(j)
+                    if (activeWorkers.decrementAndGet() == 0) {
+                        if (queue.isNotEmpty()) {
+                            launchWorkersIfNeeded()
+                        } else {
+                            busy.set(false)
+                            emit(Event.Finished)
+                            stopForegroundCompat()
+                            stopSelfSafely()
+                        }
+                    }
+                }
+            }
+            workerJobs.add(j)
+        }
+    }
+
+    private suspend fun runWorkerLoop() = withContext(Dispatchers.IO) {
         try {
-            var task: Task? = first
-            while (task != null && isActive) {
+            while (isActive) {
+                val task = queue.poll() ?: break
                 runOne(task)
                 if (!isActive) break
-
-                task = queue.poll()
-                if (task != null) {
-                    emit(Event.Log("── 队列还剩 ${queue.size} 个，接着下 ──"))
-                    updateNotification(0f, task.hint)
+                val rem = queue.size
+                if (rem > 0) {
+                    emit(Event.Log("── 队列还剩 $rem 个，继续并发处理 ──"))
                 }
             }
         } catch (e: Throwable) {
-            Log.e(TAG, "queue loop failed", e)
-        } finally {
-            busy.set(false)
-            emit(Event.Finished)
-            stopForegroundCompat()
-            stopSelfSafely()
+            Log.e(TAG, "queue worker failed", e)
         }
     }
 
@@ -243,6 +290,7 @@ class DownloadService : Service() {
         }
 
         val started = System.currentTimeMillis()
+        val procId = "${PROCESS_ID}_${taskSeq.incrementAndGet()}"
 
         // 开关一开，yt-dlp 就直接往私密目录里写，中间不经过任何公开位置。
         // 这样不存在「搬进私密空间失败 → 退回相册」这件事。
@@ -261,9 +309,12 @@ class DownloadService : Service() {
             }
 
             val outDir = if (vaultId != null) {
-                VaultStore.dir(applicationContext).also { VaultStore.cleanPartials(applicationContext) }
+                VaultStore.dir(applicationContext).also {
+                    if (activeWorkers.get() <= 1) VaultStore.cleanPartials(applicationContext)
+                }
             } else {
-                workDir().also { MediaExport.cleanWorkDir(it) }
+                // 每个并发任务使用独立临时子目录，避免文件扫描互相串扰
+                File(workDir(), procId).apply { mkdirs() }
             }
 
             val stem = if (vaultId != null) "$vaultId.%(title).50s" else "%(title).70s"
@@ -294,7 +345,8 @@ class DownloadService : Service() {
                     addOption("--no-warnings")
                     addOption("--merge-output-format", "mp4")
                     addOption("--hls-prefer-ffmpeg")
-                    addOption("--concurrent-fragments", "3")
+                    addOption("--concurrent-fragments", "8")
+                    addOption("--buffer-size", "64K")
                     addOption("--retries", "10")
                     addOption("--fragment-retries", "20")
                     addOption("--socket-timeout", "30")
@@ -328,7 +380,8 @@ class DownloadService : Service() {
                     addOption("--no-mtime")
                     addOption("--no-playlist")
                     addOption("--no-warnings")
-                    addOption("--concurrent-fragments", "3")
+                    addOption("--concurrent-fragments", "8")
+                    addOption("--buffer-size", "64K")
                     addOption("--retries", "10")
                     addOption("--fragment-retries", "20")
                     addOption("--socket-timeout", "30")
@@ -367,6 +420,7 @@ class DownloadService : Service() {
 
             fun freshFiles(): List<File> = (outDir.listFiles() ?: emptyArray())
                 .filter { it.isFile && it.length() > 0 && it.name !in before }
+                .filter { vaultId == null || it.name.startsWith("$vaultId.") }
                 .filter { !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
 
             if (useCookies) {
@@ -411,18 +465,37 @@ class DownloadService : Service() {
                 }
             }
 
-            stage("探测 ffmpeg")
-            val ffmpeg = withTimeoutOrNull(12_000) {
-                withContext(Dispatchers.IO) { FfmpegCheck.status(applicationContext) }
-            } ?: FfmpegCheck.Status(false, FfmpegCheck.pageSize(), "探测超时（12s）")
-            if (!ffmpeg.usable) {
-                emit(Event.Log("ffmpeg 不可用（本机页大小 ${ffmpeg.pageSize}）：${ffmpeg.reason.take(170)}"))
-                emit(Event.Log("这一单改走「画面/声音分开下 + 本机合并」，不需要 ffmpeg"))
+
+            // X / Telegram / 单文件直链：先走纯 Kotlin 直连快通道（跳过 Python/yt-dlp 启动 + 4~6 路并发 Range）
+            var finalFile: File? = if (!isCustomSite) {
+                fastNativeDownload(task, outDir, vaultId, before, procId, { t -> stage(t) }) { p, eta, line ->
+                    handleLine(p, eta, line)
+                }
+            } else {
+                null
             }
 
-            var finalFile: File? = if (ffmpeg.usable) {
+            if (finalFile == null) {
+                stage("探测 ffmpeg")
+                val ffmpeg = withTimeoutOrNull(12_000) {
+                    withContext(Dispatchers.IO) { FfmpegCheck.status(applicationContext) }
+                } ?: FfmpegCheck.Status(false, FfmpegCheck.pageSize(), "探测超时（12s）")
+                if (!ffmpeg.usable) {
+                    emit(Event.Log("ffmpeg 不可用（本机页大小 ${ffmpeg.pageSize}）：${ffmpeg.reason.take(170)}"))
+                    emit(Event.Log("这一单改走「画面/声音分开下 + 本机合并」，不需要 ffmpeg"))
+                }
+
+                finalFile = if (isCustomSite) {
+                // video.example.com 是纯前端站，yt-dlp 永远 Unsupported URL，直接走专用通道
+                stage("video.example.com 专用通道")
+                webViewMutex.withLock {
+                    customDownload(url, outDir, vaultId, before, procId) { p, eta, line ->
+                        handleLine(p, eta, line)
+                    }
+                }
+            } else if (ffmpeg.usable) {
                 stage("yt-dlp 开始解析并下载")
-                var run = runYtDlp(buildRequest(true)) { p, eta, line ->
+                var run = runYtDlp(buildRequest(true), procId) { p, eta, line ->
                     handleLine(p, eta, line)
                 }
 
@@ -430,13 +503,13 @@ class DownloadService : Service() {
                 if (run.exitCode != 0 && needsMp4Fallback(lastError.ifBlank { run.error })) {
                     emit(Event.Log("最高画质走的是 HLS 分片，断流了。改用单文件 mp4 重试…"))
                     if (vaultId != null) {
-                        VaultStore.cleanPartials(applicationContext)
+                        if (activeWorkers.get() <= 1) VaultStore.cleanPartials(applicationContext)
                     } else {
                         MediaExport.cleanWorkDir(outDir)
                     }
                     lastEmit = 0L
 
-                    run = runYtDlp(buildRequest(false)) { p, eta, line ->
+                    run = runYtDlp(buildRequest(false), procId) { p, eta, line ->
                         handleLine(p, eta, line)
                     }
                 }
@@ -447,7 +520,7 @@ class DownloadService : Service() {
             } else {
                 // ---- 没有 ffmpeg：画面/声音分开下 + MediaMuxer 合流
                 stage("下载画面流")
-                val vRes = runYtDlp(buildStreamRequest("v")) { p, eta, line ->
+                val vRes = runYtDlp(buildStreamRequest("v"), procId) { p, eta, line ->
                     handleLine(p, eta, line)
                 }
                 if (vRes.error.isNotBlank() && lastError.isBlank()) lastError = vRes.error
@@ -456,10 +529,11 @@ class DownloadService : Service() {
                 val vPart = freshFiles().filter { it.name.contains(".v.") }.maxByOrNull { it.length() }
 
                 // 画面文件里已经有音轨（bv* 回落到了 b），就不用再下一遍声音
+                val vHasAudio = vPart != null && Mp4Mux.hasAudio(vPart)
                 var aPart: File? = null
-                if (vPart != null && !Mp4Mux.hasAudio(vPart)) {
+                if (vPart != null && !vHasAudio) {
                     stage("下载声音流")
-                    val aRes = runYtDlp(buildStreamRequest("a")) { p, eta, line ->
+                    val aRes = runYtDlp(buildStreamRequest("a"), procId) { p, eta, line ->
                         handleLine(p, eta, line)
                     }
                     if (aRes.error.isNotBlank() && lastError.isBlank()) lastError = aRes.error
@@ -472,7 +546,7 @@ class DownloadService : Service() {
                     null
                 } else {
                     val baseName = vPart.name.substringBefore(".v.")
-                    if (Mp4Mux.hasAudio(vPart)) {
+                    if (vHasAudio) {
                         val dst = File(outDir, "$baseName.${vPart.extension}")
                         if (vPart.renameTo(dst)) dst else vPart
                     } else if (aPart != null) {
@@ -491,7 +565,7 @@ class DownloadService : Service() {
                             dst
                         } else {
                             emit(Event.Log("本机合并失败：${r.message}。退回带声音的单文件…"))
-                            runYtDlp(buildSimpleRequest()) { p, eta, line ->
+                            runYtDlp(buildSimpleRequest(), procId) { p, eta, line ->
                                 handleLine(p, eta, line)
                             }
                             freshFiles()
@@ -504,14 +578,17 @@ class DownloadService : Service() {
                     }
                 }
             }
+            }
 
             // 页面型站点（video.example.com 这类）：HTML 里一个直链都没有，全是 JS 现拼的，
             // yt-dlp 的 generic 提取器只能报 Unsupported URL。
             // 兜底顺序：先扒页面源码找流地址（快），再起不可见 WebView 真跑一遍（慢但通用）。
             if (finalFile == null) {
                 val sniffed = withTimeoutOrNull(90_000) {
-                    sniffFallback(url, outDir, vaultId, before, { t -> stage(t) }) { p, eta, line ->
-                        handleLine(p, eta, line)
+                    webViewMutex.withLock {
+                        sniffFallback(url, outDir, vaultId, before, procId, { t -> stage(t) }) { p, eta, line ->
+                            handleLine(p, eta, line)
+                        }
                     }
                 }
                 if (sniffed == null) stage("嗅探超时（90s），放弃这一条")
@@ -573,8 +650,11 @@ class DownloadService : Service() {
             )
             emit(Event.Log("耗时 ${(System.currentTimeMillis() - started) / 1000} 秒"))
 
-            // 私密模式下文件就是数据本体，不能删；公开模式才是搬运完清理中转文件
-            if (!vaulted) runCatching { finalFile.delete() }
+            // 私密模式下文件就是数据本体，不能删；公开模式才是搬运完清理中转文件与任务临时目录
+            if (!vaulted) {
+                runCatching { finalFile.delete() }
+                if (vaultId == null) runCatching { outDir.deleteRecursively() }
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             HistoryStore.markStatus(applicationContext, url, HistoryStore.STATUS_FAILED)
             throw e
@@ -589,6 +669,65 @@ class DownloadService : Service() {
      * Telegram 频道链接：先把帖子列出来，带视频的逐条排进队列，
      * 每条交给 yt-dlp 的 `telegram:embed`（它能下 `t.me/<频道>/<帖子号>` 这条公开帖）。
      */
+    /**
+     * X / Telegram / 直链 MP4 原生快通道：
+     * 跳过 Python yt-dlp 启动，直接用纯 Kotlin 提取最高码率 MP4 + 4~6 路 Range 并发下载。
+     * 任何无法直连的情况（18+ 需登录、多视频、超大文件未内嵌等）返回 null，无缝回落到 yt-dlp。
+     */
+    private suspend fun fastNativeDownload(
+        task: Task,
+        outDir: File,
+        vaultId: String?,
+        before: Set<String>,
+        procId: String,
+        stage: (String) -> Unit,
+        onLine: (Float, Long, String?) -> Unit
+    ): File? {
+        val url = task.url
+        val resolved = when {
+            !task.directUrl.isNullOrBlank() -> {
+                stage("TG 频道直连快通道")
+                FastExtractors.FastMedia(
+                    mediaUrl = task.directUrl,
+                    title = (task.hint ?: "tg_video").replace('/', '_'),
+                    referer = url
+                )
+            }
+            FastExtractors.isDirectSingleMedia(url) -> {
+                stage("单文件直连快通道")
+                FastExtractors.FastMedia(
+                    mediaUrl = url,
+                    title = task.hint ?: url.substringAfterLast('/').substringBefore('?').substringBeforeLast('.').ifBlank { "video" },
+                    referer = task.referer ?: url
+                )
+            }
+            FastExtractors.parseTelegramPost(url) != null -> {
+                stage("TG 直连快通道解析")
+                FastExtractors.extractTelegramPost(url)
+            }
+            FastExtractors.parseXStatusId(url) != null -> {
+                stage("X 直连快通道解析")
+                FastExtractors.extractXPost(url)
+            }
+            else -> null
+        } ?: return null
+
+        val safeTitle = sanitizeName(resolved.title).ifBlank { "video" }
+        val base = if (vaultId != null) "$vaultId.$safeTitle" else safeTitle
+        val found = WebViewExtractor.Found(
+            url = resolved.mediaUrl,
+            referer = resolved.referer,
+            cookie = null,
+            title = safeTitle
+        )
+        emit(Event.Log("直连快通道命中，开始并发下载…"))
+        val file = httpFetch(found, outDir, base, before, procId, onLine) ?: return null
+        val checked = validateMedia(file)
+        if (checked != null) return checked
+        emit(Event.Log("直连快通道未通过三道关校验，自动回落 yt-dlp…"))
+        return null
+    }
+
     private suspend fun expandTelegramChannel(originalUrl: String, channel: String) {
         emit(Event.Log("Telegram 频道：$channel，开始列历史帖子…"))
         emit(Event.Log("只支持开着网页预览的公开频道；私密频道 / 群组列不出东西"))
@@ -609,10 +748,11 @@ class DownloadService : Service() {
             return
         }
 
-        videos.forEach { queue.add(Task(url = it.url, hint = "TG $channel/${it.id}")) }
+        videos.forEach { queue.add(Task(url = it.url, hint = "TG $channel/${it.id}", directUrl = it.videoUrl)) }
         HistoryStore.markStatus(applicationContext, originalUrl, HistoryStore.STATUS_DONE)
         emit(Event.Queued(queue.size))
-        emit(Event.Log("已逐条排队（${videos.size} 条），下完一条自动接下一条"))
+        emit(Event.Log("已入队 ${videos.size} 条，启用 $MAX_CONCURRENT_TASKS 路并发下载"))
+        launchWorkersIfNeeded()
     }
 
 
@@ -694,18 +834,24 @@ class DownloadService : Service() {
      */
     private fun runYtDlp(
         request: YoutubeDLRequest,
+        procId: String = PROCESS_ID,
         onLine: (Float, Long, String?) -> Unit
-    ): YtRun = try {
-        val r = YoutubeDL.getInstance().execute(request, PROCESS_ID) { p, eta, line ->
-            onLine(p, eta, line)
+    ): YtRun {
+        activeProcs.add(procId)
+        return try {
+            val r = YoutubeDL.getInstance().execute(request, procId) { p, eta, line ->
+                onLine(p, eta, line)
+            }
+            YtRun(r.exitCode, "")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: YoutubeDL.CanceledException) {
+            throw kotlinx.coroutines.CancellationException("已取消")
+        } catch (t: Throwable) {
+            YtRun(1, t.message ?: t.javaClass.simpleName)
+        } finally {
+            activeProcs.remove(procId)
         }
-        YtRun(r.exitCode, "")
-    } catch (e: kotlinx.coroutines.CancellationException) {
-        throw e
-    } catch (e: YoutubeDL.CanceledException) {
-        throw kotlinx.coroutines.CancellationException("已取消")
-    } catch (t: Throwable) {
-        YtRun(1, t.message ?: t.javaClass.simpleName)
     }
 
     /**
@@ -721,6 +867,7 @@ class DownloadService : Service() {
         outDir: File,
         vaultId: String?,
         before: Set<String>,
+        procId: String,
         onStage: (String) -> Unit,
         onLine: (Float, Long, String?) -> Unit
     ): File? {
@@ -733,7 +880,7 @@ class DownloadService : Service() {
         val pageHit = page?.hit
         if (pageHit != null) {
             emit(Event.Log("源码里找到（${page?.note ?: ""}）：${pageHit.url.take(150)}"))
-            return downloadSniffed(pageHit, outDir, vaultId, before, onLine)
+            return downloadSniffed(pageHit, outDir, vaultId, before, procId, onLine)
         }
         emit(Event.Log("源码没扒到（${page?.note ?: "抓不到页面"}），改用内置浏览器嗅…"))
         onStage("内置浏览器嗅探中")
@@ -750,7 +897,7 @@ class DownloadService : Service() {
         }
 
         emit(Event.Log("嗅到媒体地址（${outcome?.message ?: ""}）：${found.url.take(150)}"))
-        return downloadSniffed(found, outDir, vaultId, before, onLine)
+        return downloadSniffed(found, outDir, vaultId, before, procId, onLine)
     }
 
     /**
@@ -759,11 +906,12 @@ class DownloadService : Service() {
      * m3u8 还是交给 yt-dlp（分片拼接它擅长），直链（mp4）自己用 HTTP 拉 ——
      * 很多 CDN 只认浏览器的 UA + Referer + Cookie，yt-dlp 的默认头容易被 403。
      */
-    private fun downloadSniffed(
+    private suspend fun downloadSniffed(
         found: WebViewExtractor.Found,
         outDir: File,
         vaultId: String?,
         before: Set<String>,
+        procId: String,
         onLine: (Float, Long, String?) -> Unit
     ): File? {
         val rawTitle = found.title?.takeIf { it.isNotBlank() }
@@ -782,8 +930,8 @@ class DownloadService : Service() {
         }
 
         val got = when {
-            playlist != null -> downloadHls(found.copy(url = playlist), outDir, base, before, onLine)
-            else -> httpFetch(found, outDir, base, before, onLine)
+            playlist != null -> downloadHls(found.copy(url = playlist), outDir, base, before, procId, onLine)
+            else -> httpFetch(found, outDir, base, before, procId, onLine)
         }
         return validateMedia(got)
     }
@@ -794,6 +942,7 @@ class DownloadService : Service() {
         outDir: File,
         base: String,
         before: Set<String>,
+        procId: String,
         onLine: (Float, Long, String?) -> Unit
     ): File? {
         emit(Event.Log("走 HLS：交给 yt-dlp 拼分片…"))
@@ -806,6 +955,9 @@ class DownloadService : Service() {
             addOption("--no-mtime")
             addOption("--no-playlist")
             addOption("--no-warnings")
+            addOption("--concurrent-fragments", "8")
+            addOption("--fragment-retries", "20")
+            addOption("--buffer-size", "64K")
             addOption("--retries", "10")
             addOption("--socket-timeout", "30")
 
@@ -815,7 +967,7 @@ class DownloadService : Service() {
             }
             found.cookie?.let { addOption("--add-header", "Cookie:$it") }
         }
-        val res = runYtDlp(req) { p, eta, line ->
+        val res = runYtDlp(req, procId) { p, eta, line ->
             onLine(p, eta, line)
         }
         emit(Event.Log("HLS 退出码 = ${res.exitCode}"))
@@ -841,13 +993,133 @@ class DownloadService : Service() {
      * 这类站的 CDN 在没有有效 Referer/Cookie 时会回一个 200 的 HTML 拦截页，
      * 长度几十 KB。以前直接写盘，就成了「77KB 的 .mp4」，播放器报解密失败。
      */
-    private fun httpFetch(
+    private data class DirectMeta(val total: Long, val acceptRanges: Boolean, val contentType: String)
+
+    private fun probeDirectMeta(found: WebViewExtractor.Found): DirectMeta? {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            conn = (java.net.URL(found.url).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                instanceFollowRedirects = true
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                browserize(found.referer, found.cookie)
+            }
+            if (conn.responseCode !in 200..299) return null
+            val total = conn.contentLengthLong
+            val ar = (conn.getHeaderField("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
+            val ctype = (conn.contentType ?: "").lowercase()
+            DirectMeta(total, ar, ctype)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private suspend fun httpFetchParallel(
+        found: WebViewExtractor.Found,
+        out: File,
+        total: Long,
+        workers: Int,
+        onLine: (Float, Long, String?) -> Unit
+    ): Boolean = coroutineScope {
+        val partSize = (total + workers - 1) / workers
+        val doneBytes = AtomicLong(0L)
+        val startedMs = System.currentTimeMillis()
+        val lastEmitMs = AtomicLong(0L)
+        val headerChecked = AtomicBoolean(false)
+        val headerBadReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+        RandomAccessFile(out, "rw").use { raf ->
+            raf.setLength(total)
+            val channel = raf.channel
+            val jobs = (0 until workers).map { idx ->
+                val start = idx * partSize
+                val end = minOf(total - 1, start + partSize - 1)
+                async(Dispatchers.IO) {
+                    if (start > end) return@async true
+                    var conn: java.net.HttpURLConnection? = null
+                    try {
+                        conn = (java.net.URL(found.url).openConnection() as java.net.HttpURLConnection).apply {
+                            instanceFollowRedirects = true
+                            connectTimeout = 20_000
+                            readTimeout = 30_000
+                            browserize(found.referer, found.cookie)
+                            setRequestProperty("Range", "bytes=$start-$end")
+                        }
+                        if (conn.responseCode != 206) return@async false
+                        conn.inputStream.use { ins ->
+                            val buf = ByteArray(128 * 1024)
+                            var pos = start
+                            var firstChunk = (idx == 0)
+                            while (pos <= end && headerBadReason.get() == null) {
+                                val want = minOf(buf.size.toLong(), end - pos + 1).toInt()
+                                val n = ins.read(buf, 0, want)
+                                if (n <= 0) break
+                                if (firstChunk) {
+                                    firstChunk = false
+                                    val head = buf.copyOf(minOf(n, 64))
+                                    val ascii = String(head, Charsets.ISO_8859_1)
+                                    when {
+                                        ascii.startsWith("#EXTM3U") -> headerBadReason.compareAndSet(null, "M3U8")
+                                        isTextual(head) -> headerBadReason.compareAndSet(null, "TEXT:${ascii.replace(Regex("\\s+"), " ").take(90)}")
+                                        !looksLikeMedia(head) -> headerBadReason.compareAndSet(null, "HEX:${hexOf(head, 12)}")
+                                    }
+                                    headerChecked.set(true)
+                                    if (headerBadReason.get() != null) return@async false
+                                }
+                                val bb = ByteBuffer.wrap(buf, 0, n)
+                                while (bb.hasRemaining()) {
+                                    pos += channel.write(bb, pos)
+                                }
+                                val done = doneBytes.addAndGet(n.toLong())
+                                val now = System.currentTimeMillis()
+                                val prev = lastEmitMs.get()
+                                if (now - prev > 350 && lastEmitMs.compareAndSet(prev, now)) {
+                                    val elapsedSec = maxOf(0.2, (now - startedMs) / 1000.0)
+                                    val speed = maxOf(1.0, done / elapsedSec)
+                                    val eta = ((total - done) / speed).toLong().coerceAtLeast(0L)
+                                    onLine(done * 100f / total, eta, "${humanSize(done)} / ${humanSize(total)}")
+                                }
+                            }
+                            pos > end
+                        }
+                    } catch (_: Throwable) {
+                        false
+                    } finally {
+                        runCatching { conn?.disconnect() }
+                    }
+                }
+            }
+            val allOk = jobs.awaitAll().all { it }
+            allOk && headerChecked.get() && headerBadReason.get() == null && doneBytes.get() >= total
+        }
+    }
+
+    private suspend fun httpFetch(
         found: WebViewExtractor.Found,
         outDir: File,
         base: String,
         before: Set<String>,
+        procId: String,
         onLine: (Float, Long, String?) -> Unit
     ): File? {
+        // 大于 2MB 且支持 Range 的直链，按体积自动启用 4~6 路并发分片拉取
+        val meta = probeDirectMeta(found)
+        if (meta != null && meta.acceptRanges && meta.total >= 2L * 1024 * 1024) {
+            val workers = if (meta.total >= 4L * 1024 * 1024) 6 else 4
+            val out = File(outDir, "$base.${extFor(meta.contentType, found.url)}")
+            emit(Event.Log("直链支持断点续传（${humanSize(meta.total)}），启用 $workers 路并发下载…"))
+            val ok = runCatching { httpFetchParallel(found, out, meta.total, workers, onLine) }.getOrDefault(false)
+            if (ok && out.length() > 0L) {
+                emit(Event.Log("直链并发下完（${humanSize(out.length())}）"))
+                return out
+            }
+            runCatching { out.delete() }
+            emit(Event.Log("并发分片未通过，自动回落单连接直链下载…"))
+        }
+
         var conn: java.net.HttpURLConnection? = null
         try {
             conn = (java.net.URL(found.url).openConnection() as java.net.HttpURLConnection).apply {
@@ -866,11 +1138,13 @@ class DownloadService : Service() {
             val ctype = (conn.contentType ?: "").lowercase()
             val out = File(outDir, "$base.${extFor(ctype, found.url)}")
             val total = conn.contentLengthLong
-            var head: ByteArray? = null
+            val startedMs = System.currentTimeMillis()
+            var earlyReject: String? = null
+            var redirectedToHls = false
 
             conn.inputStream.use { ins ->
-                java.io.FileOutputStream(out).use { fos ->
-                    val buf = ByteArray(64 * 1024)
+                BufferedOutputStream(java.io.FileOutputStream(out), 256 * 1024).use { fos ->
+                    val buf = ByteArray(128 * 1024)
                     var done = 0L
                     var lastEmit = 0L
                     var first = true
@@ -879,15 +1153,30 @@ class DownloadService : Service() {
                         if (n <= 0) break
                         if (first) {
                             first = false
-                            head = buf.copyOf(minOf(n, 64))
+                            val h = buf.copyOf(minOf(n, 64))
+                            val ascii = String(h, Charsets.ISO_8859_1)
+                            if (ascii.startsWith("#EXTM3U")) {
+                                redirectedToHls = true
+                                break
+                            }
+                            if (isTextual(h)) {
+                                earlyReject = "拿到的不是视频而是网页（已拦截）：${ascii.replace(Regex("\\s+"), " ").take(90)}"
+                                break
+                            }
+                            if (!looksLikeMedia(h)) {
+                                earlyReject = "文件头不认识（${hexOf(h, 12)}），按失败处理"
+                                break
+                            }
                         }
                         fos.write(buf, 0, n)
                         done += n
                         val now = System.currentTimeMillis()
-                        if (now - lastEmit > 400) {
+                        if (now - lastEmit > 350) {
                             lastEmit = now
                             val pct = if (total > 0) done * 100f / total else -1f
-                            val eta = if (total > 0) (total - done) / (48 * 1024) else -1L
+                            val elapsedSec = maxOf(0.2, (now - startedMs) / 1000.0)
+                            val speed = maxOf(1.0, done / elapsedSec)
+                            val eta = if (total > 0) ((total - done) / speed).toLong().coerceAtLeast(0L) else -1L
                             onLine(
                                 pct, eta,
                                 "${humanSize(done)} / ${if (total > 0) humanSize(total) else "?"}"
@@ -897,26 +1186,15 @@ class DownloadService : Service() {
                 }
             }
 
-            val h = head
-            if (h != null) {
-                val ascii = String(h, Charsets.ISO_8859_1)
-                if (ascii.startsWith("#EXTM3U")) {
-                    // 服务器把播放列表藏在 .mp4 地址后面，改走 HLS
-                    runCatching { out.delete() }
-                    emit(Event.Log("这个地址返回的是播放列表，改走 HLS"))
-                    return downloadHls(found, outDir, base, before, onLine)
-                }
-                if (isTextual(h)) {
-                    val preview = ascii.replace(Regex("\\s+"), " ").take(90)
-                    runCatching { out.delete() }
-                    emit(Event.Log("拿到的不是视频而是网页（${humanSize(out.length())} 已被丢弃）：$preview"))
-                    return null
-                }
-                if (!looksLikeMedia(h)) {
-                    runCatching { out.delete() }
-                    emit(Event.Log("文件头不认识（${hexOf(h, 12)}），按失败处理"))
-                    return null
-                }
+            if (redirectedToHls) {
+                runCatching { out.delete() }
+                emit(Event.Log("这个地址返回的是播放列表，改走 HLS"))
+                return downloadHls(found, outDir, base, before, procId, onLine)
+            }
+            if (earlyReject != null) {
+                runCatching { out.delete() }
+                emit(Event.Log(earlyReject!!))
+                return null
             }
 
             if (out.length() <= 0L) {
@@ -971,9 +1249,8 @@ class DownloadService : Service() {
     private fun validateMedia(f: File?): File? {
         if (f == null) return null
         val size = f.length()
-        val hasVideo = Mp4Mux.hasVideo(f)
-        val hasAudio = Mp4Mux.hasAudio(f)
-        if (!hasVideo && !hasAudio) {
+        val info = Mp4Mux.inspect(f)
+        if (!info.hasVideo && !info.hasAudio) {
             emit(Event.Log("${f.name} 里没有音视频轨（${humanSize(size)}），已删除"))
             runCatching { f.delete() }
             return null
@@ -987,7 +1264,7 @@ class DownloadService : Service() {
             runCatching { f.delete() }
             return null
         }
-        val secs = Mp4Mux.durationSeconds(f)
+        val secs = info.durationSeconds
         if (secs >= 0.0 && secs < MIN_PLAUSIBLE_SECONDS) {
             emit(
                 Event.Log(
@@ -1010,9 +1287,9 @@ class DownloadService : Service() {
      * 播放器里最常见的情况：嗅到的是某个分片或带签名的裸地址，真正的播放列表在同一个目录下。
      * 拿几个常见文件名挨个试一下，谁的响应体以 #EXTM3U 开头，谁就是播放列表。
      */
-    private fun probePlaylist(mediaUrl: String, referer: String?, cookie: String?): String? {
-        val uri = runCatching { java.net.URI(mediaUrl) }.getOrNull() ?: return null
-        val path = uri.path ?: return null
+    private suspend fun probePlaylist(mediaUrl: String, referer: String?, cookie: String?): String? = coroutineScope {
+        val uri = runCatching { java.net.URI(mediaUrl) }.getOrNull() ?: return@coroutineScope null
+        val path = uri.path ?: return@coroutineScope null
         val base = "${uri.scheme}://${uri.authority}"
         val q = uri.query?.let { "?$it" } ?: ""
 
@@ -1025,14 +1302,26 @@ class DownloadService : Service() {
             names.forEach { add("$base$parent/$it$q") }
         }.distinct()
 
-        for (c in cands) {
-            val head = peek(c, referer, cookie) ?: continue
-            if (head.startsWith("#EXTM3U")) {
-                emit(Event.Log("从地址推出了播放列表：${c.take(130)}"))
-                return c
+        if (cands.isEmpty()) return@coroutineScope null
+
+        val hit = CompletableDeferred<String?>()
+        val remaining = AtomicInteger(cands.size)
+        val jobs = cands.map { c ->
+            launch(Dispatchers.IO) {
+                val head = peek(c, referer, cookie)
+                if (head != null && head.startsWith("#EXTM3U")) {
+                    hit.complete(c)
+                } else if (remaining.decrementAndGet() == 0) {
+                    hit.complete(null)
+                }
             }
         }
-        return null
+        val winner = hit.await()
+        jobs.forEach { it.cancel() }
+        if (winner != null) {
+            emit(Event.Log("从地址推出了播放列表：${winner.take(130)}"))
+        }
+        winner
     }
 
     private fun peek(url: String, referer: String?, cookie: String?): String? {

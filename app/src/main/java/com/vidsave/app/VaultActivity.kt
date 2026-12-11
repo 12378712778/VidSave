@@ -13,14 +13,18 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.vidsave.app.databinding.ActivityVaultBinding
 import com.vidsave.app.databinding.ItemVaultBinding
+import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.VaultAuth
 import com.vidsave.app.util.VaultCrypto
 import com.vidsave.app.util.VaultStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 私密空间。文件用 Keystore 里的 AES-256-GCM 密钥加密，存在应用专属目录，
@@ -40,6 +44,7 @@ class VaultActivity : AppCompatActivity() {
     private var unlocked = false
     private var leavingForPlayer = false
     private var autoPrompted = false
+    private var authBusy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -171,6 +176,7 @@ class VaultActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 交互
 
     private fun onPrimary() {
+        if (authBusy) return
         // 全新，或者从没密码的旧版本升级上来 —— 都是设密码
         val needSetup = !configured || !VaultAuth.hasPassword(this)
         if (needSetup) createWithPassword() else unlockWithPassword()
@@ -194,10 +200,22 @@ class VaultActivity : AppCompatActivity() {
             return
         }
 
-        VaultAuth.setPassword(this, pwd)
-        configured = true
-        toast("已创建。密码记牢，忘了只能清空")
-        enterVault()
+        authBusy = true
+        b.btnUnlock.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                // 12 万次 PBKDF2 派生放到计算线程，避免卡住主线程
+                withContext(Dispatchers.Default) {
+                    VaultAuth.setPassword(this@VaultActivity, pwd)
+                }
+                configured = true
+                toast("已创建。密码记牢，忘了只能清空")
+                enterVault()
+            } finally {
+                authBusy = false
+                b.btnUnlock.isEnabled = true
+            }
+        }
     }
 
     private fun unlockWithPassword() {
@@ -206,12 +224,24 @@ class VaultActivity : AppCompatActivity() {
             toast("先输密码")
             return
         }
-        if (VaultAuth.verify(this, pwd)) {
-            enterVault()
-        } else {
-            val fails = VaultAuth.failCount(this)
-            toast("密码不对" + if (fails >= 3) "（已错 $fails 次）" else "")
-            b.etPwd.setText("")
+        authBusy = true
+        b.btnUnlock.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val ok = withContext(Dispatchers.Default) {
+                    VaultAuth.verify(this@VaultActivity, pwd)
+                }
+                if (ok) {
+                    enterVault()
+                } else {
+                    val fails = VaultAuth.failCount(this@VaultActivity)
+                    toast("密码不对" + if (fails >= 3) "（已错 $fails 次）" else "")
+                    b.etPwd.setText("")
+                }
+            } finally {
+                authBusy = false
+                b.btnUnlock.isEnabled = true
+            }
         }
     }
 
@@ -277,7 +307,9 @@ class VaultActivity : AppCompatActivity() {
 
         unlocked = false
         autoPrompted = false
-        VaultStore.cleanTmp(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            VaultStore.cleanTmp(this@VaultActivity)
+        }
         showLockScreen()
     }
 
@@ -290,7 +322,9 @@ class VaultActivity : AppCompatActivity() {
             )
             .setPositiveButton("确定清空") { _, _ ->
                 lifecycleScope.launch {
-                    VaultStore.wipeEverything(this@VaultActivity)
+                    withContext(Dispatchers.IO) {
+                        VaultStore.wipeEverything(this@VaultActivity)
+                    }
                     configured = false
                     autoPrompted = false
                     showLockScreen()
@@ -310,10 +344,11 @@ class VaultActivity : AppCompatActivity() {
         b.tvEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         b.list.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
 
+        val totalBytes = items.sumOf { it.sizeBytes }
         b.tvSummary.text = if (items.isEmpty()) {
             "存放在应用专属目录，其他应用和相册都看不到"
         } else {
-            "${items.size} 个 · 共 ${com.vidsave.app.util.HistoryStore.humanSize(VaultStore.totalSize(this))}"
+            "${items.size} 个 · 共 ${HistoryStore.humanSize(totalBytes)}"
         }
     }
 
@@ -357,7 +392,9 @@ class VaultActivity : AppCompatActivity() {
             .setMessage("${item.name}\n\n密文会直接删除，不可恢复。")
             .setPositiveButton("删除") { _, _ ->
                 lifecycleScope.launch {
-                    VaultStore.delete(this@VaultActivity, item)
+                    withContext(Dispatchers.IO) {
+                        VaultStore.delete(this@VaultActivity, item)
+                    }
                     refresh()
                     toast("已删除")
                 }
@@ -375,9 +412,16 @@ class VaultActivity : AppCompatActivity() {
         private val data = ArrayList<VaultStore.Item>()
 
         fun submit(items: List<VaultStore.Item>) {
+            val old = ArrayList(data)
             data.clear()
             data.addAll(items)
-            notifyDataSetChanged()
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize(): Int = old.size
+                override fun getNewListSize(): Int = data.size
+                override fun areItemsTheSame(o: Int, n: Int): Boolean = old[o].id == data[n].id
+                override fun areContentsTheSame(o: Int, n: Int): Boolean = old[o] == data[n]
+            })
+            diff.dispatchUpdatesTo(this)
         }
 
         inner class Holder(val v: ItemVaultBinding) : RecyclerView.ViewHolder(v.root) {

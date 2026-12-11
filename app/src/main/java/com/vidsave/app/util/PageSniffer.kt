@@ -3,6 +3,7 @@ package com.vidsave.app.util
 import android.content.Context
 import android.util.Log
 import android.webkit.CookieManager
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -34,6 +35,7 @@ object PageSniffer {
     )
 
     private val TITLE_RE = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val HTTP_URL_RE = Regex("""https?://[^\s"'<>\\]{6,300}""")
 
     /** 明显是封面/广告/试看片段的，直接扔 */
     private val JUNK = listOf("logo", "poster", "thumb", "cover", "preview", "trailer", "sample", "advert", "banner")
@@ -47,8 +49,11 @@ object PageSniffer {
         }
         if (html.length < 200) return Snapshot(null, "页面只有 ${html.length} 字节")
 
-        // JSON 里的 \/ 先还原，否则正则一条都匹配不到
-        val text = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/")
+        // 仅在存在转义序列时才做替换，避免无谓复制数 MB HTML 字符串
+        var text = html
+        if (text.contains("\\/")) text = text.replace("\\/", "/")
+        if (text.contains("\\u002F")) text = text.replace("\\u002F", "/")
+        if (text.contains("\\u002f")) text = text.replace("\\u002f", "/")
 
         val candidates = LinkedHashSet<String>()
         MEDIA_RE.findAll(text).forEach { candidates.add(it.value) }
@@ -73,7 +78,7 @@ object PageSniffer {
 
         if (cleaned.isEmpty()) {
             // 给出足够诊断信息，但不把页面内容倒进日志
-            val allUrls = Regex("""https?://[^\s"'<>\\]{6,300}""").findAll(text).count()
+            val allUrls = HTTP_URL_RE.findAll(text).count()
             val flags = buildList {
                 if (text.contains("__NEXT_DATA__")) add("NEXT")
                 if (text.contains("__NUXT__")) add("NUXT")
@@ -139,20 +144,20 @@ object PageSniffer {
             if (conn.responseCode !in 200..299) {
                 return ""
             }
-            // 页面一般几十到几百 KB，给 4MB 上限，防止被塞垃圾
-            val buf = ByteArray(8192)
-            val sb = StringBuilder(64 * 1024)
+            // 一次性字节缓冲再解码 UTF-8，避免按 8KB 分片解码产生多字节字符截断与多余字符串分配
+            val maxBytes = 4 * 1024 * 1024
+            val baos = ByteArrayOutputStream(64 * 1024)
+            val buf = ByteArray(32 * 1024)
             conn.inputStream.use { ins ->
                 var total = 0
-                while (true) {
-                    val n = ins.read(buf)
+                while (total < maxBytes) {
+                    val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
                     if (n <= 0) break
+                    baos.write(buf, 0, n)
                     total += n
-                    sb.append(String(buf, 0, n, Charsets.UTF_8))
-                    if (total > 4 * 1024 * 1024) break
                 }
             }
-            return sb.toString()
+            return baos.toString(Charsets.UTF_8.name())
         } finally {
             runCatching { conn?.disconnect() }
         }

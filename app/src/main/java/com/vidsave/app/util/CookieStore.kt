@@ -144,22 +144,49 @@ object CookieStore {
         }
     }
 
+    @Volatile
+    private var cachedSummaryKey: String? = null
+    @Volatile
+    private var cachedSummaryVal: String? = null
+
     fun summary(context: Context): String {
         val f = file(context)
-        if (!f.isFile || f.length() == 0L) return "未导入"
+        if (!f.isFile) {
+            cachedSummaryKey = null
+            cachedSummaryVal = null
+            return "未导入"
+        }
+        val len = f.length()
+        if (len == 0L) {
+            cachedSummaryKey = null
+            cachedSummaryVal = null
+            return "未导入"
+        }
+        val key = "${f.absolutePath}|${f.lastModified()}|$len"
+        if (cachedSummaryKey == key) {
+            cachedSummaryVal?.let { return it }
+        }
 
         val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
-        val n = lines.count { it.isNotBlank() && !it.startsWith("#") }
-
-        val hasAuth = lines.any { it.contains("\tauth_token\t") }
-        val hasCt0 = lines.any { it.contains("\tct0\t") }
+        var n = 0
+        var hasAuth = false
+        var hasCt0 = false
+        for (line in lines) {
+            if (line.isBlank() || line.startsWith("#")) continue
+            n++
+            if (!hasAuth && line.contains("\tauth_token\t")) hasAuth = true
+            if (!hasCt0 && line.contains("\tct0\t")) hasCt0 = true
+        }
 
         // X 的接口要 auth_token + ct0 配对，缺 ct0 会 403
-        return when {
+        val result = when {
             hasAuth && hasCt0 -> "$n 条 · 完整"
             hasAuth -> "$n 条 · 缺 ct0"
             else -> "$n 条 · 无登录"
         }
+        cachedSummaryKey = key
+        cachedSummaryVal = result
+        return result
     }
 
     /** 给 WebView 用的：X 相关的 cookie 导出地址 */
