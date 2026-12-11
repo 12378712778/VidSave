@@ -60,7 +60,6 @@ class YtDlpRunner(private val context: Context) {
         addOption("--no-playlist")
         addOption("--no-warnings")
         addOption("--merge-output-format", "mp4")
-        addOption("--hls-prefer-ffmpeg")
         addOption("--concurrent-fragments", "8")
         addOption("--buffer-size", "256K")
         addOption("--retries", "10")

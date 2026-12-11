@@ -6,6 +6,8 @@ import com.vidsave.app.util.CrashLog
 import com.vidsave.app.util.FfmpegCheck
 import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.NetClient
+import com.vidsave.app.util.Prefs
+import com.vidsave.app.util.VaultAuth
 import com.vidsave.app.util.VaultStore
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -51,6 +53,8 @@ class App : Application() {
 
     private fun warmLocalStoresAsync() {
         io.launch {
+            runCatching { Prefs.saveToVault(this@App) }
+            runCatching { VaultAuth.isConfigured(this@App) }
             runCatching { HistoryStore.resetStaleDownloading(this@App) }
             runCatching { VaultStore.all(this@App) }
             runCatching { NetClient.client }

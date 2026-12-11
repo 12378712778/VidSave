@@ -13,7 +13,6 @@ import android.os.Bundle
 import android.os.FileUtils
 import android.provider.OpenableColumns
 import android.text.Editable
-import android.text.InputType
 import android.text.TextWatcher
 import android.util.LruCache
 import android.view.LayoutInflater
@@ -257,13 +256,7 @@ class VaultActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun togglePrivacyMask() {
-        val next = !Prefs.vaultPrivacyMask(this)
-        Prefs.setVaultPrivacyMask(this, next)
-        applyPrivacyMask()
-        toast(if (next) "已开启防窥（后台黑屏 + 禁截屏）" else "已关闭防窥")
-    }
-
+    /** 切换列表缩略图显示开关并局部刷新可见条目 */
     private fun toggleThumbnails() {
         showThumbnails = !Prefs.vaultShowThumbnails(this)
         Prefs.setVaultShowThumbnails(this, showThumbnails)
@@ -271,66 +264,6 @@ class VaultActivity : AppCompatActivity() {
         val count = adapter.itemCount
         if (count > 0) adapter.notifyItemRangeChanged(0, count)
         toast(if (showThumbnails) "已开启列表缩略图" else "已关闭列表缩略图")
-    }
-
-    private fun manageDecoyPassword() {
-        if (!VaultAuth.hasPassword(this)) {
-            toast("请先设置私密空间主密码，再设伪装密码")
-            return
-        }
-        if (VaultAuth.hasDecoyPassword(this)) {
-            AlertDialog.Builder(this)
-                .setTitle("伪装密码（诱饵空间）")
-                .setMessage("已开启：在锁屏页输入伪装密码会进入完全空白的私密空间，不暴露真实视频。")
-                .setPositiveButton("修改伪装密码") { _, _ -> showSetDecoyDialog() }
-                .setNeutralButton("清除伪装密码") { _, _ ->
-                    VaultAuth.clearDecoyPassword(this)
-                    toast("已清除伪装密码")
-                }
-                .setNegativeButton("取消", null)
-                .show()
-        } else {
-            showSetDecoyDialog()
-        }
-    }
-
-    private fun showSetDecoyDialog() {
-        val et = EditText(this).apply {
-            hint = "输入伪装密码（至少 4 位，不能与主密码相同）"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-        }
-        val pad = (20 * resources.displayMetrics.density).toInt()
-        val container = FrameLayout(this).apply {
-            setPadding(pad, pad / 2, pad, 0)
-            addView(et)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("设置伪装密码")
-            .setMessage("输入该密码解锁时会显示一个空白空间，保护你的真实视频。")
-            .setView(container)
-            .setPositiveButton("保存") { _, _ ->
-                val pwd = et.text?.toString().orEmpty()
-                VaultAuth.checkStrength(pwd)?.let {
-                    toast(it)
-                    return@setPositiveButton
-                }
-                lifecycleScope.launch {
-                    val sameAsReal = withContext(Dispatchers.Default) {
-                        VaultAuth.verify(this@VaultActivity, pwd)
-                    }
-                    if (sameAsReal) {
-                        toast("伪装密码不能与主密码相同")
-                        return@launch
-                    }
-                    withContext(Dispatchers.Default) {
-                        VaultAuth.setDecoyPassword(this@VaultActivity, pwd)
-                    }
-                    toast("伪装密码已保存")
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
     }
 
     // ---------------------------------------------------------------- 导入
@@ -953,30 +886,6 @@ class VaultActivity : AppCompatActivity() {
         MotionFx.launchFromView(this, anchor, intent)
     }
 
-    private fun showItemMenu(item: VaultStore.Item) {
-        val starLabel = if (item.starred) "取消收藏" else "★ 收藏置顶"
-        val options = arrayOf(starLabel, "重命名", "导出到下载目录", "删除")
-        AlertDialog.Builder(this)
-            .setTitle(item.name)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> {
-                        lifecycleScope.launch {
-                            val starred = withContext(Dispatchers.IO) {
-                                VaultStore.toggleStar(this@VaultActivity, item.id)
-                            }
-                            refresh()
-                            toast(if (starred) "已收藏并置顶" else "已取消收藏")
-                        }
-                    }
-                    1 -> showRenameDialog(item)
-                    2 -> exportItem(item)
-                    3 -> confirmDelete(item)
-                }
-            }
-            .show()
-    }
-
     private fun showRenameDialog(item: VaultStore.Item) {
         val et = EditText(this).apply {
             setText(item.name)
@@ -1011,31 +920,7 @@ class VaultActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun exportItem(item: VaultStore.Item) {
-        lifecycleScope.launch {
-            toast("正在导出…")
-            val uri = VaultStore.exportToDownloads(this@VaultActivity, item)
-            toast(if (uri != null) "已导出到 下载/VidSave" else "导出失败")
-        }
-    }
-
-    private fun confirmDelete(item: VaultStore.Item) {
-        AlertDialog.Builder(this)
-            .setTitle("删掉这个文件？")
-            .setMessage("${item.name}\n\n文件会直接删除，不可恢复。")
-            .setPositiveButton("删除") { _, _ ->
-                lifecycleScope.launch {
-                    withContext(Dispatchers.IO) {
-                        VaultStore.delete(this@VaultActivity, item)
-                    }
-                    refresh()
-                    toast("已删除")
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
+    /** 优先命中磁盘缩略图缓存，未命中时解码首帧并异步落盘 */
     private fun decodeThumbnail(item: VaultStore.Item): Bitmap? {
         val diskCache = VaultStore.thumbFile(this, item.id)
         if (diskCache.isFile && diskCache.length() > 0L) {

@@ -265,9 +265,11 @@ class HistoryActivity : AppCompatActivity() {
             .setTitle("清空历史？")
             .setMessage("只删记录，不动已经存进私密空间的视频。")
             .setPositiveButton("清空") { _, _ ->
-                HistoryStore.clear(this)
-                reload()
-                toast("已清空")
+                lifecycleScope.launch {
+                    withContext(Dispatchers.IO) { HistoryStore.clear(this@HistoryActivity) }
+                    reload()
+                    toast("已清空")
+                }
             }
             .setNegativeButton("取消", null)
             .show()
@@ -278,8 +280,10 @@ class HistoryActivity : AppCompatActivity() {
             .setTitle("删掉这条记录？")
             .setMessage(item.title)
             .setPositiveButton("删除") { _, _ ->
-                HistoryStore.delete(this, item.url)
-                reload()
+                lifecycleScope.launch {
+                    withContext(Dispatchers.IO) { HistoryStore.delete(this@HistoryActivity, item.url) }
+                    reload()
+                }
             }
             .setNegativeButton("取消", null)
             .show()

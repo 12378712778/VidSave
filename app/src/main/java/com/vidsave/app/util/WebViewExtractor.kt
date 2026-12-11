@@ -441,7 +441,7 @@ object WebViewExtractor {
                     finish(snapshot())
                 } else if (u != null && s >= 95 && stable > 1000) {
                     finish(snapshot())
-                } else if (u != null && s >= 70 && stable > 3500) {
+                } else if (u != null && s >= 70 && stable > 1200) {
                     finish(snapshot())
                 } else if (now - startedAt > timeoutMs) {
                     finish(snapshot())
@@ -562,9 +562,9 @@ object WebViewExtractor {
         handler.postDelayed({
             if (!finished) {
                 wv.evaluateJavascript(GATE_JS, null)
-                handler.postDelayed({ runCatching { tick.run() } }, 500)
+                handler.postDelayed({ runCatching { tick.run() } }, 350)
             }
-        }, 500)
+        }, 350)
 
         handler.postDelayed({ if (!finished) finish(snapshot()) }, timeoutMs + 2000)
     }

@@ -120,11 +120,14 @@ class MainActivity : AppCompatActivity() {
         appendLog("就绪")
 
         // 上次要是崩过，把栈摆出来 —— 闪退不留痕迹是最难查的
-        CrashLog.take(this)?.let { text ->
-            appendLog("❗ 上次崩溃了，完整栈如下：")
-            text.lines()
-                .filter { it.isNotBlank() }
-                .forEach { appendLog("   " + it) }
+        lifecycleScope.launch {
+            val text = withContext(Dispatchers.IO) { CrashLog.take(this@MainActivity) }
+            if (text != null) {
+                appendLog("❗ 上次崩溃了，完整栈如下：")
+                text.lines()
+                    .filter { it.isNotBlank() }
+                    .forEach { appendLog("   " + it) }
+            }
         }
 
         // 开关开着却还没设门禁 —— 能用，但没有身份验证，说清楚

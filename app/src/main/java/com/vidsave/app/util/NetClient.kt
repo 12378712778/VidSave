@@ -11,6 +11,7 @@ import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 全局共享的 OkHttp 4.12 网络基座（HTTP/2 多路复用 + 连接池复用 + TTL DNS 缓存 + 自动 GZIP）。
@@ -130,8 +131,15 @@ object NetClient {
         cachingDns.evict(hostname)
     }
 
-    /** 断流/SSL 异常时主动清理空闲半开连接，避免下次重试继续复用到已被代理掐断的连接 */
+    private val lastEvictMs = AtomicLong(0L)
+    private const val EVICT_COOLDOWN_MS = 5_000L
+
+    /** 断流/SSL 异常时带 5s 冷却窗口清理空闲半开连接，防止单路抖动误杀其余并发健康长连接 */
     fun evictIdleConnections() {
+        val now = System.currentTimeMillis()
+        val prev = lastEvictMs.get()
+        if (now - prev < EVICT_COOLDOWN_MS) return
+        if (!lastEvictMs.compareAndSet(prev, now)) return
         runCatching { client.connectionPool.evictAll() }
     }
 

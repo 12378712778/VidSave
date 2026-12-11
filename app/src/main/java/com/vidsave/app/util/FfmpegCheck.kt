@@ -44,10 +44,30 @@ object FfmpegCheck {
         ready.countDown()
     }
 
+    private const val CACHE_PREF = "vidsave_ffmpeg_cache"
+
+    private fun appStamp(context: Context): String {
+        val updateTime = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        }.getOrDefault(0L)
+        return "${updateTime}_${pageSize()}"
+    }
+
     fun status(context: Context): Status {
         cached?.let { return it }
         synchronized(this) {
             cached?.let { return it }
+            val stamp = appStamp(context)
+            val sp = runCatching { context.getSharedPreferences(CACHE_PREF, Context.MODE_PRIVATE) }.getOrNull()
+            if (sp != null && sp.getString("stamp", null) == stamp && sp.contains("usable")) {
+                val hit = Status(
+                    usable = sp.getBoolean("usable", false),
+                    pageSize = pageSize(),
+                    reason = sp.getString("reason", "cached").orEmpty()
+                )
+                cached = hit
+                return hit
+            }
             // 最多等 20 秒，等不到也照常探测（至少能给出页大小和各路径状态）
             runCatching { ready.await(20, TimeUnit.SECONDS) }
 
@@ -55,6 +75,15 @@ object FfmpegCheck {
                 Status(false, pageSize(), "探测异常 ${it.javaClass.simpleName}: ${it.message ?: ""}")
             }
             cached = s
+            if (sp != null) {
+                runCatching {
+                    sp.edit()
+                        .putString("stamp", stamp)
+                        .putBoolean("usable", s.usable)
+                        .putString("reason", s.reason)
+                        .apply()
+                }
+            }
             Log.i(TAG, "ffmpeg probe usable=${s.usable} pageSize=${s.pageSize} reason=${s.reason}")
             return s
         }

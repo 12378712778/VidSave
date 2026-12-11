@@ -187,10 +187,10 @@ app/src/main/java/com/vidsave/app/
 | Kotlin | 2.3.0 |
 
 ```powershell
-$env:JAVA_HOME = "$HOME/.workspace/binaries/android-toolchain/jdk-17.0.20.1+1"
-$env:ANDROID_HOME = "$HOME/.workspace/binaries/android-toolchain/sdk"
-cd "$HOME/Desktop/vidsave"
-& "$HOME/.workspace/binaries/android-toolchain/gradle-8.13/bin/gradle.bat" assembleRelease --offline --console=plain
+$env:JAVA_HOME = "<LOCAL_PATH>"
+$env:ANDROID_HOME = "<LOCAL_PATH>"
+cd "<LOCAL_PATH>"
+& "<LOCAL_PATH>" assembleRelease --offline --console=plain
 ```
 
 > Windows 下必须调 `gradle.bat`。直接调无扩展名的 `gradle`（POSIX 脚本）在 PowerShell 里会
@@ -205,7 +205,7 @@ cd "$HOME/Desktop/vidsave"
 第一次重新构建去掉 `--offline` 让它把依赖拉回来（代理关着也能直连 Google Maven /
 Maven Central），之后 `--offline` 就能一直用。
 
-- SDK 通过 `ANDROID_HOME` 环境变量指定，不再写死 `local.properties`；`android.overridePathCheck=true` 已开
+- `local.properties` 已指向 SDK；`android.overridePathCheck=true` 已开
   （若项目路径含中文字符，AGP 默认拒绝）
 - Kotlin 2.3 用 `kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }`，
   旧的 `kotlinOptions` 已移除

@@ -22,7 +22,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -61,6 +60,7 @@ object HlsDownloader {
     private class SegIoBuffers {
         val headBuf = ByteArray(4096)
         val readBuf = ByteArray(128 * 1024)
+        val decBuf = ByteArray(128 * 1024 + 64)
         val writeBuf = ByteArray(256 * 1024)
         private var aesCipher: Cipher? = null
 
@@ -632,41 +632,71 @@ object HlsDownloader {
                         ioBufs.resetAesCipher()
                         throw e
                     }
-                    // 纯流式 AES-128 边下边解密写盘 + 复用线程局部缓冲与 Cipher，零大数组分配
+                    // 128KB 大块直调 cipher.update/doFinal，绕过 CipherInputStream 内部 512B 硬编码缓冲（JNI 跨越直降 256 倍）
+                    val decBuf = ioBufs.decBuf
                     try {
-                        CipherInputStream(body.byteStream(), cipher).use { cis ->
+                        body.byteStream().use { rawIn ->
                             FileOutputStream(tmp).use { fos ->
                                 var headLen = 0
-                                while (headLen < headBuf.size) {
-                                    val n = cis.read(headBuf, headLen, headBuf.size - headLen)
-                                    if (n <= 0) break
-                                    headLen += n
-                                }
-                                if (headLen <= 0) return StreamSegResult(ok = false, error = "空分片")
-                                val skip = if (stripFakeTs) findFakeHeaderOffset(headBuf, headLen) else 0
-                                strippedDiff = skip
-                                val cleanLen = headLen - skip
-                                var wPos = writeBuffered(fos, writeBuf, 0, headBuf, skip, cleanLen)
-                                written += cleanLen
-                                deltaThisAttempt += cleanLen
-                                onChunkBytes(cleanLen.toLong())
-
+                                var headerFlushed = false
+                                var wPos = 0
                                 var unflush = 0L
-                                while (true) {
-                                    val n = cis.read(readBuf)
-                                    if (n <= 0) break
-                                    wPos = writeBuffered(fos, writeBuf, wPos, readBuf, 0, n)
-                                    written += n
-                                    deltaThisAttempt += n
-                                    unflush += n
-                                    if (unflush >= 128 * 1024L) {
-                                        if (wPos > 0) {
-                                            fos.write(writeBuf, 0, wPos)
-                                            wPos = 0
+
+                                fun emitDecrypted(src: ByteArray, len: Int) {
+                                    if (len <= 0) return
+                                    var off = 0
+                                    var rem = len
+                                    if (!headerFlushed) {
+                                        val take = minOf(headBuf.size - headLen, rem)
+                                        System.arraycopy(src, off, headBuf, headLen, take)
+                                        headLen += take
+                                        off += take
+                                        rem -= take
+                                        if (headLen >= headBuf.size) {
+                                            val skip = if (stripFakeTs) findFakeHeaderOffset(headBuf, headLen) else 0
+                                            strippedDiff = skip
+                                            val cleanLen = headLen - skip
+                                            wPos = writeBuffered(fos, writeBuf, wPos, headBuf, skip, cleanLen)
+                                            written += cleanLen
+                                            deltaThisAttempt += cleanLen
+                                            onChunkBytes(cleanLen.toLong())
+                                            headerFlushed = true
                                         }
-                                        onChunkBytes(unflush)
-                                        unflush = 0L
                                     }
+                                    if (rem > 0) {
+                                        wPos = writeBuffered(fos, writeBuf, wPos, src, off, rem)
+                                        written += rem
+                                        deltaThisAttempt += rem
+                                        unflush += rem
+                                        if (unflush >= 256 * 1024L) {
+                                            if (wPos > 0) {
+                                                fos.write(writeBuf, 0, wPos)
+                                                wPos = 0
+                                            }
+                                            onChunkBytes(unflush)
+                                            unflush = 0L
+                                        }
+                                    }
+                                }
+
+                                while (true) {
+                                    val n = rawIn.read(readBuf)
+                                    if (n <= 0) break
+                                    val outLen = cipher.update(readBuf, 0, n, decBuf, 0)
+                                    emitDecrypted(decBuf, outLen)
+                                }
+                                val finalLen = cipher.doFinal(decBuf, 0)
+                                emitDecrypted(decBuf, finalLen)
+
+                                if (!headerFlushed) {
+                                    if (headLen <= 0) return StreamSegResult(ok = false, error = "空分片")
+                                    val skip = if (stripFakeTs) findFakeHeaderOffset(headBuf, headLen) else 0
+                                    strippedDiff = skip
+                                    val cleanLen = headLen - skip
+                                    wPos = writeBuffered(fos, writeBuf, wPos, headBuf, skip, cleanLen)
+                                    written += cleanLen
+                                    deltaThisAttempt += cleanLen
+                                    onChunkBytes(cleanLen.toLong())
                                 }
                                 if (wPos > 0) fos.write(writeBuf, 0, wPos)
                                 if (unflush > 0L) onChunkBytes(unflush)
