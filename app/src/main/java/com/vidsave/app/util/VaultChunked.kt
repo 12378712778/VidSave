@@ -596,7 +596,7 @@ object VaultChunked {
         private val prefetchState = ThreadLocal<PrefetchWorkerState>()
 
         private val lruCache = LinkedHashMap<Int, ByteArray>(cacheSlots * 2, 0.75f, true)
-        private val prefetchInFlight = HashSet<Int>()
+        private val prefetchInFlight = HashMap<Int, Future<ByteArray?>>()
 
         @Volatile
         private var closed = false
@@ -639,11 +639,27 @@ object VaultChunked {
         }
 
         private fun chunkOf(index: Int): ByteArray? {
+            val inFlight: Future<ByteArray?>?
             synchronized(cacheLock) {
                 lruCache[index]?.let { hit ->
                     schedulePrefetchLocked(index + 1)
                     schedulePrefetchLocked(index + 2)
                     return hit
+                }
+                inFlight = prefetchInFlight[index]
+            }
+
+            if (inFlight != null) {
+                val waited = runCatching { inFlight.get() }.getOrNull()
+                if (waited != null) {
+                    synchronized(cacheLock) {
+                        if (!closed) {
+                            putCacheLocked(index, waited)
+                            schedulePrefetchLocked(index + 1)
+                            schedulePrefetchLocked(index + 2)
+                        }
+                    }
+                    return waited
                 }
             }
 
@@ -672,12 +688,12 @@ object VaultChunked {
 
         private fun schedulePrefetchLocked(nextIndex: Int) {
             if (closed || nextIndex < 0 || nextIndex >= header.chunkCount) return
-            if (lruCache.containsKey(nextIndex) || !prefetchInFlight.add(nextIndex)) return
+            if (lruCache.containsKey(nextIndex) || prefetchInFlight.containsKey(nextIndex)) return
 
             runCatching {
-                prefetchExecutor.execute {
+                val fut = prefetchExecutor.submit(Callable<ByteArray?> {
                     try {
-                        if (closed) return@execute
+                        if (closed) return@Callable null
                         val st = prefetchState.get() ?: PrefetchWorkerState(
                             raf = RandomAccessFile(file, "r").also {
                                 openedPrefetchRafs.add(it)
@@ -686,17 +702,19 @@ object VaultChunked {
                             cipher = Cipher.getInstance(TRANSFORM),
                             encBuf = ByteArray(header.chunkSize + TAG_LEN)
                         ).also { prefetchState.set(it) }
-                        if (closed) return@execute
+                        if (closed) return@Callable null
                         val data = decryptChunkReusable(st.raf, header, nextIndex, key, st.cipher, st.encBuf)
                         if (data != null) {
                             synchronized(cacheLock) {
                                 if (!closed) putCacheLocked(nextIndex, data)
                             }
                         }
+                        data
                     } finally {
                         synchronized(cacheLock) { prefetchInFlight.remove(nextIndex) }
                     }
-                }
+                })
+                prefetchInFlight[nextIndex] = fut
             }.onFailure {
                 prefetchInFlight.remove(nextIndex)
             }
@@ -712,6 +730,7 @@ object VaultChunked {
             openedPrefetchRafs.forEach { runCatching { it.close() } }
             openedPrefetchRafs.clear()
             synchronized(cacheLock) {
+                prefetchInFlight.values.forEach { runCatching { it.cancel(true) } }
                 lruCache.clear()
                 prefetchInFlight.clear()
             }

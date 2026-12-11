@@ -1,11 +1,13 @@
 package com.vidsave.app
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -17,6 +19,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.vidsave.app.databinding.ActivityMainBinding
 import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.CrashLog
+import com.vidsave.app.util.DomainTrustStore
 import com.vidsave.app.util.DownloadQueue
 import com.vidsave.app.util.EdgeToEdgeHelper
 import com.vidsave.app.util.HistoryStore
@@ -41,6 +44,8 @@ class MainActivity : AppCompatActivity() {
     private val logLines = ArrayDeque<String>()
     private var lastSyncedLogSeq = 0L
     private var logFlushScheduled = false
+    private var lastHandledClipText: String? = null
+    private var clipboardDialogShowing = false
     private val flushLogRunnable = Runnable {
         logFlushScheduled = false
         b.tvLog.text = logLines.joinToString("\n")
@@ -73,6 +78,9 @@ class MainActivity : AppCompatActivity() {
         }
         b.tvCookie.setOnClickListener {
             MotionFx.launchFromView(this, b.tvCookie, Intent(this, CookieActivity::class.java))
+        }
+        b.tvQueueClearDone.setOnClickListener {
+            DownloadService.queue.removeFinished()
         }
 
         MotionFx.attachPressScale(b.btnDownload, 0.96f)
@@ -148,6 +156,69 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) checkClipboardForLinks()
+    }
+
+    /** 窗口获焦时用四层本地漏斗检测剪贴板中的视频链接，自动过滤电商/文章/首页并支持一键确认全下完 */
+    private fun checkClipboardForLinks() {
+        if (clipboardDialogShowing || isFinishing || isDestroyed) return
+        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
+        if (clip.itemCount <= 0) return
+        val raw = runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString() }.getOrNull()?.trim()
+        if (raw.isNullOrBlank() || raw == lastHandledClipText) return
+        lastHandledClipText = raw
+
+        lifecycleScope.launch {
+            val batch = withContext(Dispatchers.IO) {
+                val trusted = DomainTrustStore.trustedHosts(this@MainActivity)
+                val muted = DomainTrustStore.mutedHosts(this@MainActivity)
+                LinkParser.classifyClipboard(raw, trusted, muted)
+            }
+            if (batch.isEmpty || clipboardDialogShowing || isFinishing || isDestroyed) return@launch
+
+            val urls = batch.all
+            val preview = buildString {
+                append(
+                    urls.take(3).joinToString("\n") { u ->
+                        if (u.length > 56) u.take(56) + "…" else u
+                    }
+                )
+                if (urls.size > 3) append("\n…等共 ${urls.size} 条视频链接")
+                if (batch.ignoredCount > 0) append("\n（已自动过滤 ${batch.ignoredCount} 条非视频链接）")
+            }
+
+            clipboardDialogShowing = true
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle(if (urls.size == 1) "检测到视频链接" else "检测到 ${urls.size} 条视频链接")
+                .setMessage(preview)
+                .setPositiveButton(if (urls.size == 1) "立即下载" else "全部下载（${urls.size}）") { _, _ ->
+                    if (urls.size == 1) {
+                        handleSingleOrPromptDup(urls[0], clearInput = true)
+                    } else {
+                        enqueueBatchUrls(urls, clearInput = true)
+                    }
+                }
+                .setNeutralButton("仅填入") { _, _ ->
+                    b.etUrl.setText(urls.joinToString("\n"))
+                    appendLog("已从剪贴板填入 ${urls.size} 条链接")
+                }
+                .setNegativeButton("取消") { _, _ ->
+                    // 若本次弹窗仅由模糊特征（LIKELY）触发，记录一次负反馈；累计 2 次自动静默该陌生站
+                    if (batch.high.isEmpty() && batch.likely.isNotEmpty()) {
+                        val likelySnapshot = batch.likely.toList()
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            likelySnapshot.forEach { DomainTrustStore.recordDismiss(this@MainActivity, it) }
+                        }
+                    }
+                }
+                .setOnDismissListener { clipboardDialogShowing = false }
+                .show()
+        }
+    }
+
     override fun onDestroy() {
         b.tvLog.removeCallbacks(flushLogRunnable)
         super.onDestroy()
@@ -196,25 +267,92 @@ class MainActivity : AppCompatActivity() {
 
     private fun startDownload() {
         val raw = b.etUrl.text?.toString().orEmpty()
-        val url = LinkParser.firstUrl(raw)
-        if (url.isNullOrBlank()) {
-            toast("先粘一个链接进来")
+        val urls = LinkParser.allUrls(raw)
+        if (urls.isEmpty()) {
+            toast("先粘一个或多个链接进来")
             return
         }
+        if (urls.size == 1) {
+            handleSingleOrPromptDup(urls[0], clearInput = true)
+        } else {
+            enqueueBatchUrls(urls, clearInput = true)
+        }
+    }
 
-        val dup = HistoryStore.findByUrl(this, url)?.takeIf {
-            it.status == HistoryStore.STATUS_DONE
+    private fun handleSingleOrPromptDup(url: String, clearInput: Boolean) {
+        lifecycleScope.launch {
+            val dup = withContext(Dispatchers.IO) {
+                HistoryStore.findByUrl(this@MainActivity, url)?.takeIf {
+                    it.status == HistoryStore.STATUS_DONE
+                }
+            }
+            if (dup != null) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("这条链接已经下载过")
+                    .setMessage("历史记录显示「${dup.title.ifBlank { url }}」已于 ${dup.timeText()} 下载完成。\n\n还要重新下载吗？")
+                    .setPositiveButton("继续重下") { _, _ ->
+                        enqueueUrl(url)
+                        if (clearInput) b.etUrl.setText("")
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+                return@launch
+            }
+            enqueueUrl(url)
+            if (clearInput) b.etUrl.setText("")
         }
-        if (dup != null) {
-            AlertDialog.Builder(this)
-                .setTitle("这条链接已经下载过")
-                .setMessage("历史记录显示「${dup.title.ifBlank { url }}」已于 ${dup.timeText()} 下载完成。\n\n还要重新下载吗？")
-                .setPositiveButton("继续重下") { _, _ -> enqueueUrl(url) }
-                .setNegativeButton("取消", null)
-                .show()
-            return
+    }
+
+    /** 多链接一键批量入队：自动过滤已下载重复项，单次 IPC 交给 DownloadService */
+    private fun enqueueBatchUrls(urls: List<String>, clearInput: Boolean) {
+        lifecycleScope.launch {
+            val (fresh, skippedCount, needCookieHint) = withContext(Dispatchers.IO) {
+                val toDownload = ArrayList<String>(urls.size)
+                var skipped = 0
+                for (u in urls) {
+                    val done = HistoryStore.findByUrl(this@MainActivity, u)?.status == HistoryStore.STATUS_DONE
+                    if (done) skipped++ else toDownload += u
+                }
+                val hasX = toDownload.any { LinkParser.kindOf(it) == LinkParser.Kind.X }
+                val cookieWarn = hasX && !CookieStore.exists(this@MainActivity)
+                Triple(toDownload, skipped, cookieWarn)
+            }
+            if (fresh.isEmpty()) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("这 ${urls.size} 条链接都已下载过")
+                    .setMessage("历史记录显示所选链接全部已完成，还要全部重新下载吗？")
+                    .setPositiveButton("全部重下") { _, _ ->
+                        dispatchBatchItems(urls, needCookieHint)
+                        if (clearInput) b.etUrl.setText("")
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+                return@launch
+            }
+            dispatchBatchItems(fresh, needCookieHint)
+            if (clearInput) b.etUrl.setText("")
+            val tip = if (skippedCount > 0) {
+                "已批量加入 ${fresh.size} 条任务（跳过 $skippedCount 条已下载）"
+            } else {
+                "已批量加入 ${fresh.size} 条任务"
+            }
+            appendLog(tip)
+            toast(tip)
         }
-        enqueueUrl(url)
+    }
+
+    private fun dispatchBatchItems(urls: List<String>, needCookieHint: Boolean) {
+        if (needCookieHint) {
+            appendLog("提示：X 现在大多要登录态才给高清，建议先点下方 Cookies 导一次")
+        }
+        val items = urls.map { u ->
+            DownloadService.Companion.BatchItem(
+                url = u,
+                useCookies = LinkParser.kindOf(u) == LinkParser.Kind.X,
+                hint = u
+            )
+        }
+        DownloadService.startBatch(this, items)
     }
 
     private fun enqueueUrl(url: String) {
@@ -295,12 +433,43 @@ class MainActivity : AppCompatActivity() {
         var latestTitle: String = ""
     )
 
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
     private fun renderQueue(entries: List<DownloadQueue.Entry>) {
         val boxVis = if (entries.isEmpty()) View.GONE else View.VISIBLE
         if (b.queueBox.visibility != boxVis) b.queueBox.visibility = boxVis
         if (entries.isEmpty()) {
             if (b.queueList.childCount > 0) b.queueList.removeAllViews()
+            b.queueHeader.visibility = View.GONE
             return
+        }
+        val finishedCount = entries.count {
+            it.state == DownloadQueue.State.DONE || it.state == DownloadQueue.State.FAILED
+        }
+        val activeCount = entries.size - finishedCount
+        val showHeader = finishedCount > 0 || entries.size >= 4
+        b.queueHeader.visibility = if (showHeader) View.VISIBLE else View.GONE
+        if (showHeader) {
+            b.tvQueueSummary.text = buildString {
+                if (activeCount > 0) append("进行中 $activeCount")
+                if (finishedCount > 0) {
+                    if (isNotEmpty()) append(" · ")
+                    append("已结束 $finishedCount")
+                }
+                if (entries.size >= 4) append("（可上下滑动）")
+            }
+            b.tvQueueClearDone.visibility = if (finishedCount > 0) View.VISIBLE else View.GONE
+        }
+        // 任务超过 3 条时限高滚动，保证底部工具栏与日志区永不被挤扁
+        val targetHeight = if (entries.size <= 3) {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        } else {
+            (resources.displayMetrics.heightPixels * 0.34f).toInt().coerceIn(dp(200), dp(290))
+        }
+        val lp = b.queueScroll.layoutParams
+        if (lp.height != targetHeight) {
+            lp.height = targetHeight
+            b.queueScroll.layoutParams = lp
         }
         val existing = HashMap<Int, QueueRowHolder>(b.queueList.childCount)
         for (i in 0 until b.queueList.childCount) {

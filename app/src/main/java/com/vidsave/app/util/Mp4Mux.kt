@@ -10,24 +10,21 @@ import java.io.File
 import java.nio.ByteBuffer
 
 /**
- * 不用 ffmpeg 的合流器：把「只有画面」的 mp4 和「只有声音」的 m4a 拼成一个 mp4。
+ * 不用 ffmpeg 的合流器 / 重封装器：
+ * - [mux]：把「只有画面」的 mp4 和「只有声音」的 m4a 拼成一个 mp4；
+ * - [remuxToMp4]：把 HLS 下来的 MPEG-TS / fMP4 重封装成通用 mp4。
  *
- * 原理是 MediaExtractor 读样本、MediaMuxer 原样写出去 —— 只换容器，不解码不重编码，
- * 所以速度是秒级、画质零损失。系统 API 从 18 就有，任何机型都能跑，
- * 也就绕开了「ffmpeg 二进制在这台机上加载不了」这件事。
- *
- * 限制：两个源必须是 MP4 系（avc1/hev1 + mp4a），X / 微博这类平台分开下发的
- * 就是这两个，正好对得上。真正的转码（比如 1080p+ 的 ts 分片）还是得 ffmpeg。
+ * 4.4.2 修复（解决 rouvideo 等 HLS MPEG-TS 下载后卡在 00:00 无法播放）：
+ * - 引入 [PtsNormalizer]：统一将非零起始 PTS 归零对齐，自动修复 `#EXT-X-DISCONTINUITY` 导致的
+ *   PTS 回退/巨幅跳变，并强制音频轨时间戳严格单调递增，避免 Android MediaMuxer 写出损坏的 stts/elst。
  */
 object Mp4Mux {
 
     private const val TAG = "VidSave"
     private const val BUF_SIZE = 4 shl 20
 
-    /** 复用 4MB 堆外直接缓冲区，减少百兆/GB 级封装时的 JNI 拷贝与内存抖动 */
-    private val DIRECT_BUF = object : ThreadLocal<ByteBuffer>() {
-        override fun initialValue(): ByteBuffer = ByteBuffer.allocateDirect(BUF_SIZE)
-    }
+    /** 按次申请 4MB 堆外直接缓冲区，封装结束即释放，避免在 IO 线程池中永久滞留堆外内存 */
+    private fun allocDirectBuf(): ByteBuffer = ByteBuffer.allocateDirect(BUF_SIZE)
 
     class Result(val ok: Boolean, val message: String = "")
 
@@ -36,6 +33,66 @@ object Mp4Mux {
         val hasAudio: Boolean,
         val durationSeconds: Double
     )
+
+    /**
+     * MPEG-TS → MP4 时间戳归一化器：
+     * 1. 全局起始 PTS 归零（解决 TS 起始时间戳非零导致播放器卡 00:00）；
+     * 2. 检测分片不连续（PTS 回退 > 1s 或前跳 > 10s），平滑平移偏移量，不破坏音画连续性；
+     * 3. 音频轨强制严格单调递增（防止 ExoPlayer 音频时钟死锁）；
+     * 4. 视频轨允许正常 B 帧小幅乱序（< 1s），同时保证不出现负数 PTS。
+     */
+    internal class PtsNormalizer(trackCount: Int, private val isVideoTrack: BooleanArray) {
+        companion object {
+            private const val BACKWARD_DISCONTINUITY_US = 1_000_000L
+            private const val FORWARD_DISCONTINUITY_US = 10_000_000L
+            private const val DEFAULT_VIDEO_DELTA_US = 33_333L
+            private const val DEFAULT_AUDIO_DELTA_US = 23_220L
+        }
+
+        private var globalBasePtsUs: Long = Long.MIN_VALUE
+        private val lastRawPtsUs = LongArray(trackCount) { Long.MIN_VALUE }
+        private val lastOutPtsUs = LongArray(trackCount) { Long.MIN_VALUE }
+        private val trackShiftUs = LongArray(trackCount) { 0L }
+
+        fun normalize(trackIndex: Int, rawPtsUs: Long): Long {
+            val isVideo = trackIndex in isVideoTrack.indices && isVideoTrack[trackIndex]
+            val stepUs = if (isVideo) DEFAULT_VIDEO_DELTA_US else DEFAULT_AUDIO_DELTA_US
+
+            if (rawPtsUs < 0L) {
+                val prev = lastOutPtsUs[trackIndex]
+                val fallback = if (prev >= 0L) prev + stepUs else 0L
+                lastOutPtsUs[trackIndex] = fallback
+                return fallback
+            }
+
+            if (globalBasePtsUs == Long.MIN_VALUE) {
+                globalBasePtsUs = rawPtsUs
+            }
+
+            val prevRaw = lastRawPtsUs[trackIndex]
+            val prevOut = lastOutPtsUs[trackIndex]
+
+            if (prevRaw != Long.MIN_VALUE && prevOut != Long.MIN_VALUE) {
+                val rawDelta = rawPtsUs - prevRaw
+                if (rawDelta < -BACKWARD_DISCONTINUITY_US || rawDelta > FORWARD_DISCONTINUITY_US) {
+                    // 命中 #EXT-X-DISCONTINUITY（PTS 归零或巨幅跳变）：从上一帧平滑续接
+                    val targetOut = prevOut + stepUs
+                    trackShiftUs[trackIndex] = targetOut - (rawPtsUs - globalBasePtsUs)
+                }
+            }
+
+            var outPts = (rawPtsUs - globalBasePtsUs + trackShiftUs[trackIndex]).coerceAtLeast(0L)
+
+            if (!isVideo && prevOut != Long.MIN_VALUE && outPts <= prevOut) {
+                // 音频没有 B 帧，必须严格单调递增，避免 MPEG4Writer 写出 0 增量或倒退导致时钟卡死
+                outPts = prevOut + 1L
+            }
+
+            lastRawPtsUs[trackIndex] = rawPtsUs
+            lastOutPtsUs[trackIndex] = if (prevOut == Long.MIN_VALUE) outPts else maxOf(prevOut, outPts)
+            return outPts
+        }
+    }
 
     private fun mimeOf(ex: MediaExtractor, track: Int): String =
         try {
@@ -100,9 +157,6 @@ object Mp4Mux {
 
     /**
      * 文件时长（秒）。读不出来返回 -1。
-     *
-     * 用来判断「这个文件是不是只有一两个 HLS 分片」：MPEG-TS 没有全局时长字段，
-     * 这种源一律返回 -1，调用方只能退回按体积判断。
      */
     fun durationSeconds(file: File): Double = inspect(file).durationSeconds
 
@@ -140,8 +194,9 @@ object Mp4Mux {
             m.start()
             started = true
 
-            val buf = DIRECT_BUF.get()!!
+            val buf = allocDirectBuf()
             val info = MediaCodec.BufferInfo()
+            val normalizer = PtsNormalizer(2, booleanArrayOf(true, false))
 
             var vTime = vEx.sampleTime
             var aTime = aEx.sampleTime
@@ -155,6 +210,7 @@ object Mp4Mux {
                 }
                 val ex = if (takeVideo) vEx else aEx
                 val track = if (takeVideo) vOut else aOut
+                val normSlot = if (takeVideo) 0 else 1
 
                 buf.clear()
                 val size = ex.readSampleData(buf, 0)
@@ -163,16 +219,18 @@ object Mp4Mux {
                     continue
                 }
 
-                info.offset = 0
-                info.size = size
-                val pts = if (takeVideo) vTime else aTime
-                info.presentationTimeUs = if (pts > 0L) pts else 0L
-                info.flags = if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                    MediaCodec.BUFFER_FLAG_KEY_FRAME
-                } else {
-                    0
+                if (size > 0) {
+                    info.offset = 0
+                    info.size = size
+                    val rawPts = if (takeVideo) vTime else aTime
+                    info.presentationTimeUs = normalizer.normalize(normSlot, rawPts)
+                    info.flags = if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
+                    m.writeSampleData(track, buf, info)
                 }
-                m.writeSampleData(track, buf, info)
 
                 if (ex.advance()) {
                     if (takeVideo) vTime = vEx.sampleTime else aTime = aEx.sampleTime
@@ -198,12 +256,6 @@ object Mp4Mux {
     }
 
     /**
-     * 单文件重封装：把 [src] 里的画面/声音轨原样搬进一个 mp4。
-     *
-     * 主要用来收拾 HLS 下来的 .ts —— 没有 ffmpeg 时 yt-dlp 只能落一个 ts，
-     * 而 MediaExtractor 认 MPEG-TS，所以这里能把它转成通用的 mp4。
-     */
-    /**
      * 零中间文件直封：直接从 [MediaDataSource]（如 [SegmentedMediaDataSource]）读取多片 TS/fMP4
      * 并封装成单个 mp4，彻底省去 GB 级临时 .ts 文件的磁盘读写。
      */
@@ -224,44 +276,65 @@ object Mp4Mux {
             attach(ex)
             val trackCount = ex.trackCount
             val trackMap = IntArray(trackCount) { -1 }
-            var pickedCount = 0
+            val isVideoTrack = BooleanArray(trackCount)
+            var pickedVideo = false
+            var pickedAudio = false
+
+            // 最多选 1 条主视频轨 + 1 条主音频轨，避免异常副轨/字幕轨拖垮 MediaMuxer
             for (i in 0 until trackCount) {
-                val m = mimeOf(ex, i)
-                if (m.startsWith("video/") || m.startsWith("audio/")) {
-                    ex.selectTrack(i)
-                    pickedCount++
+                val mime = mimeOf(ex, i)
+                when {
+                    !pickedVideo && mime.startsWith("video/") -> {
+                        ex.selectTrack(i)
+                        isVideoTrack[i] = true
+                        pickedVideo = true
+                    }
+                    !pickedAudio && mime.startsWith("audio/") -> {
+                        ex.selectTrack(i)
+                        isVideoTrack[i] = false
+                        pickedAudio = true
+                    }
                 }
             }
-            if (pickedCount == 0) return Result(false, "文件里没有画面也没有声音轨")
+            if (!pickedVideo && !pickedAudio) return Result(false, "文件里没有画面也没有声音轨")
 
             out.parentFile?.mkdirs()
             if (out.exists()) out.delete()
 
             val m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = m
-            // 用原始 IntArray 映射 trackIndex，避免每帧样本循环里 HashMap 装箱
+            var addedVideo = false
+            var addedAudio = false
             for (i in 0 until trackCount) {
                 val mime = mimeOf(ex, i)
-                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
-                    trackMap[i] = m.addTrack(ex.getTrackFormat(i))
+                when {
+                    !addedVideo && mime.startsWith("video/") -> {
+                        trackMap[i] = m.addTrack(ex.getTrackFormat(i))
+                        addedVideo = true
+                    }
+                    !addedAudio && mime.startsWith("audio/") -> {
+                        trackMap[i] = m.addTrack(ex.getTrackFormat(i))
+                        addedAudio = true
+                    }
                 }
             }
             m.start()
             started = true
 
-            val buf = DIRECT_BUF.get()!!
+            val buf = allocDirectBuf()
             val info = MediaCodec.BufferInfo()
+            val normalizer = PtsNormalizer(trackCount, isVideoTrack)
+
             while (true) {
                 buf.clear()
                 val size = ex.readSampleData(buf, 0)
                 if (size < 0) break
                 val srcTrack = ex.sampleTrackIndex
                 val outTrack = if (srcTrack in 0 until trackCount) trackMap[srcTrack] else -1
-                if (outTrack >= 0) {
+                if (outTrack >= 0 && size > 0) {
                     info.offset = 0
                     info.size = size
-                    val pts = ex.sampleTime
-                    info.presentationTimeUs = if (pts > 0L) pts else 0L
+                    info.presentationTimeUs = normalizer.normalize(srcTrack, ex.sampleTime)
                     info.flags = if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
                         MediaCodec.BUFFER_FLAG_KEY_FRAME
                     } else {

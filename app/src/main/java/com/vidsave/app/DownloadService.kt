@@ -48,6 +48,7 @@ class DownloadService : Service(), DownloadEngine.Host {
         private const val NOTIF_ID = 41
 
         const val ACTION_START = "com.vidsave.app.action.START"
+        const val ACTION_START_BATCH = "com.vidsave.app.action.START_BATCH"
         const val ACTION_CANCEL = "com.vidsave.app.action.CANCEL"
         const val ACTION_PAUSE = "com.vidsave.app.action.PAUSE"
         const val ACTION_RESUME = "com.vidsave.app.action.RESUME"
@@ -58,6 +59,18 @@ class DownloadService : Service(), DownloadEngine.Host {
         private const val EXTRA_COOKIES = "extra_cookies"
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_TASK_ID = "extra_task_id"
+        private const val EXTRA_URLS = "extra_urls"
+        private const val EXTRA_REFERERS = "extra_referers"
+        private const val EXTRA_COOKIES_ARR = "extra_cookies_arr"
+        private const val EXTRA_TITLES = "extra_titles"
+        private const val BATCH_IPC_CHUNK = 150
+
+        data class BatchItem(
+            val url: String,
+            val referer: String? = null,
+            val useCookies: Boolean = false,
+            val hint: String? = null
+        )
 
         const val MAX_CONCURRENT_TASKS = 3
 
@@ -122,6 +135,40 @@ class DownloadService : Service(), DownloadEngine.Host {
                 context.startForegroundService(i)
             } else {
                 context.startService(i)
+            }
+        }
+
+        /** 单次 IPC 批量入队（每批上限 150 条防 Binder 事务超限），彻底消除批量下载卡顿与通知刷屏 */
+        fun startBatch(context: Context, items: List<BatchItem>) {
+            if (items.isEmpty()) return
+            if (items.size == 1) {
+                val it = items[0]
+                start(context, it.url, it.referer, it.useCookies, it.hint)
+                return
+            }
+            items.chunked(BATCH_IPC_CHUNK).forEach { chunk ->
+                val urls = ArrayList<String>(chunk.size)
+                val referers = ArrayList<String>(chunk.size)
+                val cookiesArr = BooleanArray(chunk.size)
+                val titles = ArrayList<String>(chunk.size)
+                chunk.forEachIndexed { idx, item ->
+                    urls += item.url
+                    referers += item.referer.orEmpty()
+                    cookiesArr[idx] = item.useCookies
+                    titles += item.hint.orEmpty()
+                }
+                val i = Intent(context, DownloadService::class.java).apply {
+                    action = ACTION_START_BATCH
+                    putStringArrayListExtra(EXTRA_URLS, urls)
+                    putStringArrayListExtra(EXTRA_REFERERS, referers)
+                    putExtra(EXTRA_COOKIES_ARR, cookiesArr)
+                    putStringArrayListExtra(EXTRA_TITLES, titles)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(i)
+                } else {
+                    context.startService(i)
+                }
             }
         }
 
@@ -258,6 +305,36 @@ class DownloadService : Service(), DownloadEngine.Host {
                     taskJobs[id]?.cancel()
                     emit(Event.Log("已取消这一条"))
                 }
+                return START_NOT_STICKY
+            }
+
+            ACTION_START_BATCH -> {
+                val urls = intent.getStringArrayListExtra(EXTRA_URLS).orEmpty()
+                val referers = intent.getStringArrayListExtra(EXTRA_REFERERS).orEmpty()
+                val cookiesArr = intent.getBooleanArrayExtra(EXTRA_COOKIES_ARR)
+                val titles = intent.getStringArrayListExtra(EXTRA_TITLES).orEmpty()
+                var added = 0
+                urls.forEachIndexed { idx, rawUrl ->
+                    val normalized = LinkParser.normalize(rawUrl)
+                    if (normalized.isNotBlank()) {
+                        val ref = referers.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                        val ck = cookiesArr?.getOrNull(idx) ?: false
+                        val title = titles.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                        queue.enqueue(url = normalized, referer = ref, useCookies = ck, hint = title)
+                        added++
+                    }
+                }
+                if (added == 0) {
+                    stopSelfSafely()
+                    return START_NOT_STICKY
+                }
+                val firstStart = activeWorkers.get() == 0 && queue.runningCount() == 0
+                startForegroundCompat(
+                    if (firstStart) "准备批量下载（$added 个）…" else "并发下载中（队列 ${queue.queuedCount()}）"
+                )
+                emit(Event.Queued(queue.queuedCount()))
+                emit(Event.Log("已批量入队 $added 个任务（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
+                launchWorkersIfNeeded()
                 return START_NOT_STICKY
             }
 

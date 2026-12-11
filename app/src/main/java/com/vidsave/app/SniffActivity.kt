@@ -552,15 +552,17 @@ class SniffActivity : AppCompatActivity() {
             return
         }
         val referer = b.webView.url
-        items.forEach { item ->
-            DownloadService.start(
-                context = this,
-                url = item.url,
-                referer = referer,
-                useCookies = false,
-                hint = item.url.take(90)
-            )
-        }
+        DownloadService.startBatch(
+            this,
+            items.map { item ->
+                DownloadService.Companion.BatchItem(
+                    url = item.url,
+                    referer = referer,
+                    useCookies = false,
+                    hint = item.url.take(90)
+                )
+            }
+        )
         toast("已排队 ${items.size} 个，回主页看进度")
     }
 

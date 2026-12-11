@@ -240,15 +240,17 @@ class HistoryActivity : AppCompatActivity() {
             .setTitle("重试全部失败任务？")
             .setMessage("将把 ${failedItems.size} 条失败记录重新加入下载队列。")
             .setPositiveButton("全部重试") { _, _ ->
-                failedItems.forEach { item ->
-                    DownloadService.start(
-                        context = this,
-                        url = item.url,
-                        referer = item.pageUrl.takeIf { it.isNotBlank() },
-                        useCookies = item.host.contains("twitter", true) || item.host.contains("x.com", true),
-                        hint = item.title
-                    )
-                }
+                DownloadService.startBatch(
+                    this,
+                    failedItems.map { item ->
+                        DownloadService.Companion.BatchItem(
+                            url = item.url,
+                            referer = item.pageUrl.takeIf { it.isNotBlank() },
+                            useCookies = item.host.contains("twitter", true) || item.host.contains("x.com", true),
+                            hint = item.title
+                        )
+                    }
+                )
                 toast("已将 ${failedItems.size} 条任务重新加入队列")
                 reload()
             }

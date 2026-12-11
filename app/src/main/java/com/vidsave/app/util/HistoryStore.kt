@@ -260,6 +260,9 @@ object HistoryStore {
             )
         }
         write(context, list)
+        if (status == STATUS_DONE) {
+            runCatching { DomainTrustStore.recordSuccess(context, url) }
+        }
     }
 
     /**

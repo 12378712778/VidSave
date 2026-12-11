@@ -17,6 +17,8 @@ import android.view.WindowManager
 import android.widget.SeekBar
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -140,7 +142,6 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     private val speeds = floatArrayOf(0.75f, 1f, 1.25f, 1.5f, 2f)
     private var speedIndex = 1
-    private var autoNext = false
 
     // ---------------------------------------------------------------- 手势
 
@@ -225,22 +226,40 @@ class VaultPlayerActivity : AppCompatActivity() {
         val savedSpeed = Prefs.playerSpeed(this)
         speedIndex = speeds.indices.minByOrNull { abs(speeds[it] - savedSpeed) } ?: 1
         b.btnSpeed.text = labelOf(speeds[speedIndex])
-        autoNext = Prefs.playerAutoNext(this)
 
         b.btnSpeed.setOnClickListener { cycleSpeed() }
         b.btnScale.setOnClickListener { toggleScale() }
         b.btnPrev.setOnClickListener { switchBy(-1) }
         b.btnNext.setOnClickListener { switchBy(1) }
-        b.btnAutoNext.setOnClickListener { toggleAutoNext() }
         b.tvRotate.setOnClickListener { toggleOrientation() }
-        b.btnBack5.setOnClickListener { seekBy(-SEEK_STEP_MS) }
-        b.btnFwd5.setOnClickListener { seekBy(SEEK_STEP_MS) }
 
         b.touchArea.setOnTouchListener { _, ev ->
             gesture.onTouchEvent(ev)
             handleGesture(ev)
         }
 
+        // 顶部/底部控制栏避让系统状态栏、挖孔与手势条，防止标题和关闭按钮与状态栏文字重叠
+        val topPadInit = b.topBar.paddingTop
+        val botPadInit = b.bottomBar.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(b.root) { _, insets ->
+            val topInset = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            ).top
+            val botInset = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            b.topBar.setPadding(
+                b.topBar.paddingLeft,
+                topPadInit + topInset,
+                b.topBar.paddingRight,
+                b.topBar.paddingBottom
+            )
+            b.bottomBar.setPadding(
+                b.bottomBar.paddingLeft,
+                b.bottomBar.paddingTop,
+                b.bottomBar.paddingRight,
+                botPadInit + botInset
+            )
+            insets
+        }
         hideSystemBars()
         syncRotateLabel()
 
@@ -336,8 +355,6 @@ class VaultPlayerActivity : AppCompatActivity() {
         val vis = if (multi) View.VISIBLE else View.GONE
         b.btnPrev.visibility = vis
         b.btnNext.visibility = vis
-        b.btnAutoNext.visibility = vis
-        syncAutoNextLabel()
         if (multi) {
             val hasPrev = currentIndex > 0
             val hasNext = currentIndex < playlistIds.lastIndex
@@ -610,7 +627,7 @@ class VaultPlayerActivity : AppCompatActivity() {
                 if (state == Player.STATE_ENDED) {
                     currentMediaId?.let { Prefs.clearPlaybackPosition(this@VaultPlayerActivity, it) }
                     playbackStarted = false
-                    if (autoNext && currentIndex + 1 in playlistIds.indices) {
+                    if (currentIndex + 1 in playlistIds.indices) {
                         switchBy(1)
                     } else {
                         finish()
@@ -834,18 +851,6 @@ class VaultPlayerActivity : AppCompatActivity() {
         else -> "${speed}x"
     }
 
-
-    private fun toggleAutoNext() {
-        autoNext = !autoNext
-        Prefs.setPlayerAutoNext(this, autoNext)
-        syncAutoNextLabel()
-        flashHint(if (autoNext) "已开启自动连播下一条" else "已关闭自动连播")
-    }
-
-    private fun syncAutoNextLabel() {
-        b.btnAutoNext.text = if (autoNext) "连播开" else "连播关"
-        b.btnAutoNext.alpha = if (autoNext) 1f else 0.6f
-    }
 
     private fun toggleOrientation() {
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
