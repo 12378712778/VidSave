@@ -35,6 +35,13 @@ object PageSniffer {
 
     data class Snapshot(val hit: WebViewExtractor.Found?, val note: String)
 
+    private fun decodeUrlEntities(url: String): String {
+        var out = url
+        if (out.contains("&amp;")) out = out.replace("&amp;", "&")
+        if (out.contains("\\u0026")) out = out.replace("\\u0026", "&")
+        return out
+    }
+
     fun fetch(context: Context, pageUrl: String): Snapshot {
         val html = runCatching { get(pageUrl) }.getOrElse {
             Log.w(TAG, "page fetch failed", it)
@@ -47,6 +54,7 @@ object PageSniffer {
         if (text.contains("\\/")) text = text.replace("\\/", "/")
         if (text.contains("\\u002F")) text = text.replace("\\u002F", "/")
         if (text.contains("\\u002f")) text = text.replace("\\u002f", "/")
+        if (text.contains("\\u0026")) text = text.replace("\\u0026", "&")
 
         val candidates = LinkedHashSet<String>()
         MEDIA_RE.findAll(text).forEach { candidates.add(it.value) }
@@ -61,7 +69,7 @@ object PageSniffer {
         }
 
         val cleaned = candidates
-            .map { it.trim().trimEnd('\\', '"', '\'') }
+            .map { decodeUrlEntities(it.trim().trimEnd('\\', '"', '\'')) }
             .filter { it.length in 20..900 }
             .filter { c -> JUNK.none { c.contains(it, true) } }
             // 关键：配置里的 "url" 可能是页面自身的地址（分享链接、canonical），

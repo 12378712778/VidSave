@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -91,13 +92,13 @@ class PagePullerBridgeTest {
             )
             put("diag", diag(plains.size, 12.0))
         }
-        bridge.start(info.toString())
+        bridge.start(info.toString(), "")
 
         plains.forEachIndexed { i, plain ->
             val ct = encrypt(plain, explicitIv)
-            bridge.seg(i, b64(ct), i, 200)
+            bridge.seg(i, b64(ct), i, 200, "")
         }
-        bridge.done(plains.size)
+        bridge.done(plains.size, "")
 
         assertTrue("不应有错误：${bridge.error}", bridge.error == null)
         assertTrue(bridge.finished)
@@ -127,12 +128,12 @@ class PagePullerBridgeTest {
             )
             put("diag", diag(plains.size, 12.0))
         }
-        bridge.start(info.toString())
+        bridge.start(info.toString(), "")
 
         plains.forEachIndexed { i, plain ->
-            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200)
+            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200, "")
         }
-        bridge.done(plains.size)
+        bridge.done(plains.size, "")
 
         assertTrue("应该没有错误：${bridge.error}", bridge.error == null)
         val expected = plains.reduce { a, b -> a + b }
@@ -160,12 +161,12 @@ class PagePullerBridgeTest {
             )
             put("diag", diag(plains.size, 12.0))
         }
-        bridge.start(info.toString())
+        bridge.start(info.toString(), "")
 
         plains.forEachIndexed { i, plain ->
-            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200)
+            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200, "")
         }
-        bridge.done(plains.size)
+        bridge.done(plains.size, "")
 
         assertTrue("JSON null 不应引发 NumberFormatException：${bridge.error}", bridge.error == null)
         val expected = plains.reduce { a, b -> a + b }
@@ -185,9 +186,9 @@ class PagePullerBridgeTest {
             put("init", b64(init))
             put("diag", diag(1, 4.0))
         }
-        bridge.start(info.toString())
-        bridge.seg(0, b64(plains[0]), 0, 200)
-        bridge.done(1)
+        bridge.start(info.toString(), "")
+        bridge.seg(0, b64(plains[0]), 0, 200, "")
+        bridge.done(1, "")
 
         val expected = init + plains[0]
         assertTrue("EXT-X-MAP 初始化段要写在最前面", expected.contentEquals(out.readBytes()))
@@ -206,9 +207,9 @@ class PagePullerBridgeTest {
             put("count", 2)
             put("diag", diag(2, 8.0))
         }
-        bridge.start(info.toString())
-        plains.forEachIndexed { i, p -> bridge.seg(i, b64(p), i, 200) }
-        bridge.done(2)
+        bridge.start(info.toString(), "")
+        plains.forEachIndexed { i, p -> bridge.seg(i, b64(p), i, 200, "") }
+        bridge.done(2, "")
 
         assertTrue(bridge.error == null)
         val expected = plains.reduce { a, b -> a + b }
@@ -232,9 +233,9 @@ class PagePullerBridgeTest {
             put("count", 1)
             put("diag", diag(1, 6.0, endlist = false, variant = "https://cdn/hls/v1/1080p/index.m3u8"))
         }
-        bridge.start(info.toString())
-        bridge.seg(0, b64(plains[0]), 0, 200)
-        bridge.done(1)
+        bridge.start(info.toString(), "")
+        bridge.seg(0, b64(plains[0]), 0, 200, "")
+        bridge.done(1, "")
 
         val all = logs.joinToString("\n")
         assertTrue("要打出 ENDLIST 诊断：\n$all", all.contains("ENDLIST="))
@@ -250,13 +251,13 @@ class PagePullerBridgeTest {
         val out = tmpFile()
         val logs = mutableListOf<String>()
         val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
-        bridge.start("""{"count":0}""")
-        bridge.done(0)
+        bridge.start("""{"count":0}""", "")
+        bridge.done(0, "")
         assertTrue(logs.any { it.contains("页面没有回传") })
         out.delete()
     }
 
-    // ---------------------------------------------------------------- 失败清理
+    // ---------------------------------------------------------------- 失败清理与滑动窗口跳号
 
     @Test
     fun bridge_seqGapFailsAndDeletesPartial() {
@@ -264,12 +265,12 @@ class PagePullerBridgeTest {
         val logs = mutableListOf<String>()
         val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
 
-        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0)) }.toString())
-        bridge.seg(0, b64(payload(51, 1024)), 0, 200)
+        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0, endlist = true)) }.toString(), "")
+        bridge.seg(0, b64(payload(51, 1024)), 0, 200, "")
         assertTrue("第一片应已落盘", out.length() > 0)
 
-        // 序号 1 丢了，直接来 2
-        bridge.seg(1, b64(payload(52, 1024)), 2, 200)
+        // VOD 模式下序号 1 丢了，直接来 2 -> 必须报错并清残片
+        bridge.seg(1, b64(payload(52, 1024)), 2, 200, "")
 
         val err = bridge.error
         assertNotNull("序号不连续必须报错", err)
@@ -280,14 +281,38 @@ class PagePullerBridgeTest {
     }
 
     @Test
+    fun bridge_slidingWindowToleratesForwardSeqGap() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
+
+        val seg0 = payload(55, 512)
+        val seg3 = payload(56, 512)
+        val seg4 = payload(57, 512)
+        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0, endlist = false)) }.toString(), "")
+        bridge.seg(0, b64(seg0), 0, 200, "")
+        // 无 ENDLIST 滑动窗口下，seq=3 > expect=1：应记录日志并跳号续录，不删毁全片
+        bridge.seg(1, b64(seg3), 3, 200, "")
+        bridge.seg(2, b64(seg4), 4, 200, "")
+        bridge.done(3, "")
+
+        assertNull("滑动窗口前向跳号不应报错：${bridge.error}", bridge.error)
+        assertTrue(bridge.finished)
+        assertEquals(3, bridge.segs)
+        assertTrue(logs.any { it.contains("滑动窗口分片跳号") })
+        assertTrue((seg0 + seg3 + seg4).contentEquals(out.readBytes()))
+        out.delete()
+    }
+
+    @Test
     fun bridge_failDeletesPartialAndKeepsMessage() {
         val out = tmpFile()
         val logs = mutableListOf<String>()
         val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
 
-        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0)) }.toString())
-        bridge.seg(0, b64(payload(61, 2048)), 0, 200)
-        bridge.fail("第 2 片 401")
+        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0)) }.toString(), "")
+        bridge.seg(0, b64(payload(61, 2048)), 0, 200, "")
+        bridge.fail("第 2 片 401", "")
 
         assertEquals("第 2 片 401", bridge.error)
         assertFalse("失败后不能留残片", out.exists())
@@ -299,8 +324,8 @@ class PagePullerBridgeTest {
     fun bridge_dropPartialIsIdempotent() {
         val out = tmpFile()
         val bridge = PagePuller.Bridge(out, {}, { _, _ -> })
-        bridge.start("""{"count":1}""")
-        bridge.seg(0, b64(payload(71, 256)), 0, 200)
+        bridge.start("""{"count":1}""", "")
+        bridge.seg(0, b64(payload(71, 256)), 0, 200, "")
         bridge.dropPartial()
         bridge.dropPartial()
         assertFalse(out.exists())
@@ -320,10 +345,120 @@ class PagePullerBridgeTest {
                         put("b64", b64(keyBytes))
                     }
                 )
-            }.toString()
+            }.toString(),
+            ""
         )
-        bridge.seg(0, b64(ByteArray(64)), 0, 200)
+        bridge.seg(0, b64(ByteArray(64)), 0, 200, "")
         assertTrue(bridge.error!!.contains("不支持的加密方式"))
         assertFalse(out.exists())
+    }
+
+    // ---------------------------------------------------------------- Nonce 鉴权
+
+    @Test
+    fun bridge_rejectsMissingOrWrongNonceWithoutWritingFile() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }.let { hex(it) }
+        val bridge = PagePuller.Bridge(
+            out = out,
+            onLog = { logs += it },
+            onProgress = { _, _ -> },
+            expectedNonce = nonce
+        )
+
+        val info = JSONObject().apply {
+            put("count", 1)
+            put("diag", diag(1, 4.0))
+        }.toString()
+        val segData = b64(payload(81, 512))
+
+        // 空 nonce 调用必须静默拒绝且不写盘、不写日志、不改 total
+        bridge.start(info, "")
+        bridge.log("spoofed-empty", "")
+        bridge.total(99, "")
+        bridge.seg(0, segData, 0, 200, "")
+        bridge.done(1, "")
+        bridge.fail("injected", "")
+
+        assertFalse("空 nonce 不应创建文件", out.exists())
+        assertEquals(0L, bridge.written)
+        assertEquals(0, bridge.segs)
+        assertEquals(0, bridge.count)
+        assertTrue("空 nonce 不应触发 onLog", logs.isEmpty())
+        assertFalse("空 nonce 不应标记 finished", bridge.finished)
+        assertNull("空 nonce 不应写入 error", bridge.error)
+
+        // 错误 nonce 调用同样必须静默拒绝且不写盘、不写日志、不改 total
+        bridge.start(info, "00000000000000000000000000000000")
+        bridge.log("spoofed-wrong", "wrong-nonce")
+        bridge.total(88, "wrong-nonce")
+        bridge.seg(0, segData, 0, 200, "wrong-nonce")
+        bridge.done(1, "wrong-nonce")
+        bridge.fail("injected", "wrong-nonce")
+
+        assertFalse("错误 nonce 不应创建文件", out.exists())
+        assertEquals(0L, bridge.written)
+        assertEquals(0, bridge.segs)
+        assertEquals(0, bridge.count)
+        assertTrue("错误 nonce 不应触发 onLog", logs.isEmpty())
+        assertFalse("错误 nonce 不应标记 finished", bridge.finished)
+        assertNull("错误 nonce 不应写入 error", bridge.error)
+    }
+
+    @Test
+    fun bridge_acceptsValidNonceAndIgnoresSpoofedCalls() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }.let { hex(it) }
+        val bridge = PagePuller.Bridge(
+            out = out,
+            onLog = { logs += it },
+            onProgress = { _, _ -> },
+            expectedNonce = nonce
+        )
+
+        val plain = payload(82, 1024)
+        val info = JSONObject().apply {
+            put("count", 1)
+            put("diag", diag(1, 4.0))
+        }.toString()
+
+        bridge.start(info, nonce)
+        // 混入伪造 fail/seg/log/total 应被静默忽略
+        bridge.fail("spoofed", "bad-nonce")
+        bridge.seg(0, b64(payload(99, 256)), 0, 200, "bad-nonce")
+        bridge.log("spoofed-log", "bad-nonce")
+        bridge.total(999, "bad-nonce")
+        assertFalse(bridge.finished)
+        assertNull(bridge.error)
+        assertEquals(1, bridge.count)
+        assertFalse(logs.contains("spoofed-log"))
+
+        // 合法 nonce 的 log/total/seg/done 必须生效
+        bridge.log("valid-log", nonce)
+        bridge.total(5, nonce)
+        assertEquals(5, bridge.count)
+        assertTrue(logs.contains("valid-log"))
+
+        bridge.seg(0, b64(plain), 0, 200, nonce)
+        bridge.done(1, nonce)
+
+        assertTrue(bridge.finished)
+        assertNull(bridge.error)
+        assertEquals(1, bridge.segs)
+        assertTrue(plain.contentEquals(out.readBytes()))
+        out.delete()
+    }
+
+    @Test
+    fun pagePuller_isSameTargetSiteRejectsAdRedirectsAndDowngrade() {
+        assertTrue(PagePuller.isSameTargetSite("https://video.example.com/v/abc", "https://video.example.com/v/abc"))
+        assertTrue(PagePuller.isSameTargetSite("https://www.video.example.com/v/abc", "https://video.example.com/v/abc"))
+        assertTrue(PagePuller.isSameTargetSite("https://m.video.example.com/v/abc", "https://video.example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite("https://ad.adnet-a.com/pop", "https://video.example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite("http://video.example.com/v/abc", "https://video.example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite("about:blank", "https://video.example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite(null, "https://video.example.com/v/abc"))
     }
 }

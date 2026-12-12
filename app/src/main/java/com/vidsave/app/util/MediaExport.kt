@@ -130,7 +130,11 @@ object MediaExport {
         return try {
             copyFileZeroCopy(file, dst)
             MediaScannerConnection.scanFile(context, arrayOf(dst.absolutePath), null, null)
-            Uri.fromFile(dst)
+            runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dst)
+            }.onFailure { e ->
+                Log.e(TAG, "FileProvider.getUriForFile failed for legacy export: ${dst.absolutePath}", e)
+            }.getOrNull()
         } catch (e: Exception) {
             Log.e(TAG, "legacy copy failed", e)
             null

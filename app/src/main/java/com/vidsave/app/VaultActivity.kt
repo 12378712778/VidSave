@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.FileUtils
 import android.provider.OpenableColumns
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.util.LruCache
 import android.view.LayoutInflater
@@ -22,6 +23,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,7 +44,9 @@ import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.MediaExport
 import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VaultAuth
+import com.vidsave.app.util.VaultChunked
 import com.vidsave.app.util.VaultCrypto
+import com.vidsave.app.util.VaultSessionLock
 import com.vidsave.app.util.VaultStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -77,8 +81,10 @@ class VaultActivity : AppCompatActivity() {
     private var unlocked = false
     private var decoyMode = false
     private var leavingForPlayer = false
+    private var leavingForPicker = false
     private var autoPrompted = false
     private var authBusy = false
+    private var pendingImportUris: List<Uri>? = null
 
     private var allItems: List<VaultStore.Item> = emptyList()
     private var displayedItems: List<VaultStore.Item> = emptyList()
@@ -114,6 +120,17 @@ class VaultActivity : AppCompatActivity() {
     private val pickVideos = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
+        leavingForPicker = false
+        val lockedNow = (VaultAuth.isConfigured(this) && VaultSessionLock.isLocked()) || !unlocked
+        if (lockedNow) {
+            pendingImportUris = if (uris.isNotEmpty()) uris else null
+            if (VaultAuth.isConfigured(this)) {
+                lock()
+            } else {
+                showLockScreen()
+            }
+            return@registerForActivityResult
+        }
         if (uris.isNotEmpty() && !decoyMode) importLocalVideos(uris)
     }
 
@@ -139,12 +156,18 @@ class VaultActivity : AppCompatActivity() {
                 when {
                     pickForSubNovaMode -> exitPickForSubNovaMode()
                     selectMode -> setSelectMode(false)
-                    else -> finish()
+                    else -> {
+                        pendingImportUris = null
+                        finish()
+                    }
                 }
             }
         })
 
-        b.tvLockBack.setOnClickListener { finish() }
+        b.tvLockBack.setOnClickListener {
+            pendingImportUris = null
+            finish()
+        }
         b.tvBack.setOnClickListener {
             when {
                 pickForSubNovaMode -> exitPickForSubNovaMode()
@@ -215,27 +238,34 @@ class VaultActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val returnedFromPicker = leavingForPicker
+        leavingForPicker = false
         leavingForPlayer = false
         applyPrivacyMask()
         showThumbnails = Prefs.vaultShowThumbnails(this)
+        if ((unlocked || returnedFromPicker) && VaultAuth.isConfigured(this) && VaultSessionLock.isLocked()) {
+            lock()
+            return
+        }
         if (unlocked) refresh()
     }
 
     override fun onPause() {
         super.onPause()
-        // 切后台自动上锁；跳去播放页不算，否则每看一个都要重新验一次
-        if (unlocked && !isChangingConfigurations && !leavingForPlayer) {
+        // 切后台自动上锁；跳去播放页或文件选择器不算，但从文件选择器返回时仍强制校验会话锁
+        if (unlocked && !isChangingConfigurations && !leavingForPlayer && !leavingForPicker) {
             if (VaultAuth.isConfigured(this)) {
                 lock()
             } else {
                 lifecycleScope.launch(Dispatchers.IO) {
-                    VaultStore.cleanTmp(this@VaultActivity, force = false)
+                    VaultStore.clearTransientCaches(this@VaultActivity)
                 }
             }
         }
     }
 
     override fun onDestroy() {
+        pendingImportUris = null
         refreshJob?.cancel()
         filterJob?.cancel()
         durationProbeJob?.cancel()
@@ -262,20 +292,25 @@ class VaultActivity : AppCompatActivity() {
             toast("当前没有可导入的文件")
             return
         }
-        leavingForPlayer = true
+        leavingForPicker = true
         runCatching { pickVideos.launch(arrayOf("video/*")) }
             .onFailure {
-                leavingForPlayer = false
+                leavingForPicker = false
                 toast("打不开系统文件选择器")
             }
     }
 
     private fun showVaultSettingsMenu() {
         val thumbOn = Prefs.vaultShowThumbnails(this)
+        val privacyOn = Prefs.vaultPrivacyMask(this)
+        val hasDecoy = VaultAuth.hasDecoyPassword(this)
         val opts = arrayOf(
             "导入本地视频",
             "导字幕（发送到 SubNova）",
-            "列表缩略图：${if (thumbOn) "已开启" else "已关闭"}"
+            "列表缩略图：${if (thumbOn) "已开启" else "已关闭"}",
+            "防窥模糊：${if (privacyOn) "已开启" else "已关闭"}",
+            "修改密码",
+            "设置伪装密码${if (hasDecoy) "（已开启）" else ""}"
         )
         AlertDialog.Builder(this)
             .setTitle("私密空间设置")
@@ -284,9 +319,154 @@ class VaultActivity : AppCompatActivity() {
                     0 -> startImportVideos()
                     1 -> showSendToSubNovaPicker()
                     2 -> toggleThumbnails()
+                    3 -> togglePrivacyMask()
+                    4 -> showChangePasswordDialog()
+                    5 -> showDecoyPasswordDialog()
                 }
             }
             .show()
+    }
+
+    private fun togglePrivacyMask() {
+        val next = !Prefs.vaultPrivacyMask(this)
+        Prefs.setVaultPrivacyMask(this, next)
+        applyPrivacyMask()
+        toast(if (next) "已开启防窥模糊（禁止截屏与后台预览）" else "已关闭防窥模糊")
+    }
+
+    private fun makePasswordInput(hintText: String): EditText = EditText(this).apply {
+        hint = hintText
+        setSingleLine(true)
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    }
+
+    private fun showChangePasswordDialog() {
+        if (decoyMode) {
+            toast("当前模式下不可修改密码")
+            return
+        }
+        val hasExisting = VaultAuth.hasPassword(this)
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val etOld = if (hasExisting) makePasswordInput("输入当前密码").also { box.addView(it) } else null
+        val etNew = makePasswordInput("输入新密码（至少 4 位）").also { box.addView(it) }
+        val etConfirm = makePasswordInput("再次输入新密码").also { box.addView(it) }
+
+        AlertDialog.Builder(this)
+            .setTitle(if (hasExisting) "修改密码" else "设置密码")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val oldPwd = etOld?.text?.toString().orEmpty()
+                val newPwd = etNew.text?.toString().orEmpty()
+                val confirmPwd = etConfirm.text?.toString().orEmpty()
+                VaultAuth.checkStrength(newPwd)?.let {
+                    toast(it)
+                    return@setPositiveButton
+                }
+                if (newPwd != confirmPwd) {
+                    toast("两次输入的新密码不一致")
+                    return@setPositiveButton
+                }
+                lifecycleScope.launch {
+                    val status = withContext(Dispatchers.Default) {
+                        if (hasExisting && !VaultAuth.verify(this@VaultActivity, oldPwd)) {
+                            1
+                        } else if (VaultAuth.hasDecoyPassword(this@VaultActivity) &&
+                            VaultAuth.verifyDecoy(this@VaultActivity, newPwd)
+                        ) {
+                            2
+                        } else {
+                            VaultAuth.setPassword(this@VaultActivity, newPwd)
+                            0
+                        }
+                    }
+                    when (status) {
+                        0 -> {
+                            configured = true
+                            toast("密码已更新")
+                        }
+                        2 -> toast("真实密码不能与伪装密码相同")
+                        else -> {
+                            val rem = VaultAuth.cooldownRemainingMs(this@VaultActivity)
+                            if (rem > 0L) {
+                                toast("错误次数过多，请 ${(rem + 999L) / 1000L} 秒后再试")
+                            } else {
+                                toast("当前密码不正确")
+                            }
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showDecoyPasswordDialog() {
+        if (decoyMode) {
+            toast("当前模式下不可设置伪装密码")
+            return
+        }
+        if (!VaultAuth.hasPassword(this)) {
+            toast("请先设置真实密码后再设置伪装密码")
+            return
+        }
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val etDecoy = makePasswordInput("输入伪装密码（进入空白诱饵空间）").also { box.addView(it) }
+        val etConfirm = makePasswordInput("再次输入伪装密码").also { box.addView(it) }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("设置伪装密码")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val pwd = etDecoy.text?.toString().orEmpty()
+                val confirm = etConfirm.text?.toString().orEmpty()
+                VaultAuth.checkStrength(pwd)?.let {
+                    toast(it)
+                    return@setPositiveButton
+                }
+                if (pwd != confirm) {
+                    toast("两次输入的伪装密码不一致")
+                    return@setPositiveButton
+                }
+                val cooldown = VaultAuth.cooldownRemainingMs(this)
+                if (cooldown > 0L) {
+                    toast("错误次数过多，请 ${(cooldown + 999L) / 1000L} 秒后再试")
+                    return@setPositiveButton
+                }
+                lifecycleScope.launch {
+                    val sameAsReal = withContext(Dispatchers.Default) {
+                        VaultAuth.isRealPassword(this@VaultActivity, pwd)
+                    }
+                    if (sameAsReal) {
+                        toast("伪装密码不能与真实密码相同")
+                        return@launch
+                    }
+                    val remAfter = VaultAuth.cooldownRemainingMs(this@VaultActivity)
+                    if (remAfter > 0L) {
+                        toast("错误次数过多，请 ${(remAfter + 999L) / 1000L} 秒后再试")
+                        return@launch
+                    }
+                    withContext(Dispatchers.Default) {
+                        VaultAuth.setDecoyPassword(this@VaultActivity, pwd)
+                    }
+                    toast("伪装密码已保存")
+                }
+            }
+            .setNegativeButton("取消", null)
+        if (VaultAuth.hasDecoyPassword(this)) {
+            builder.setNeutralButton("关闭伪装密码") { _, _ ->
+                VaultAuth.clearDecoyPassword(this)
+                toast("已关闭伪装密码")
+            }
+        }
+        builder.show()
     }
 
     private fun isVideoItem(item: VaultStore.Item): Boolean =
@@ -358,9 +538,10 @@ class VaultActivity : AppCompatActivity() {
                                 if (ext in SKIP_IMPORT_EXTS) return@withPermit null
                                 val id = VaultStore.newId()
                                 val tmp = File(vaultDir, ".import_$id.$ext.tmp")
-                                val dst = File(vaultDir, "$id.$ext")
+                                val tmpVse = File(vaultDir, ".enc_$id.vse.tmp")
+                                val dstVse = File(vaultDir, "$id.vse")
+                                val dstPlain = File(vaultDir, "$id.$ext")
                                 try {
-                                    // 直接写入私密目录同分区：Android 10+ 走内核零拷贝，彻底省去跨分区二次拷贝
                                     val copied = contentResolver.openInputStream(uri)?.use { ins ->
                                         FileOutputStream(tmp).use { out ->
                                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -371,16 +552,37 @@ class VaultActivity : AppCompatActivity() {
                                         }
                                         true
                                     } ?: false
-                                    if (copied && tmp.length() > 0L && tmp.renameTo(dst)) {
+                                    if (!copied || tmp.length() <= 0L) return@withPermit null
+                                    val plainSize = tmp.length()
+                                    val mime = MediaExport.mimeOf(File("x.$ext"))
+                                    val durationMs = VaultStore.probeDurationMs(tmp)
+                                    if (VaultCrypto.isAvailable()) {
+                                        if (VaultChunked.encrypt(tmp, tmpVse, displayName) && tmpVse.renameTo(dstVse)) {
+                                            runCatching { tmp.delete() }
+                                            VaultStore.Item(
+                                                id = id,
+                                                name = displayName,
+                                                sizeBytes = plainSize,
+                                                addedAt = System.currentTimeMillis(),
+                                                mime = mime,
+                                                ext = ext,
+                                                encrypted = true,
+                                                durationMs = durationMs
+                                            )
+                                        } else {
+                                            runCatching { dstVse.delete() }
+                                            null
+                                        }
+                                    } else if (tmp.renameTo(dstPlain)) {
                                         VaultStore.Item(
                                             id = id,
                                             name = displayName,
-                                            sizeBytes = dst.length(),
+                                            sizeBytes = plainSize,
                                             addedAt = System.currentTimeMillis(),
-                                            mime = MediaExport.mimeOf(dst),
+                                            mime = mime,
                                             ext = ext,
                                             encrypted = false,
-                                            durationMs = VaultStore.probeDurationMs(dst)
+                                            durationMs = durationMs
                                         )
                                     } else {
                                         null
@@ -390,6 +592,7 @@ class VaultActivity : AppCompatActivity() {
                                     null
                                 } finally {
                                     if (tmp.exists()) runCatching { tmp.delete() }
+                                    if (tmpVse.exists()) runCatching { tmpVse.delete() }
                                 }
                             }
                         }
@@ -417,10 +620,19 @@ class VaultActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- 锁屏
 
-    private fun canBiometric(): Boolean =
+    private fun canStrongBiometric(): Boolean =
         BiometricManager.from(this)
-            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
             BiometricManager.BIOMETRIC_SUCCESS
+
+    private fun canDeviceCredentialFallback(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            BiometricManager.from(this)
+                .canAuthenticate(BiometricManager.Authenticators.DEVICE_CREDENTIAL) ==
+                BiometricManager.BIOMETRIC_SUCCESS
+
+    private fun canBiometric(): Boolean =
+        canStrongBiometric() || canDeviceCredentialFallback()
 
     private fun showLockScreen() {
         unlocked = false
@@ -540,6 +752,11 @@ class VaultActivity : AppCompatActivity() {
     }
 
     private fun unlockWithPassword() {
+        val cooldown = VaultAuth.cooldownRemainingMs(this)
+        if (cooldown > 0L) {
+            toast("输错次数过多，请 ${(cooldown + 999L) / 1000L} 秒后再试")
+            return
+        }
         val pwd = b.etPwd.text?.toString().orEmpty()
         if (pwd.isEmpty()) {
             toast("先输密码")
@@ -556,8 +773,13 @@ class VaultActivity : AppCompatActivity() {
                     VaultAuth.RESULT_REAL -> enterVault(decoy = false)
                     VaultAuth.RESULT_DECOY -> enterVault(decoy = true)
                     else -> {
-                        val fails = VaultAuth.failCount(this@VaultActivity)
-                        toast("密码不对" + if (fails >= 3) "（已错 $fails 次）" else "")
+                        val rem = VaultAuth.cooldownRemainingMs(this@VaultActivity)
+                        if (rem > 0L) {
+                            toast("输错次数过多，已锁定 ${(rem + 999L) / 1000L} 秒")
+                        } else {
+                            val fails = VaultAuth.failCount(this@VaultActivity)
+                            toast("密码不对" + if (fails >= 3) "（已错 $fails 次）" else "")
+                        }
                         b.etPwd.setText("")
                     }
                 }
@@ -601,18 +823,31 @@ class VaultActivity : AppCompatActivity() {
             }
         )
 
-        val info = BiometricPrompt.PromptInfo.Builder()
+        val useStrong = canStrongBiometric()
+        val infoBuilder = BiometricPrompt.PromptInfo.Builder()
             .setTitle("解锁私密空间")
-            .setSubtitle("也可以取消，改用密码")
-            .setNegativeButtonText("用密码")
             .setConfirmationRequired(false)
-            .build()
+        if (useStrong) {
+            infoBuilder
+                .setSubtitle("也可以取消，改用密码")
+                .setNegativeButtonText("用密码")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        } else if (canDeviceCredentialFallback()) {
+            toast("强生物识别不可用，已降级为设备锁屏凭据")
+            infoBuilder
+                .setSubtitle("强生物识别不可用，请使用设备锁屏凭据")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+        } else {
+            toast("这台设备没有可用的强生物识别，请使用密码解锁")
+            return
+        }
 
-        runCatching { prompt.authenticate(info) }
-            .onFailure { toast("指纹不可用：" + (it.message ?: "")) }
+        runCatching { prompt.authenticate(infoBuilder.build()) }
+            .onFailure { toast("生物识别不可用：" + (it.message ?: "")) }
     }
 
     private fun enterVault(decoy: Boolean) {
+        VaultSessionLock.markUnlocked()
         unlocked = true
         decoyMode = decoy
         autoPrompted = false
@@ -620,10 +855,25 @@ class VaultActivity : AppCompatActivity() {
         b.etPwd2.setText("")
         b.lockView.visibility = View.GONE
         b.contentView.visibility = View.VISIBLE
-        refresh()
+        if (decoy) {
+            pendingImportUris = null
+            refresh()
+        } else {
+            val pending = pendingImportUris
+            pendingImportUris = null
+            refresh()
+            if (!pending.isNullOrEmpty()) {
+                importLocalVideos(pending)
+            }
+        }
     }
 
     private fun lock() {
+        VaultSessionLock.lock()
+        thumbCache.evictAll()
+        lifecycleScope.launch(Dispatchers.IO) {
+            VaultStore.clearTransientCaches(this@VaultActivity)
+        }
         if (!VaultAuth.isConfigured(this)) return
 
         refreshJob?.cancel()
@@ -635,9 +885,6 @@ class VaultActivity : AppCompatActivity() {
         autoPrompted = false
         if (pickForSubNovaMode) exitPickForSubNovaMode()
         if (selectMode) setSelectMode(false)
-        lifecycleScope.launch(Dispatchers.IO) {
-            VaultStore.cleanTmp(this@VaultActivity)
-        }
         showLockScreen()
     }
 
@@ -653,6 +900,7 @@ class VaultActivity : AppCompatActivity() {
                     withContext(Dispatchers.IO) {
                         VaultStore.wipeEverything(this@VaultActivity)
                     }
+                    pendingImportUris = null
                     configured = false
                     autoPrompted = false
                     showLockScreen()
@@ -952,6 +1200,7 @@ class VaultActivity : AppCompatActivity() {
                 return@launch
             }
             runCatching { tmpFile.setLastModified(System.currentTimeMillis()) }
+            VaultStore.markActiveHandoff(tmpFile)
             val res = MediaExport.sendToSubNova(
                 this@VaultActivity,
                 tmpFile,
@@ -959,6 +1208,7 @@ class VaultActivity : AppCompatActivity() {
                 target.mime
             )
             if (res != MediaExport.SubNovaSendResult.OK) {
+                VaultStore.clearActiveHandoff(this@VaultActivity)
                 runCatching { tmpFile.delete() }
                 toast(
                     if (res == MediaExport.SubNovaSendResult.SUBNOVA_UNAVAILABLE) "请先安装或升级到 SubNova v8.6"

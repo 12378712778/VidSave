@@ -1,7 +1,11 @@
 package com.vidsave.app.util
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.net.URI
@@ -78,6 +82,7 @@ object TelegramChannel {
         var before: Long? = null
 
         for (page in 1..maxPages) {
+            currentCoroutineContext().ensureActive()
             val url = if (before == null) {
                 "$root/s/$channel"
             } else {
@@ -150,32 +155,48 @@ object TelegramChannel {
         val client = NetClient.withTimeouts(20_000L, 20_000L)
         val maxBytes = 4 * 1024 * 1024
         for (attempt in 0..2) {
+            currentCoroutineContext().ensureActive()
+            var retry429WaitMs = -1L
             try {
                 val req = NetClient.browserRequest(url, accept = "text/html,*/*;q=0.8").build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.code == 429 && attempt < 2) {
-                        val waitMs = 2000L * (1 shl attempt)
-                        onLog("Telegram 限流（429），退避 ${waitMs / 1000} 秒后重试…")
-                        delay(waitMs)
-                        return@use
-                    }
-                    if (!resp.isSuccessful) return null
-                    val body = resp.body ?: return null
-                    val baos = ByteArrayOutputStream(128 * 1024)
-                    val buf = ByteArray(32 * 1024)
-                    body.byteStream().use { ins ->
-                        var total = 0
-                        while (total < maxBytes) {
-                            val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
-                            if (n <= 0) break
-                            baos.write(buf, 0, n)
-                            total += n
-                        }
-                    }
-                    return baos.toString(Charsets.UTF_8.name())
+                val resp = NetClient.executeCancellable(req, client)
+                val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                    runCatching { resp.close() }
                 }
+                try {
+                    resp.use { r ->
+                        if (r.code == 429 && attempt < 2) {
+                            retry429WaitMs = 2000L * (1 shl attempt)
+                            return@use
+                        }
+                        if (!r.isSuccessful) return null
+                        val body = r.body ?: return null
+                        val baos = ByteArrayOutputStream(128 * 1024)
+                        val buf = ByteArray(32 * 1024)
+                        body.byteStream().use { ins ->
+                            var total = 0
+                            while (total < maxBytes) {
+                                currentCoroutineContext().ensureActive()
+                                val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
+                                if (n <= 0) break
+                                baos.write(buf, 0, n)
+                                total += n
+                            }
+                        }
+                        return baos.toString(Charsets.UTF_8.name())
+                    }
+                } finally {
+                    cancelClose.dispose()
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
+                currentCoroutineContext().ensureActive()
                 return null
+            }
+            if (retry429WaitMs > 0L) {
+                onLog("Telegram 限流（429），退避 ${retry429WaitMs / 1000} 秒后重试…")
+                delay(retry429WaitMs)
             }
         }
         return null

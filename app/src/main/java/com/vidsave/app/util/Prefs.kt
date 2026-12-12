@@ -1,6 +1,8 @@
 package com.vidsave.app.util
 
 import android.content.Context
+import java.net.URI
+import java.util.Locale
 
 /** 应用级小偏好 */
 object Prefs {
@@ -39,6 +41,12 @@ object Prefs {
     private fun p(c: Context) = c.getSharedPreferences(NAME, Context.MODE_PRIVATE)
     private fun posPref(c: Context) = c.getSharedPreferences(PLAYBACK_POS_PREF, Context.MODE_PRIVATE)
 
+    private fun isXOrTwitterHost(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
+        return host == "x.com" || host.endsWith(".x.com") ||
+            host == "twitter.com" || host.endsWith(".twitter.com")
+    }
+
     fun xGraphqlQueryId(context: Context): String =
         p(context).getString(K_X_GRAPHQL_QUERY_ID, DEFAULT_X_GRAPHQL_QUERY_ID)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_X_GRAPHQL_QUERY_ID
@@ -49,7 +57,7 @@ object Prefs {
      */
     fun captureXGraphqlQueryId(context: Context, url: String?): Boolean {
         if (url.isNullOrBlank()) return false
-        if (!url.contains("x.com") && !url.contains("twitter.com")) return false
+        if (!isXOrTwitterHost(url)) return false
         val qid = X_GRAPHQL_RE.find(url)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return false
         if (qid == xGraphqlQueryId(context)) return false
         p(context).edit().putString(K_X_GRAPHQL_QUERY_ID, qid).apply()

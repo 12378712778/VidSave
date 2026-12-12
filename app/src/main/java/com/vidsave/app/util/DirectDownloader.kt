@@ -5,7 +5,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -71,69 +74,93 @@ object DirectDownloader {
         return if (filled == maxLen) buf else buf.copyOf(filled)
     }
 
-    private fun probeMetaInternal(url: String, referer: String?, cookie: String?): ProbeResult {
+    private suspend fun probeMetaInternal(url: String, referer: String?, cookie: String?): ProbeResult {
+        currentCoroutineContext().ensureActive()
         val probeClient = NetClient.withTimeouts(8_000L, 8_000L)
         val headMeta = try {
             val req = NetClient.browserRequest(url, referer = referer, cookie = cookie)
                 .head()
                 .build()
-            probeClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    null
-                } else {
-                    val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                    val ar = (resp.header("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
-                    val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
-                    Meta(total, ar, ctype)
-                }
+            val response = NetClient.executeCancellable(req, probeClient)
+            val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                runCatching { response.close() }
             }
+            try {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        null
+                    } else {
+                        val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                        val ar = (resp.header("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
+                        val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
+                        Meta(total, ar, ctype)
+                    }
+                }
+            } finally {
+                cancelClose.dispose()
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
             null
         }
         if (headMeta != null) return ProbeResult.Ok(headMeta)
 
+        currentCoroutineContext().ensureActive()
         // HEAD 失败或返回 403/405 时，兜底发 GET Range: bytes=0-0 解析 Content-Range 总长以解锁多路并发
         return try {
             val rangeReq = NetClient.browserRequest(url, referer = referer, cookie = cookie)
                 .header("Range", "bytes=0-0")
                 .build()
-            probeClient.newCall(rangeReq).execute().use { resp ->
-                if (!resp.isSuccessful) return ProbeResult.None
-                val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
-                if (resp.code == 206) {
-                    val total = parseContentRangeTotal(resp.header("Content-Range"))
-                    if (total > 0L) {
-                        return ProbeResult.Ok(Meta(total, true, ctype))
-                    }
-                    return ProbeResult.None
-                }
-                // 服务端忽略 Range 返回 200：顺手校验前 64 字节，命中播放列表或拦截页直接早停
-                val body = resp.body
-                if (body != null) {
-                    val head = body.byteStream().use { readHeadBytes(it, 64) }
-                    if (head.isNotEmpty()) {
-                        val ascii = String(head, Charsets.ISO_8859_1)
-                        if (ascii.startsWith("#EXTM3U")) return ProbeResult.RedirectToHls
-                        if (isTextual(head)) {
-                            return ProbeResult.BadHeader(
-                                "拿到的不是视频而是网页（已拦截）：${ascii.replace(Regex("\\s+"), " ").take(90)}"
-                            )
-                        }
-                        if (!looksLikeMedia(head)) {
-                            return ProbeResult.BadHeader("文件头不认识（${hexOf(head, 12)}），按失败处理")
-                        }
-                    }
-                }
-                val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                val ar = (resp.header("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
-                ProbeResult.Ok(Meta(total, ar, ctype))
+            val response = NetClient.executeCancellable(rangeReq, probeClient)
+            val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                runCatching { response.close() }
             }
+            try {
+                response.use { resp ->
+                    if (!resp.isSuccessful) return ProbeResult.None
+                    val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
+                    if (resp.code == 206) {
+                        val total = parseContentRangeTotal(resp.header("Content-Range"))
+                        if (total > 0L) {
+                            return ProbeResult.Ok(Meta(total, true, ctype))
+                        }
+                        return ProbeResult.None
+                    }
+                    // 服务端忽略 Range 返回 200：顺手校验前 64 字节，命中播放列表或拦截页直接早停
+                    val body = resp.body
+                    if (body != null) {
+                        val head = body.byteStream().use { readHeadBytes(it, 64) }
+                        if (head.isNotEmpty()) {
+                            val ascii = String(head, Charsets.ISO_8859_1)
+                            if (ascii.startsWith("#EXTM3U")) return ProbeResult.RedirectToHls
+                            if (isTextual(head)) {
+                                return ProbeResult.BadHeader(
+                                    "拿到的不是视频而是网页（已拦截）：${ascii.replace(Regex("\\s+"), " ").take(90)}"
+                                )
+                            }
+                            if (!looksLikeMedia(head)) {
+                                return ProbeResult.BadHeader("文件头不认识（${hexOf(head, 12)}），按失败处理")
+                            }
+                        }
+                    }
+                    val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    val ar = (resp.header("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
+                    ProbeResult.Ok(Meta(total, ar, ctype))
+                }
+            } finally {
+                cancelClose.dispose()
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
             ProbeResult.None
         }
     }
 
-    fun probeMeta(url: String, referer: String?, cookie: String?): Meta? =
+    suspend fun probeMeta(url: String, referer: String?, cookie: String?): Meta? =
         (probeMetaInternal(url, referer, cookie) as? ProbeResult.Ok)?.meta
 
     suspend fun download(
@@ -187,8 +214,15 @@ object DirectDownloader {
                     onLog(parRes.reason)
                     return Result.Failed(parRes.reason)
                 }
+                is ParallelOutcome.RetryFallback -> {
+                    if (parRes.rangeUnsupported) {
+                        cleanupPart(out)
+                    }
+                    runCatching { out.delete() }
+                    onLog("并发分片未通过，自动回落单连接直链下载…")
+                }
                 else -> {
-                    // 保留 .part / .meta 以便下一次续传；当前回落单连接前先删空成品
+                    cleanupPart(out)
                     runCatching { out.delete() }
                     onLog("并发分片未通过，自动回落单连接直链下载…")
                 }
@@ -222,7 +256,9 @@ object DirectDownloader {
 
     private fun cleanupPart(out: File) {
         runCatching { partFileOf(out).delete() }
-        runCatching { metaFileOf(out).delete() }
+        val meta = metaFileOf(out)
+        runCatching { meta.delete() }
+        runCatching { File(meta.parentFile, "${meta.name}.tmp").delete() }
     }
 
     private fun loadResumeOffsets(metaFile: File, partFile: File, total: Long, chunkCount: Int): LongArray? {
@@ -250,7 +286,16 @@ object DirectDownloader {
                 if (i > 0) sb.append(';')
                 sb.append(positions.get(i))
             }
-            metaFile.writeText(sb.toString(), Charsets.UTF_8)
+            val content = sb.toString()
+            val tmp = File(metaFile.parentFile, "${metaFile.name}.tmp")
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(metaFile)) {
+                runCatching { metaFile.delete() }
+                if (!tmp.renameTo(metaFile)) {
+                    metaFile.writeText(content, Charsets.UTF_8)
+                    runCatching { tmp.delete() }
+                }
+            }
         }
     }
 
@@ -258,7 +303,7 @@ object DirectDownloader {
         object Ok : ParallelOutcome()
         object RedirectToHls : ParallelOutcome()
         data class BadHeader(val reason: String) : ParallelOutcome()
-        object RetryFallback : ParallelOutcome()
+        data class RetryFallback(val rangeUnsupported: Boolean = false) : ParallelOutcome()
     }
 
     private suspend fun downloadParallel(
@@ -272,7 +317,7 @@ object DirectDownloader {
         workers: Int,
         onLog: (String) -> Unit,
         onProgress: (Float, Long, String?) -> Unit
-    ): ParallelOutcome = coroutineScope {
+    ): ParallelOutcome {
         val partFile = partFileOf(out)
         val metaFile = metaFileOf(out)
 
@@ -299,19 +344,23 @@ object DirectDownloader {
         val lastEmitMs = AtomicLong(0L)
         val headerChecked = AtomicBoolean(positions.get(0) > 0L)
         val headerBadReason = AtomicReference<String?>(null)
+        val rangeUnsupported = AtomicBoolean(false)
         val aborted = AtomicBoolean(false)
         val nextChunk = AtomicInteger(0)
         val metaLock = Any()
         val httpClient = NetClient.withTimeouts(20_000L, 30_000L)
 
-        RandomAccessFile(partFile, "rw").use { raf ->
+        val outcome = RandomAccessFile(partFile, "rw").use { raf ->
             if (raf.length() != total) raf.setLength(total)
             val channel = raf.channel
-            val jobs = (0 until workers).map {
+            val allOk = try {
+                coroutineScope {
+                    val jobs = (0 until workers).map {
                 async(Dispatchers.IO) {
                     // 每路复用 256KB 写聚合缓冲：把高频小包 TCP 读聚合后一次性 pwrite64 落盘，系统调用减少 16x~32x
                     val stageBuf = ByteArray(WORKER_WRITE_STAGE_BYTES)
                     while (!aborted.get() && headerBadReason.get() == null) {
+                        currentCoroutineContext().ensureActive()
                         val idx = nextChunk.getAndIncrement()
                         if (idx >= chunkCount) break
 
@@ -323,12 +372,24 @@ object DirectDownloader {
                         while (pos <= end && consecutiveFails < RETRY_DELAYS_MS.size &&
                             !aborted.get() && headerBadReason.get() == null
                         ) {
+                            currentCoroutineContext().ensureActive()
                             val beforeAttemptPos = pos
                             val ok = try {
                                 val req = NetClient.browserRequest(url, referer = referer, cookie = cookie)
                                     .header("Range", "bytes=$pos-$end")
                                     .build()
-                                httpClient.newCall(req).execute().use { resp ->
+                                val response = NetClient.executeCancellable(req, httpClient)
+                                val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                                    runCatching { response.close() }
+                                }
+                                try {
+                                response.use { resp ->
+                                    if (resp.code == 200) {
+                                        // 服务端忽略 Range 返回 200：立即中止并发并回落单连接，不再空耗 18 秒重试
+                                        rangeUnsupported.set(true)
+                                        aborted.set(true)
+                                        return@use false
+                                    }
                                     if (resp.code != 206) return@use false
                                     val ins = resp.body?.byteStream() ?: return@use false
                                     var firstChunk = (idx == 0 && pos == 0L)
@@ -349,6 +410,7 @@ object DirectDownloader {
 
                                     try {
                                         while (pos <= end && !aborted.get() && headerBadReason.get() == null) {
+                                            currentCoroutineContext().ensureActive()
                                             val space = stageBuf.size - staged
                                             val want = minOf(space.toLong(), end - pos + 1).toInt()
                                             val n = ins.read(stageBuf, staged, want)
@@ -419,17 +481,29 @@ object DirectDownloader {
                                             }
                                         }
                                     } finally {
-                                        flushStage()
+                                        if (headerBadReason.get() == null && !rangeUnsupported.get()) {
+                                            runCatching { flushStage() }
+                                        }
                                         pos = writePos
+                                        if (!rangeUnsupported.get() && headerBadReason.get() == null && pos > beforeAttemptPos) {
+                                            synchronized(metaLock) {
+                                                saveResumeOffsets(metaFile, total, chunkCount, positions)
+                                            }
+                                        }
                                     }
                                     pos > end
+                                }
+                                } finally {
+                                    cancelClose.dispose()
                                 }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Throwable) {
+                                currentCoroutineContext().ensureActive()
                                 false
                             }
                             if (ok) break
+                            if (rangeUnsupported.get()) break
                             synchronized(metaLock) { saveResumeOffsets(metaFile, total, chunkCount, positions) }
                             if (headerBadReason.get() != null) break
 
@@ -455,29 +529,43 @@ object DirectDownloader {
                 }
             }
 
-            val allOk = jobs.awaitAll().all { it }
+                    jobs.awaitAll().all { it }
+                }
+            } catch (e: CancellationException) {
+                if (!rangeUnsupported.get() && headerBadReason.get() == null) {
+                    synchronized(metaLock) {
+                        saveResumeOffsets(metaFile, total, chunkCount, positions)
+                    }
+                }
+                throw e
+            }
             val bad = headerBadReason.get()
             if (bad == "M3U8") return@use ParallelOutcome.RedirectToHls
             if (bad != null) return@use ParallelOutcome.BadHeader(bad)
             if (allOk && headerChecked.get() && doneBytes.get() >= total) {
                 ParallelOutcome.Ok
             } else {
-                synchronized(metaLock) { saveResumeOffsets(metaFile, total, chunkCount, positions) }
-                ParallelOutcome.RetryFallback
-            }
-        }.let { outcome ->
-            if (outcome is ParallelOutcome.Ok) {
-                if (out.exists()) runCatching { out.delete() }
-                val renamed = partFile.renameTo(out)
-                if (renamed) {
-                    runCatching { metaFile.delete() }
-                    ParallelOutcome.Ok
-                } else {
-                    ParallelOutcome.RetryFallback
+                val unsupported = rangeUnsupported.get()
+                if (!unsupported) {
+                    synchronized(metaLock) { saveResumeOffsets(metaFile, total, chunkCount, positions) }
                 }
-            } else {
-                outcome
+                ParallelOutcome.RetryFallback(rangeUnsupported = unsupported)
             }
+        }
+        return if (outcome is ParallelOutcome.Ok) {
+            if (out.exists()) runCatching { out.delete() }
+            val renamed = partFile.renameTo(out)
+            if (renamed) {
+                runCatching { metaFile.delete() }
+                ParallelOutcome.Ok
+            } else {
+                ParallelOutcome.RetryFallback()
+            }
+        } else {
+            if (outcome is ParallelOutcome.RetryFallback && outcome.rangeUnsupported) {
+                cleanupPart(out)
+            }
+            outcome
         }
     }
 
@@ -490,6 +578,15 @@ object DirectDownloader {
         onLog: (String) -> Unit,
         onProgress: (Float, Long, String?) -> Unit
     ): Result {
+        // 保险清理：若存在并发分片残留的 .part.meta，一并清理对应的预分配 .part，不影响单连接自身续传逻辑
+        outDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith("$baseName.") && f.name.endsWith(".part.meta")) {
+                val partName = f.name.removeSuffix(".meta")
+                runCatching { File(outDir, partName).delete() }
+                runCatching { f.delete() }
+                runCatching { File(outDir, "${f.name}.tmp").delete() }
+            }
+        }
         val httpClient = NetClient.withTimeouts(20_000L, 30_000L)
         var outFile: File? = null
         var done = 0L
@@ -499,11 +596,17 @@ object DirectDownloader {
 
         var consecutiveFails = 0
         while (consecutiveFails < RETRY_DELAYS_MS.size) {
+            currentCoroutineContext().ensureActive()
             val beforeAttemptDone = done
             try {
                 val reqBuilder = NetClient.browserRequest(url, referer = referer, cookie = cookie)
                 if (done > 0L) reqBuilder.header("Range", "bytes=$done-")
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val response = NetClient.executeCancellable(reqBuilder.build(), httpClient)
+                val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                    runCatching { response.close() }
+                }
+                try {
+                response.use { resp ->
                     if (!resp.isSuccessful) {
                         val msg = "直链返回 HTTP ${resp.code}（可能被防盗链挡了）"
                         onLog(msg)
@@ -536,10 +639,12 @@ object DirectDownloader {
                     body.byteStream().use { ins ->
                         BufferedOutputStream(FileOutputStream(outFile!!, append), 256 * 1024).use { fos ->
                             while (true) {
+                                currentCoroutineContext().ensureActive()
                                 val n = if (first) {
                                     first = false
                                     var filled = 0
                                     while (filled < 64) {
+                                        currentCoroutineContext().ensureActive()
                                         val r = ins.read(buf, filled, buf.size - filled)
                                         if (r <= 0) break
                                         filled += r
@@ -618,8 +723,12 @@ object DirectDownloader {
                     onLog("直链下完（${humanSize(f.length())}）")
                     return Result.Success(f)
                 }
+                } finally {
+                    cancelClose.dispose()
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                currentCoroutineContext().ensureActive()
                 NetClient.evictIdleConnections()
                 if (done > beforeAttemptDone) {
                     consecutiveFails = 0

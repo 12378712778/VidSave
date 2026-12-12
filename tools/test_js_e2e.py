@@ -75,7 +75,7 @@ def load_scripts():
     extractor = read_src(WEBVIEW_EXTRACTOR)
 
     return {
-        "pull": triple_after(puller, "private fun pullJs(urls: List<String>): String"),
+        "pull": triple_after(puller, "private fun pullJs(urls: List<String>, nonce: String): String"),
         "gate": const_js(extractor, "GATE_JS"),
         "hook": const_js(extractor, "HOOK_JS"),
         "scan": const_js(extractor, "SCAN_JS"),
@@ -87,12 +87,23 @@ def js_quote(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+TEST_NONCE = "e2e_test_nonce_0123456789abcdef"
+
+
 def fill_list(js: str, urls: list[str]) -> str:
     """把源码里的 Kotlin 插值占位 `[$arr]` 换成真实 URL 数组。"""
     arr = "[" + ",".join(js_quote(u) for u in urls) + "]"
     if "[$arr]" not in js:
         raise RuntimeError("JS 里没有找到 Kotlin 插值占位 [$arr]")
     return js.replace("[$arr]", arr)
+
+
+def fill_pull(js: str, urls: list[str], nonce: str = TEST_NONCE) -> str:
+    """把源码里的 Kotlin 插值占位 `[$arr]` 与 `"$nonce"` 换成真实 URL 数组与测试 nonce。"""
+    out = fill_list(js, urls)
+    if '"$nonce"' not in out:
+        raise RuntimeError('pullJs 里没有找到 Kotlin 插值占位 "$nonce"')
+    return out.replace('"$nonce"', js_quote(nonce))
 
 
 # --------------------------------------------------------------------------- 真实 MPEG-TS 母本
@@ -225,19 +236,31 @@ class BaseMock:
 
 BRIDGE_JS = r"""
 (function(){
+  var EXPECTED_NONCE = "__TEST_NONCE__";
   var state = {
-    starts: [], segs: [], logs: [], errors: null,
+    starts: [], segs: [], logs: [], errors: null, nonceRejects: [],
     doneCount: null, chunks: [], expect: null, count: 0, startInfo: null,
     gatePassed: false
   };
   window.__vs = state;
+  function checkNonce(method, nonce){
+    if (typeof nonce !== 'string' || nonce !== EXPECTED_NONCE) {
+      state.nonceRejects.push({method: method, got: nonce});
+      if (state.errors === null) {
+        state.errors = 'nonce 校验失败(' + method + ')：期望 ' + EXPECTED_NONCE + ' 实际 ' + String(nonce);
+      }
+      return false;
+    }
+    return true;
+  }
   function b64ToBytes(s){
     var bin = atob(s), out = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
   window.VS = {
-    start: function(j){
+    start: function(j, nonce){
+      if (!checkNonce('start', nonce)) return;
       var o = JSON.parse(j);
       state.starts.push(o);
       state.startInfo = o;
@@ -245,26 +268,43 @@ BRIDGE_JS = r"""
       state.expect = 0;
       if (o.init) state.chunks.push(b64ToBytes(o.init));
     },
-    seg: function(index, b64, seq, status){
+    seg: function(index, b64, seq, status, nonce){
+      if (!checkNonce('seg', nonce)) return;
+      var isSliding = !!(state.startInfo && state.startInfo.endlist === false);
       if (state.expect !== null && seq !== state.expect) {
-        state.errors = '分片序号不连续：期望 ' + state.expect + ' 实际 ' + seq;
-        throw new Error(state.errors);
+        if (isSliding && seq > state.expect) {
+          state.logs.push('滑动窗口跳过丢失分片：期望 ' + state.expect + ' 实际 ' + seq);
+        } else {
+          state.errors = '分片序号不连续：期望 ' + state.expect + ' 实际 ' + seq;
+          throw new Error(state.errors);
+        }
       }
       state.expect = seq + 1;
       var bytes = b64ToBytes(b64);
       state.segs.push({index: index, seq: seq, status: status, size: bytes.length});
       state.chunks.push(bytes);
     },
-    log: function(m){ state.logs.push(String(m)); },
-    total: function(n){ if (n > state.count) state.count = n; },
-    done: function(n){
+    log: function(m, nonce){
+      if (!checkNonce('log', nonce)) return;
+      state.logs.push(String(m));
+    },
+    total: function(n, nonce){
+      if (!checkNonce('total', nonce)) return;
+      if (n > state.count) state.count = n;
+    },
+    done: function(n, nonce){
+      if (!checkNonce('done', nonce)) return;
       state.doneCount = n;
       state.doneAt = state.logs.slice();
     },
-    fail: function(m){ state.errors = String(m); state.failedAt = state.logs.slice(); }
+    fail: function(m, nonce){
+      if (!checkNonce('fail', nonce)) return;
+      state.errors = String(m);
+      state.failedAt = state.logs.slice();
+    }
   };
 })();
-"""
+""".replace("__TEST_NONCE__", TEST_NONCE)
 
 
 def bytes_from_state(page) -> bytes:
@@ -290,7 +330,7 @@ def scenario_1(page, cdn, ts: bytes, parts: list[bytes], scripts):
     page.goto(cdn.page_origin + "/page/1", wait_until="load")
     page.evaluate(BRIDGE_JS)
 
-    js = fill_list(scripts["pull"], [f"{cdn.origin}/hls/s1/master.m3u8"])
+    js = fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s1/master.m3u8"])
     page.evaluate(js)
     wait_settled(page)
 
@@ -315,7 +355,7 @@ def scenario_2(page, cdn, scripts):
     print("\n[场景 2] METHOD=NONE + AES-128 + EXT-X-MAP")
     page.goto(cdn.page_origin + "/page/2", wait_until="load")
     page.evaluate(BRIDGE_JS)
-    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s2/index.m3u8"]))
+    page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s2/index.m3u8"]))
     wait_settled(page)
 
     err = page.evaluate("() => window.__vs.errors")
@@ -358,7 +398,7 @@ def scenario_3(page, cdn, ts, scripts):
     cdn.s3_round = 0
     page.goto(cdn.page_origin + "/page/3", wait_until="load")
     page.evaluate(BRIDGE_JS)
-    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s3/index.m3u8"]))
+    page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s3/index.m3u8"]))
     wait_settled(page, timeout=120_000)
 
     err = page.evaluate("() => window.__vs.errors")
@@ -386,17 +426,21 @@ def scenario_3(page, cdn, ts, scripts):
 
 
 def scenario_4a(page, cdn, scripts):
-    """滑动窗口里序号跳段 → 必须报「分片序号不连续」。"""
-    print("\n[场景 4a] 序号跳段必须失败")
+    """滑动窗口里序号前向跳段 → 跳号续录不删片，完成全部可抓分片。"""
+    print("\n[场景 4a] 滑动窗口序号前向跳段续录")
     cdn.s4a_round = 0
     page.goto(cdn.page_origin + "/page/4a", wait_until="load")
     page.evaluate(BRIDGE_JS)
-    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s4a/index.m3u8"]))
+    page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s4a/index.m3u8"]))
     wait_settled(page, timeout=120_000)
 
-    err = page.evaluate("() => window.__vs.errors") or ""
-    check("分片序号不连续" in err, "场景4a 序号跳段被抓住", err)
-    check("期望 2" in err and "实际 10" in err, "场景4a 报错里写清期望/实际", err)
+    st = page.evaluate("() => window.__vs")
+    err = st.get("errors") or ""
+    seqs = [s["seq"] for s in st.get("segs", [])]
+    logs = "\n".join(st.get("logs", []))
+    check(err == "", "场景4a 滑动窗口前向跳号不报错", err)
+    check(seqs == [0, 1, 10, 11], "场景4a 跳号续录抓齐 [0, 1, 10, 11]", str(seqs))
+    check("期望 2" in logs and "实际 10" in logs, "场景4a 日志记录跳号期望/实际", logs)
 
 
 def scenario_4b(page, cdn, scripts):
@@ -404,7 +448,7 @@ def scenario_4b(page, cdn, scripts):
     print("\n[场景 4b] 401 未授权必须失败")
     page.goto(cdn.page_origin + "/page/4b", wait_until="load")
     page.evaluate(BRIDGE_JS)
-    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s4b/index.m3u8"]))
+    page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s4b/index.m3u8"]))
     wait_settled(page, timeout=120_000)
 
     err = page.evaluate("() => window.__vs.errors") or ""
@@ -417,7 +461,7 @@ def scenario_4c(page, cdn, scripts):
     print("\n[场景 4c] 非 #EXTM3U 拦截页必须失败")
     page.goto(cdn.page_origin + "/page/4c", wait_until="load")
     page.evaluate(BRIDGE_JS)
-    page.evaluate(fill_list(scripts["pull"], [f"{cdn.origin}/hls/s4c/index.m3u8"]))
+    page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s4c/index.m3u8"]))
     wait_settled(page, timeout=60_000)
 
     err = page.evaluate("() => window.__vs.errors") or ""
@@ -632,7 +676,7 @@ class Cdn(BaseMock):
                          "#EXTINF:4.0,", "seg0.ts", "#EXTINF:4.0,", "seg1.ts"]
             else:
                 lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:10",
-                         "#EXTINF:4.0,", "seg10.ts", "#EXTINF:4.0,", "seg11.ts"]
+                         "#EXTINF:4.0,", "seg10.ts", "#EXTINF:4.0,", "seg11.ts", "#EXT-X-ENDLIST"]
             self.serve_media(handler, path, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
             return
         if path.startswith("/hls/s4a/seg") and path.endswith(".ts"):

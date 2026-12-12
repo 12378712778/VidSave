@@ -1,5 +1,6 @@
 package com.vidsave.app.util
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -13,10 +14,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.URI
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * 全局共享的 OkHttp 4.12 网络基座（HTTP/2 多路复用 + 连接池复用 + TTL DNS 缓存 + 自动 GZIP）。
@@ -25,7 +28,7 @@ import kotlin.coroutines.resume
  * - 单次 TLS 握手可被 4~12 路并发 Range 分片、X/TG 接口和翻页请求复用；
  * - Dispatcher 放开 maxRequests = 128 / maxRequestsPerHost = 32，避免多任务并发互相排队；
  * - 5 分钟 TTL 内存 DNS 缓存，显著压低多路分片与弱网代理下的重复域名解析耗时；
- * - 衍生超时客户端实例按超时组合缓存复用，共享连接池、Dispatcher 与 DNS 缓存。
+ * - 衍生超时客户端实例按超时组合有界 LRU 缓存复用，共享连接池、Dispatcher 与 DNS 缓存。
  */
 object NetClient {
 
@@ -35,6 +38,7 @@ object NetClient {
 
     private const val DNS_TTL_MS = 5L * 60_000L
     private const val MAX_DNS_ENTRIES = 256
+    private const val MAX_TIMEOUT_CLIENTS = 16
 
     /** 带 TTL 的内存 DNS 缓存（解析失败不缓存，超时自动回退系统 DNS） */
     internal class CachingDns(
@@ -109,21 +113,58 @@ object NetClient {
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
             .retryOnConnectionFailure(true)
             .build()
     }
 
-    private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
+    private val timeoutClients = object : LinkedHashMap<Long, OkHttpClient>(MAX_TIMEOUT_CLIENTS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, OkHttpClient>?): Boolean =
+            size > MAX_TIMEOUT_CLIENTS
+    }
 
     fun withTimeouts(connectMs: Long, readMs: Long): OkHttpClient {
         val key = (connectMs shl 32) xor (readMs and 0xFFFF_FFFFL)
-        return timeoutClients.computeIfAbsent(key) {
-            client.newBuilder()
+        synchronized(timeoutClients) {
+            timeoutClients[key]?.let { return it }
+            val created = client.newBuilder()
                 .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
                 .readTimeout(readMs, TimeUnit.MILLISECONDS)
                 .build()
+            timeoutClients[key] = created
+            return created
         }
+    }
+
+    /**
+     * 协程可取消的 OkHttp 异步执行：协程取消时立即调用 [Call.cancel]，实现秒级中断。
+     * 调用方负责关闭返回的 [Response]（例如 `resp.use { ... }`）。
+     */
+    suspend fun executeCancellable(
+        req: Request,
+        customClient: OkHttpClient = client
+    ): Response = suspendCancellableCoroutine { cont ->
+        val call = customClient.newCall(req)
+        cont.invokeOnCancellation {
+            runCatching { call.cancel() }
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (!cont.isActive) {
+                    runCatching { response.close() }
+                    return
+                }
+                cont.resume(response) { _, res, _ ->
+                    runCatching { res.close() }
+                }
+            }
+        })
     }
 
     /** 清空内存 DNS 缓存（例如切换网络或代理后强制重新解析） */
@@ -218,6 +259,8 @@ object NetClient {
                 }
                 TextResponse(resp.code, baos.toString(Charsets.UTF_8.name()))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
@@ -268,6 +311,8 @@ object NetClient {
                 }
                 if (total <= 0) null else String(buf, 0, total, Charsets.ISO_8859_1)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
@@ -285,6 +330,8 @@ object NetClient {
             browserRequest(url, referer = referer, cookie = cookie, accept = "*/*")
                 .header("Range", "bytes=0-4095")
                 .build()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             return null
         }

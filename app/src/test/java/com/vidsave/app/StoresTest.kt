@@ -107,18 +107,24 @@ class StoresTest {
         val item = VaultStore.register(context, id, file, "测试视频.mp4")
         assertEquals("测试视频.mp4", item.name)
         assertEquals("mp4", item.ext)
-        assertFalse(item.encrypted)
         assertEquals("video/mp4", item.mime)
 
-        val path = VaultStore.playablePath(context, item)
-        assertNotNull("真实 ftyp 头应该能播", path)
-        assertEquals(file.absolutePath, path)
+        val storedFile = VaultStore.dataFile(context, item)
+        assertTrue("入库后数据文件应存在", storedFile.isFile && storedFile.length() > 0L)
+        if (item.encrypted) {
+            assertNull("VSE 加密文件不应暴露明文 playablePath", VaultStore.playablePath(context, item))
+        } else {
+            val path = VaultStore.playablePath(context, item)
+            assertNotNull("真实 ftyp 头应该能播", path)
+            assertEquals(storedFile.absolutePath, path)
+        }
 
         assertEquals(1, VaultStore.all(context).size)
         assertEquals(item.sizeBytes, VaultStore.all(context).first().sizeBytes)
 
         assertTrue(VaultStore.delete(context, item))
         assertTrue(VaultStore.all(context).isEmpty())
+        assertFalse(storedFile.exists())
         assertFalse(file.exists())
     }
 
@@ -192,7 +198,14 @@ class StoresTest {
         assertNotNull(item)
         assertEquals("导入的.mp4", item!!.name)
         assertFalse("搬进私密空间后源文件应消失", src.exists())
-        assertNotNull(VaultStore.playablePath(context, item))
+
+        val stored = VaultStore.dataFile(context, item)
+        assertTrue("搬进私密空间后目标文件应存在", stored.isFile && stored.length() > 0L)
+        if (item.encrypted) {
+            assertNull("VSE 加密入库后不应暴露明文 playablePath", VaultStore.playablePath(context, item))
+        } else {
+            assertNotNull(VaultStore.playablePath(context, item))
+        }
     }
 
     // ---------------------------------------------------------------- CookieStore
@@ -405,9 +418,9 @@ class StoresTest {
 
         val removed = VaultStore.deleteMany(context, setOf(i1.id, i2.id))
         assertEquals(2, removed)
-        assertFalse(f1.exists())
-        assertFalse(f2.exists())
-        assertTrue(f3.exists())
+        assertFalse(VaultStore.dataFile(context, i1).exists())
+        assertFalse(VaultStore.dataFile(context, i2).exists())
+        assertTrue(VaultStore.dataFile(context, i3).exists())
         assertEquals(listOf(i3.id), VaultStore.all(context).map { it.id })
         assertEquals(0L, Prefs.playbackPositionMs(context, i1.id))
         assertEquals(0L, Prefs.playbackPositionMs(context, i2.id))

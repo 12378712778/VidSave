@@ -6,6 +6,8 @@ import com.vidsave.app.util.MediaExport
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -23,19 +25,47 @@ class YtDlpRunner(private val context: Context) {
 
     data class Outcome(val file: File?, val lastError: String)
 
+    private val procLock = Any()
     /** 正在跑的 yt-dlp 进程 id；Service 取消/暂停时按 id 精准 kill */
     private val activeProcs: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** 已发出取消信号的进程 tombstone，消除 run() 与 kill() 之间的 TOCTOU 竞态 */
+    private val cancelledProcs = HashSet<String>()
 
-    fun activeProcIds(): List<String> = activeProcs.toList()
+    fun activeProcIds(): List<String> = synchronized(procLock) { activeProcs.toList() }
 
     fun kill(procId: String) {
+        synchronized(procLock) {
+            cancelledProcs.add(procId)
+            activeProcs.remove(procId)
+        }
         runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
-        activeProcs.remove(procId)
     }
 
+    /** 恢复任务或任务协程完全退场后清理残留 tombstone，防止 pause→resume 误杀及集合泄漏 */
+    fun clearCancelled(procId: String) {
+        synchronized(procLock) {
+            cancelledProcs.remove(procId)
+        }
+    }
+
+    internal fun isCancelled(procId: String): Boolean =
+        synchronized(procLock) { cancelledProcs.contains(procId) }
+
+    /** 一键杀掉所有活跃 yt-dlp 进程（例如 DownloadService.onDestroy() 时调用） */
     fun killAll() {
-        activeProcs.forEach { pid -> runCatching { YoutubeDL.getInstance().destroyProcessById(pid) } }
-        activeProcs.clear()
+        val snapshot = synchronized(procLock) {
+            val list = activeProcs.toList()
+            cancelledProcs.addAll(list)
+            activeProcs.clear()
+            list
+        }
+        snapshot.forEach { pid -> runCatching { YoutubeDL.getInstance().destroyProcessById(pid) } }
+    }
+
+    private fun qualityHeightFilter(): String = when (runCatching { Prefs.qualityPref(context) }.getOrDefault(Prefs.QUALITY_BEST)) {
+        Prefs.QUALITY_720 -> "[height<=720]"
+        Prefs.QUALITY_480 -> "[height<=480]"
+        else -> ""
     }
 
     // ---------------------------------------------------------------- 请求构建
@@ -50,10 +80,21 @@ class YtDlpRunner(private val context: Context) {
     ): YoutubeDLRequest = YoutubeDLRequest(url).apply {
         addOption("-o", File(outDir, "$stem.%(ext)s").absolutePath)
 
+        val hFilter = qualityHeightFilter()
         if (preferBest) {
-            addOption("-f", "bv*+ba/b")
+            val fmt = if (hFilter.isNotEmpty()) {
+                "bv*$hFilter+ba/b$hFilter/bv*+ba/b"
+            } else {
+                "bv*+ba/b"
+            }
+            addOption("-f", fmt)
         } else {
-            addOption("-f", "bv*[protocol^=http]+ba[protocol^=http]/b[protocol^=http]/bv*+ba/b")
+            val fmt = if (hFilter.isNotEmpty()) {
+                "bv*$hFilter[protocol^=http]+ba[protocol^=http]/b$hFilter[protocol^=http]/bv*$hFilter+ba/bv*[protocol^=http]+ba[protocol^=http]/b[protocol^=http]/bv*+ba/b"
+            } else {
+                "bv*[protocol^=http]+ba[protocol^=http]/b[protocol^=http]/bv*+ba/b"
+            }
+            addOption("-f", fmt)
         }
 
         addOption("--no-mtime")
@@ -83,15 +124,22 @@ class YtDlpRunner(private val context: Context) {
         kind: String
     ): YoutubeDLRequest = YoutubeDLRequest(url).apply {
         val tag = if (kind == "v") "v" else "a"
+        val hFilter = qualityHeightFilter()
         addOption("-o", File(outDir, "$stem.$tag.%(ext)s").absolutePath)
-        addOption(
-            "-f",
-            if (kind == "v") {
-                "bv*[protocol^=http]/bv*/b[protocol^=http]/b"
+        val fmt = if (kind == "v") {
+            if (hFilter.isNotEmpty()) {
+                "bv*[vcodec^=avc1]$hFilter[protocol^=http]/bv*[vcodec^=avc1]$hFilter/" +
+                    "bv*$hFilter[protocol^=http]/bv*$hFilter/" +
+                    "b$hFilter[protocol^=http]/b$hFilter/" +
+                    "bv*[vcodec^=avc1]/bv*/b"
             } else {
-                "ba[protocol^=http]/ba/b"
+                "bv*[vcodec^=avc1][protocol^=http]/bv*[vcodec^=avc1]/" +
+                    "bv*[protocol^=http]/bv*/b[protocol^=http]/b"
             }
-        )
+        } else {
+            "ba[acodec^=mp4a][protocol^=http]/ba[acodec^=mp4a]/ba[protocol^=http]/ba/b"
+        }
+        addOption("-f", fmt)
         addOption("--no-mtime")
         addOption("--no-playlist")
         addOption("--no-warnings")
@@ -116,8 +164,14 @@ class YtDlpRunner(private val context: Context) {
         referer: String?,
         useCookies: Boolean
     ): YoutubeDLRequest = YoutubeDLRequest(url).apply {
+        val hFilter = qualityHeightFilter()
         addOption("-o", File(outDir, "$stem.%(ext)s").absolutePath)
-        addOption("-f", "b[protocol^=http]/b")
+        val fmt = if (hFilter.isNotEmpty()) {
+            "b$hFilter[protocol^=http]/b$hFilter/b[protocol^=http]/b"
+        } else {
+            "b[protocol^=http]/b"
+        }
+        addOption("-f", fmt)
         addOption("--no-mtime")
         addOption("--no-playlist")
         addOption("--no-warnings")
@@ -134,8 +188,17 @@ class YtDlpRunner(private val context: Context) {
     fun buildHlsRequest(found: WebViewExtractor.Found, outDir: File, base: String): YoutubeDLRequest =
         YoutubeDLRequest(found.url).apply {
             addOption("-o", File(outDir, "$base.%(ext)s").absolutePath)
-            addOption("-f", "b")
-            if (!FfmpegCheck.status(context).usable) {
+            val hFilter = qualityHeightFilter()
+            val ffmpegUsable = FfmpegCheck.status(context).usable
+            val fmt = if (ffmpegUsable) {
+                if (hFilter.isNotEmpty()) "bv*$hFilter+ba/b$hFilter/bv*+ba/b" else "bv*+ba/b"
+            } else {
+                if (hFilter.isNotEmpty()) "b$hFilter/b" else "b"
+            }
+            addOption("-f", fmt)
+            if (ffmpegUsable) {
+                addOption("--merge-output-format", "mp4")
+            } else {
                 addOption("--hls-prefer-native")
             }
             addOption("--no-mtime")
@@ -171,9 +234,23 @@ class YtDlpRunner(private val context: Context) {
         procId: String,
         onLine: (Float, Long, String?) -> Unit
     ): Run {
-        activeProcs.add(procId)
+        synchronized(procLock) {
+            if (cancelledProcs.contains(procId)) {
+                cancelledProcs.remove(procId)
+                throw kotlinx.coroutines.CancellationException("已取消")
+            }
+            activeProcs.add(procId)
+        }
         return try {
+            // 注册后再次复核 tombstone，防止 kill() 抢跑导致孤儿进程
+            val alreadyCancelled = synchronized(procLock) { cancelledProcs.contains(procId) }
+            if (alreadyCancelled) {
+                throw kotlinx.coroutines.CancellationException("已取消")
+            }
             val r = YoutubeDL.getInstance().execute(request, procId) { p, eta, line ->
+                if (synchronized(procLock) { cancelledProcs.contains(procId) }) {
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
+                }
                 onLine(p, eta, line)
             }
             Run(r.exitCode, "")
@@ -184,7 +261,10 @@ class YtDlpRunner(private val context: Context) {
         } catch (t: Throwable) {
             Run(1, t.message ?: t.javaClass.simpleName)
         } finally {
-            activeProcs.remove(procId)
+            synchronized(procLock) {
+                activeProcs.remove(procId)
+                cancelledProcs.remove(procId)
+            }
         }
     }
 
@@ -225,12 +305,14 @@ class YtDlpRunner(private val context: Context) {
         val ffmpeg = withTimeoutOrNull(12_000) {
             withContext(Dispatchers.IO) { FfmpegCheck.status(context) }
         } ?: FfmpegCheck.Status(false, FfmpegCheck.pageSize(), "探测超时（12s）")
+        currentCoroutineContext().ensureActive()
         if (!ffmpeg.usable) {
             log("ffmpeg 不可用（本机页大小 ${ffmpeg.pageSize}）：${ffmpeg.reason.take(170)}")
             log("这一单改走「画面/声音分开下 + 本机合并」，不需要 ffmpeg")
         }
 
         if (ffmpeg.usable) {
+            currentCoroutineContext().ensureActive()
             stage("yt-dlp 开始解析并下载")
             var run = run(buildRequest(url, outDir, stem, referer, useCookies, true), procId) { p, eta, line ->
                 onLine(p, eta, line)
@@ -238,12 +320,14 @@ class YtDlpRunner(private val context: Context) {
 
             // 最高画质那路是 HLS 分片，断流就换单文件重来 —— 宁可码率低点也要下完
             if (run.exitCode != 0 && needsMp4Fallback(lastError.ifBlank { run.error })) {
+                currentCoroutineContext().ensureActive()
                 log("最高画质走的是 HLS 分片，断流了。改用单文件 mp4 重试…")
                 if (vaultId != null) {
                     if (parallelWorkers <= 1) VaultStore.cleanPartials(context, keepVaultIds)
                 } else {
                     MediaExport.cleanWorkDir(outDir)
                 }
+                currentCoroutineContext().ensureActive()
                 run = run(buildRequest(url, outDir, stem, referer, useCookies, false), procId) { p, eta, line ->
                     onLine(p, eta, line)
                 }
@@ -258,12 +342,14 @@ class YtDlpRunner(private val context: Context) {
         }
 
         // ---- 没有 ffmpeg：画面/声音分开下 + MediaMuxer 合流
+        currentCoroutineContext().ensureActive()
         stage("下载画面流")
         val vRes = run(buildStreamRequest(url, outDir, stem, referer, useCookies, "v"), procId) { p, eta, line ->
             onLine(p, eta, line)
         }
         if (vRes.error.isNotBlank() && lastError.isBlank()) lastError = vRes.error
         log("画面流退出码 = ${vRes.exitCode}")
+        currentCoroutineContext().ensureActive()
 
         val vPart = freshFiles().filter { it.name.contains(".v.") }.maxByOrNull { it.length() }
 
@@ -271,12 +357,14 @@ class YtDlpRunner(private val context: Context) {
         val vHasAudio = vPart != null && Mp4Mux.hasAudio(vPart)
         var aPart: File? = null
         if (vPart != null && !vHasAudio) {
+            currentCoroutineContext().ensureActive()
             stage("下载声音流")
             val aRes = run(buildStreamRequest(url, outDir, stem, referer, useCookies, "a"), procId) { p, eta, line ->
                 onLine(p, eta, line)
             }
             if (aRes.error.isNotBlank() && lastError.isBlank()) lastError = aRes.error
             log("声音流退出码 = ${aRes.exitCode}")
+            currentCoroutineContext().ensureActive()
             aPart = freshFiles().filter { it.name.contains(".a.") }.maxByOrNull { it.length() }
         }
 
@@ -290,6 +378,7 @@ class YtDlpRunner(private val context: Context) {
             val dst = File(outDir, "$baseName.${vPart.extension}")
             if (vPart.renameTo(dst)) dst else vPart
         } else if (aPart != null) {
+            currentCoroutineContext().ensureActive()
             val dst = File(outDir, "$baseName.mp4")
             log("画面 ${humanSize(vPart.length())} + 声音 ${humanSize(aPart.length())}，本机合并中…")
             stage("本机合并中")
@@ -300,10 +389,12 @@ class YtDlpRunner(private val context: Context) {
                 runCatching { aPart.delete() }
                 dst
             } else {
+                currentCoroutineContext().ensureActive()
                 log("本机合并失败：${r.message}。退回带声音的单文件…")
                 runCatching { dst.delete() }
                 runCatching { vPart.delete() }
                 runCatching { aPart.delete() }
+                currentCoroutineContext().ensureActive()
                 run(buildSimpleRequest(url, outDir, stem, referer, useCookies), procId) { p, eta, line ->
                     onLine(p, eta, line)
                 }
@@ -319,7 +410,7 @@ class YtDlpRunner(private val context: Context) {
     }
 
     /** HLS：交给 yt-dlp 拼分片，没有 ffmpeg 时落 .ts，再由本机重封装成 mp4 */
-    fun downloadHls(
+    suspend fun downloadHls(
         found: WebViewExtractor.Found,
         outDir: File,
         base: String,
@@ -329,10 +420,12 @@ class YtDlpRunner(private val context: Context) {
         onLine: (Float, Long, String?) -> Unit,
         vaultId: String? = null
     ): File? {
+        currentCoroutineContext().ensureActive()
         log("走 HLS：交给 yt-dlp 拼分片…")
         val res = run(buildHlsRequest(found, outDir, base), procId) { p, eta, line ->
             onLine(p, eta, line)
         }
+        currentCoroutineContext().ensureActive()
         log("HLS 退出码 = ${res.exitCode}")
         if (res.exitCode != 0 && res.error.isNotBlank()) {
             log("HLS 报错：${extractErrorLine(res.error)}")
@@ -353,6 +446,7 @@ class YtDlpRunner(private val context: Context) {
             }
             log("退出码非 0，但产物有 ${humanSize(g.length())}，继续校验")
         }
+        currentCoroutineContext().ensureActive()
         return maybeRemuxTs(g, outDir, base, log)
     }
 

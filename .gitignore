@@ -28,7 +28,3 @@ Thumbs.db
 build/
 app/build/
 local.properties
-
-# 本地归档与历史备份（只留本机，不进仓库）
-归档/
-备份/

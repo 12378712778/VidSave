@@ -6,7 +6,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -47,6 +50,7 @@ object HlsDownloader {
     private const val MAX_ADAPTIVE_CONCURRENCY = 16
     private const val MAX_JSON_DEPTH = 2
     private const val FAKE_HEADER_SCAN_LIMIT = 64 * 1024
+    private const val MAX_INIT_MAP_BYTES = 8 * 1024 * 1024
     private val RETRY_DELAYS_MS = longArrayOf(
         800L, 1_500L, 3_000L, 5_000L, 6_000L, 8_000L, 10_000L, 10_000L, 12_000L, 15_000L
     )
@@ -65,6 +69,10 @@ object HlsDownloader {
     private val KEY_METHOD_RE = Regex("""METHOD=([^,]+)""")
     private val KEY_URI_RE = Regex("""URI="([^"]+)"""")
     private val KEY_IV_RE = Regex("""IV=0[xX]([0-9a-fA-F]+)""")
+    private val MAP_BYTERANGE_RE = Regex("""BYTERANGE="([^"]+)"""")
+    private val MEDIA_TYPE_RE = Regex("""TYPE=([^,\s]+)""")
+    private val MEDIA_GROUP_ID_RE = Regex("""GROUP-ID="([^"]+)"""")
+    private val STREAM_AUDIO_GROUP_RE = Regex("""AUDIO="([^"]+)"""")
     private val WHITESPACE_RE = Regex("""\s+""")
     private val JSON_M3U8_RE = Regex("""https?://[^"'\s<>\\]+?(?:\.m3u8|/hls/)[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
 
@@ -129,15 +137,26 @@ object HlsDownloader {
         val uri: String,
         val seq: Int,
         val key: KeyInfo?,
-        val discontinuityGroup: Int = 0
+        val discontinuityGroup: Int = 0,
+        val byteRangeLength: Long = -1L,
+        val byteRangeOffset: Long = -1L
     )
-    internal data class Variant(val uri: String, val bandwidth: Long, val height: Int = 0)
+    internal data class Variant(
+        val uri: String,
+        val bandwidth: Long,
+        val height: Int = 0,
+        val audioGroupId: String? = null
+    )
 
     private data class ParsedPlaylist(
         val baseUrl: String,
         val variants: List<Variant>,
         val segs: List<Seg>,
-        val initUri: String?
+        val initUri: String?,
+        val initByteRangeLength: Long = -1L,
+        val initByteRangeOffset: Long = -1L,
+        val separateAudioGroups: Set<String> = emptySet(),
+        val hasSeparateAudioTrack: Boolean = false
     )
 
     private data class FetchTextResult(
@@ -156,7 +175,8 @@ object HlsDownloader {
     private data class FetchBytesResult(
         val bytes: ByteArray? = null,
         val code: Int = -1,
-        val error: String? = null
+        val error: String? = null,
+        val fatal: Boolean = false
     ) {
         fun briefError(): String = when {
             code > 0 -> "HTTP $code"
@@ -171,7 +191,8 @@ object HlsDownloader {
         val bytesDelta: Long = 0L,
         val strippedDiff: Int = 0,
         val code: Int = -1,
-        val error: String? = null
+        val error: String? = null,
+        val fatal: Boolean = false
     ) {
         fun briefError(): String = when {
             code > 0 -> "HTTP $code"
@@ -306,6 +327,12 @@ object HlsDownloader {
         var parsed = parse(cleanFirst, firstUrl)
         if (parsed.variants.isNotEmpty()) {
             val chosen = pickVariant(parsed.variants, qualityPref)
+            val usesSeparateAudio = parsed.hasSeparateAudioTrack &&
+                (chosen.audioGroupId == null || chosen.audioGroupId in parsed.separateAudioGroups)
+            if (usesSeparateAudio) {
+                onLog("检测到音画分离 HLS（#EXT-X-MEDIA:TYPE=AUDIO 含独立音轨），交由 yt-dlp 混流…")
+                return@withContext null
+            }
             val resHint = if (chosen.height > 0) "${chosen.height}p / " else ""
             val prefLabel = when (qualityPref) {
                 Prefs.QUALITY_720 -> "720p 偏好"
@@ -351,7 +378,28 @@ object HlsDownloader {
         }
 
         val initBytes = parsed.initUri?.let { u ->
-            val initRes = fetchBytesRetry(u, referer, cookie)
+            val initRangeStart = if (parsed.initByteRangeLength > 0L) {
+                parsed.initByteRangeOffset.coerceAtLeast(0L)
+            } else {
+                -1L
+            }
+            val initRangeEnd = if (parsed.initByteRangeLength > 0L) {
+                initRangeStart + parsed.initByteRangeLength - 1L
+            } else {
+                null
+            }
+            if (parsed.initByteRangeLength > MAX_INIT_MAP_BYTES) {
+                onLog("直连 HLS 初始化段超过 8MB 上限（${humanSize(parsed.initByteRangeLength)}），切换备用通道…")
+                return@withContext null
+            }
+            val initRes = fetchBytesRetry(
+                url = u,
+                referer = referer,
+                cookie = cookie,
+                rangeStart = initRangeStart,
+                rangeEnd = initRangeEnd,
+                maxBytes = MAX_INIT_MAP_BYTES
+            )
             if (initRes.bytes == null) {
                 onLog("直连 HLS 拉取初始化段失败（${initRes.briefError()}），切换备用通道…")
                 return@withContext null
@@ -487,9 +535,11 @@ object HlsDownloader {
                         (0 until workerCount).map {
                             async {
                                 while (!aborted.get()) {
+                                    currentCoroutineContext().ensureActive()
                                     // 动态门控：当前活跃数超过动态上限时短暂让步
                                     var acquired = false
                                     while (!aborted.get()) {
+                                        currentCoroutineContext().ensureActive()
                                         val curActive = activeWorkers.get()
                                         if (curActive < dynamicLimit.get()) {
                                             if (activeWorkers.compareAndSet(curActive, curActive + 1)) {
@@ -609,6 +659,7 @@ object HlsDownloader {
                     }
                     val outCh = fos.channel
                     for (i in 0 until total) {
+                        currentCoroutineContext().ensureActive()
                         val f = segFile(i)
                         if (!f.isFile || f.length() <= 0L) {
                             throw IllegalStateException("分片 #$i 缺失")
@@ -619,6 +670,7 @@ object HlsDownloader {
                             var pos = 0L
                             var zeroReads = 0
                             while (pos < size) {
+                                currentCoroutineContext().ensureActive()
                                 val moved = inCh.transferTo(pos, size - pos, outCh)
                                 if (moved > 0L) {
                                     pos += moved
@@ -629,6 +681,7 @@ object HlsDownloader {
                                         inCh.position(pos)
                                         val copyBuf = ByteArray(128 * 1024)
                                         while (pos < size) {
+                                            currentCoroutineContext().ensureActive()
                                             val n = fis.read(copyBuf)
                                             if (n <= 0) break
                                             fos.write(copyBuf, 0, n)
@@ -647,6 +700,7 @@ object HlsDownloader {
                 }
             } catch (t: Throwable) {
                 runCatching { tsFile.delete() }
+                if (t is CancellationException) throw t
                 onLog("直连 HLS 合并分片异常（已保留断点分片）：${t.message ?: t.javaClass.simpleName}")
                 return@withLock null
             }
@@ -673,19 +727,6 @@ object HlsDownloader {
         }
     }
 
-    private fun probeSegmentLength(url: String, referer: String?, cookie: String?): Long {
-        return try {
-            val req = NetClient.browserRequest(url, referer = referer, cookie = cookie, accept = "*/*")
-                .head()
-                .build()
-            NetClient.withTimeouts(5_000L, 5_000L).newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) -1L else resp.header("Content-Length")?.toLongOrNull() ?: -1L
-            }
-        } catch (_: Throwable) {
-            -1L
-        }
-    }
-
     private suspend fun downloadSegToFileRetry(
         seg: Seg,
         target: File,
@@ -702,11 +743,12 @@ object HlsDownloader {
         val maxTotalAttempts = 25
 
         while (totalAttempts < maxTotalAttempts) {
+            currentCoroutineContext().ensureActive()
             totalAttempts++
             last = downloadSegToFileOnce(seg, target, referer, cookie, keyCache, stripFakeTs, onChunkBytes)
             if (last.ok) return last
-            // 401/403/404/410 属于权限或过期错误，直接终止
-            if (last.code in listOf(401, 403, 404, 410)) break
+            // 401/403/404/410 权限过期或服务端忽略 Range（返回 200）等致命错误，直接终止并回落
+            if (last.fatal || last.code in listOf(401, 403, 404, 410)) break
 
             // 断流时踢掉连接池里的僵尸半开连接，强制下次建新连接
             onThrottle()
@@ -725,7 +767,7 @@ object HlsDownloader {
         return last
     }
 
-    private fun downloadSegToFileOnce(
+    private suspend fun downloadSegToFileOnce(
         seg: Seg,
         target: File,
         referer: String?,
@@ -735,6 +777,7 @@ object HlsDownloader {
         onChunkBytes: (Long) -> Unit,
         onThrottle: () -> Unit = {}
     ): StreamSegResult {
+        currentCoroutineContext().ensureActive()
         val tmp = File(target.parentFile, "${target.name}.tmp")
         val needDecrypt = seg.key != null && seg.key.method != "NONE" && !seg.key.uri.isNullOrBlank()
         val existingOffset = if (!needDecrypt && tmp.isFile && tmp.length() > 0L) tmp.length() else 0L
@@ -743,10 +786,28 @@ object HlsDownloader {
 
         return try {
             val reqBuilder = NetClient.browserRequest(seg.uri, referer = referer, cookie = cookie, accept = "*/*")
-            if (existingOffset > 0L) {
+            var sentRangeStart = -1L
+            var sentRangeEnd: Long? = null
+            if (seg.byteRangeLength > 0L && seg.byteRangeOffset >= 0L) {
+                val rangeStart = seg.byteRangeOffset + existingOffset
+                val rangeEnd = seg.byteRangeOffset + seg.byteRangeLength - 1L
+                if (rangeStart > rangeEnd) {
+                    runCatching { tmp.delete() }
+                    return StreamSegResult(ok = false, code = 416, error = "ByteRange 越界，已重置分片")
+                }
+                sentRangeStart = rangeStart
+                sentRangeEnd = rangeEnd
+                reqBuilder.header("Range", "bytes=$rangeStart-$rangeEnd")
+            } else if (existingOffset > 0L) {
+                sentRangeStart = existingOffset
                 reqBuilder.header("Range", "bytes=$existingOffset-")
             }
-            NetClient.withTimeouts(12_000L, 45_000L).newCall(reqBuilder.build()).execute().use { resp ->
+            val response = NetClient.executeCancellable(reqBuilder.build(), NetClient.withTimeouts(12_000L, 45_000L))
+            val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                runCatching { response.close() }
+            }
+            try {
+            response.use { resp ->
                 if (resp.code == 416 && existingOffset > 0L) {
                     // 本地 .tmp 已达到或超过服务器文件大小，直接清理重来一次
                     runCatching { tmp.delete() }
@@ -754,6 +815,25 @@ object HlsDownloader {
                 }
                 if (!resp.isSuccessful) {
                     return StreamSegResult(ok = false, code = resp.code)
+                }
+                if (sentRangeStart >= 0L) {
+                    if (resp.code != 206) {
+                        return StreamSegResult(
+                            ok = false,
+                            code = resp.code,
+                            error = "服务端忽略 Range 返回 HTTP ${resp.code}",
+                            fatal = true
+                        )
+                    }
+                    val cr = resp.header("Content-Range")
+                    if (!isValidContentRange(cr, sentRangeStart, sentRangeEnd)) {
+                        return StreamSegResult(
+                            ok = false,
+                            code = resp.code,
+                            error = "服务端返回非法 Content-Range: $cr",
+                            fatal = true
+                        )
+                    }
                 }
                 val body = resp.body ?: return StreamSegResult(ok = false, code = resp.code, error = "空响应体")
 
@@ -830,6 +910,7 @@ object HlsDownloader {
                                 // 先探测前 14 字节：若密文外包了常见图片魔数（PNG/GIF/JPEG/BMP），尝试剥离外层图片头再解密
                                 var firstRead = 0
                                 while (firstRead < 14) {
+                                    currentCoroutineContext().ensureActive()
                                     val n = rawIn.read(readBuf, firstRead, readBuf.size - firstRead)
                                     if (n <= 0) break
                                     firstRead += n
@@ -848,6 +929,7 @@ object HlsDownloader {
                                     val baos = ByteArrayOutputStream(initCap)
                                     baos.write(readBuf, 0, firstRead)
                                     while (true) {
+                                        currentCoroutineContext().ensureActive()
                                         val n = rawIn.read(readBuf)
                                         if (n <= 0) break
                                         rawReadBytes += n
@@ -878,6 +960,7 @@ object HlsDownloader {
                                     val firstOut = cipher.update(readBuf, 0, firstRead, decBuf, 0)
                                     emitDecrypted(decBuf, firstOut)
                                     while (true) {
+                                        currentCoroutineContext().ensureActive()
                                         val n = rawIn.read(readBuf)
                                         if (n <= 0) break
                                         rawReadBytes += n
@@ -937,6 +1020,7 @@ object HlsDownloader {
                                 // 首段先读至多 64KB 做伪图片头对齐（零拷贝切片）
                                 var headLen = 0
                                 while (headLen < headBuf.size) {
+                                    currentCoroutineContext().ensureActive()
                                     val n = ins.read(headBuf, headLen, headBuf.size - headLen)
                                     if (n <= 0) break
                                     headLen += n
@@ -955,6 +1039,7 @@ object HlsDownloader {
 
                             var unflushBytes = 0L
                             while (true) {
+                                currentCoroutineContext().ensureActive()
                                 val n = ins.read(readBuf)
                                 if (n <= 0) break
                                 wPos = writeBuffered(fos, writeBuf, wPos, readBuf, 0, n)
@@ -1011,11 +1096,20 @@ object HlsDownloader {
                     returnSegIoBuffers(ioBufs)
                 }
             }
+            } finally {
+                cancelClose.dispose()
+            }
+        } catch (e: CancellationException) {
+            if (needDecrypt || strippedDiff > 0 || !tmp.isFile || tmp.length() <= 0L) {
+                runCatching { tmp.delete() }
+            }
+            throw e
         } catch (t: Throwable) {
             // 未加密、未剥离伪头且已写入部分字节时保留 .tmp 供下次 Range 续传；加密分片、剥离过伪头或 0 字节则删除
             if (needDecrypt || strippedDiff > 0 || !tmp.isFile || tmp.length() <= 0L) {
                 runCatching { tmp.delete() }
             }
+            currentCoroutineContext().ensureActive()
             StreamSegResult(
                 ok = false,
                 bytesDelta = if (needDecrypt || strippedDiff > 0) 0L else deltaThisAttempt,
@@ -1024,7 +1118,7 @@ object HlsDownloader {
         }
     }
 
-    private fun fetchPlaylistText(
+    private suspend fun fetchPlaylistText(
         url: String,
         referer: String?,
         cookie: String?,
@@ -1053,62 +1147,157 @@ object HlsDownloader {
         return null
     }
 
-    private fun decryptIfNeeded(
-        raw: ByteArray,
-        seg: Seg,
-        keyCache: Map<String, SecretKeySpec>
-    ): ByteArray {
-        val k = seg.key ?: return raw
-        if (k.method == "NONE" || k.uri.isNullOrBlank()) return raw
-        val spec = keyCache[k.uri] ?: return raw
-        val iv = k.ivHex?.takeIf { it.isNotBlank() }?.let { hexToIv(it) } ?: seqToIv(seg.seq)
-        return decryptAes128WithImageHeaderFallback(raw, spec, iv).first
-    }
-
-    private fun fetchTextWithFinalUrl(
+    private suspend fun fetchTextWithFinalUrl(
         url: String,
         referer: String?,
         cookie: String?
     ): FetchTextResult {
+        currentCoroutineContext().ensureActive()
         return try {
             val req = NetClient.browserRequest(url, referer = referer, cookie = cookie, accept = "*/*").build()
-            NetClient.withTimeouts(10_000L, 15_000L).newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return FetchTextResult(code = resp.code)
-                }
-                val finalUrl = resp.request.url.toString()
-                val body = resp.body?.string()
-                    ?: return FetchTextResult(code = resp.code, error = "空响应体")
-                FetchTextResult(finalUrl = finalUrl, body = body, code = resp.code)
+            val response = NetClient.executeCancellable(req, NetClient.withTimeouts(10_000L, 15_000L))
+            val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                runCatching { response.close() }
             }
+            try {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        return FetchTextResult(code = resp.code)
+                    }
+                    val finalUrl = resp.request.url.toString()
+                    val body = resp.body?.string()
+                        ?: return FetchTextResult(code = resp.code, error = "空响应体")
+                    FetchTextResult(finalUrl = finalUrl, body = body, code = resp.code)
+                }
+            } finally {
+                cancelClose.dispose()
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             FetchTextResult(error = "${t.javaClass.simpleName}: ${t.message ?: ""}".take(90))
         }
     }
 
-    private suspend fun fetchBytesRetry(url: String, referer: String?, cookie: String?): FetchBytesResult {
+    private fun isValidContentRange(contentRange: String?, expectedStart: Long, expectedEnd: Long?): Boolean {
+        if (contentRange.isNullOrBlank()) return true
+        val trimmed = contentRange.trim()
+        if (!trimmed.startsWith("bytes ", ignoreCase = true)) return false
+        val rangePart = trimmed.substring(6).trim().substringBefore('/')
+        val dash = rangePart.indexOf('-')
+        if (dash <= 0) return false
+        val start = rangePart.substring(0, dash).trim().toLongOrNull() ?: return false
+        val end = rangePart.substring(dash + 1).trim().toLongOrNull() ?: return false
+        if (start != expectedStart || end < start) return false
+        if (expectedEnd != null && end > expectedEnd) return false
+        return true
+    }
+
+    private suspend fun fetchBytesRetry(
+        url: String,
+        referer: String?,
+        cookie: String?,
+        rangeStart: Long = -1L,
+        rangeEnd: Long? = null,
+        maxBytes: Int = -1
+    ): FetchBytesResult {
         var last = FetchBytesResult(error = "未执行")
         repeat(3) { attempt ->
-            last = fetchBytes(url, referer, cookie)
+            currentCoroutineContext().ensureActive()
+            last = fetchBytes(url, referer, cookie, rangeStart, rangeEnd, maxBytes)
             val b = last.bytes
             if (b != null && b.isNotEmpty()) return last
+            if (last.fatal) return last
             if (attempt < 2) delay(400L * (attempt + 1))
         }
         return last
     }
 
-    private fun fetchBytes(url: String, referer: String?, cookie: String?): FetchBytesResult {
+    private suspend fun fetchBytes(
+        url: String,
+        referer: String?,
+        cookie: String?,
+        rangeStart: Long = -1L,
+        rangeEnd: Long? = null,
+        maxBytes: Int = -1
+    ): FetchBytesResult {
+        currentCoroutineContext().ensureActive()
         return try {
-            val req = NetClient.browserRequest(url, referer = referer, cookie = cookie, accept = "*/*").build()
-            NetClient.withTimeouts(10_000L, 20_000L).newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return FetchBytesResult(code = resp.code)
-                }
-                val bytes = resp.body?.bytes()
-                    ?: return FetchBytesResult(code = resp.code, error = "空响应体")
-                FetchBytesResult(bytes = bytes, code = resp.code)
+            val reqBuilder = NetClient.browserRequest(url, referer = referer, cookie = cookie, accept = "*/*")
+            val sentRange = rangeStart >= 0L
+            if (sentRange) {
+                val headerVal = if (rangeEnd != null) "bytes=$rangeStart-$rangeEnd" else "bytes=$rangeStart-"
+                reqBuilder.header("Range", headerVal)
             }
+            val response = NetClient.executeCancellable(reqBuilder.build(), NetClient.withTimeouts(10_000L, 20_000L))
+            val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
+                runCatching { response.close() }
+            }
+            try {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        return FetchBytesResult(code = resp.code)
+                    }
+                    if (sentRange) {
+                        if (resp.code != 206) {
+                            return FetchBytesResult(
+                                code = resp.code,
+                                error = "服务端忽略 Range 返回 HTTP ${resp.code}",
+                                fatal = true
+                            )
+                        }
+                        val cr = resp.header("Content-Range")
+                        if (!isValidContentRange(cr, rangeStart, rangeEnd)) {
+                            return FetchBytesResult(
+                                code = resp.code,
+                                error = "服务端返回非法 Content-Range: $cr",
+                                fatal = true
+                            )
+                        }
+                    }
+                    val body = resp.body ?: return FetchBytesResult(code = resp.code, error = "空响应体")
+                    if (maxBytes > 0) {
+                        val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                        if (contentLen > maxBytes) {
+                            return FetchBytesResult(
+                                code = resp.code,
+                                error = "初始化段超过上限（${humanSize(contentLen)} > ${humanSize(maxBytes.toLong())}）",
+                                fatal = true
+                            )
+                        }
+                        val initCap = if (contentLen in 1L..maxBytes.toLong()) contentLen.toInt() else 65536
+                        val baos = ByteArrayOutputStream(initCap)
+                        val buf = ByteArray(32 * 1024)
+                        var totalRead = 0
+                        body.byteStream().use { ins ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = ins.read(buf)
+                                if (n <= 0) break
+                                if (totalRead + n > maxBytes) {
+                                    return FetchBytesResult(
+                                        code = resp.code,
+                                        error = "初始化段超过上限（>${humanSize(maxBytes.toLong())}）",
+                                        fatal = true
+                                    )
+                                }
+                                baos.write(buf, 0, n)
+                                totalRead += n
+                            }
+                        }
+                        FetchBytesResult(bytes = baos.toByteArray(), code = resp.code)
+                    } else {
+                        FetchBytesResult(bytes = body.bytes(), code = resp.code)
+                    }
+                }
+            } finally {
+                cancelClose.dispose()
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             FetchBytesResult(error = "${t.javaClass.simpleName}: ${t.message ?: ""}".take(90))
         }
     }
@@ -1119,10 +1308,17 @@ object HlsDownloader {
         val segs = ArrayList<Seg>()
         var currentKey: KeyInfo? = null
         var initUri: String? = null
+        var initByteRangeLen = -1L
+        var initByteRangeOff = -1L
+        val separateAudioGroups = HashSet<String>()
+        var hasSeparateAudioTrack = false
         var mediaSeq = 0
         var seqOffset = 0
         var discontinuityGroup = 0
         var expectSeg = false
+        var pendingByteRangeLen = -1L
+        var pendingByteRangeOff = -1L
+        val lastByteRangeEndByUri = HashMap<String, Long>()
 
         for (i in lines.indices) {
             val line = lines[i].trim()
@@ -1131,12 +1327,40 @@ object HlsDownloader {
                 mediaSeq = line.substringAfter(':').trim().toIntOrNull() ?: 0
             } else if (line == "#EXT-X-DISCONTINUITY") {
                 discontinuityGroup++
+            } else if (line.startsWith("#EXT-X-MEDIA:")) {
+                val mediaType = MEDIA_TYPE_RE.find(line)?.groupValues?.get(1)?.uppercase(Locale.ROOT)
+                if (mediaType == "AUDIO") {
+                    val audioUri = KEY_URI_RE.find(line)?.groupValues?.get(1)
+                    if (!audioUri.isNullOrBlank()) {
+                        hasSeparateAudioTrack = true
+                        val groupId = MEDIA_GROUP_ID_RE.find(line)?.groupValues?.get(1)
+                        if (!groupId.isNullOrBlank()) {
+                            separateAudioGroups.add(groupId)
+                        }
+                    }
+                }
             } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
                 val bw = BANDWIDTH_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                 val height = RESOLUTION_RE.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                val next = lines.getOrNull(i + 1)?.trim().orEmpty()
-                if (next.isNotEmpty() && !next.startsWith("#")) {
-                    variants.add(Variant(resolve(next, baseUrl), bw, height))
+                val audioGroupId = STREAM_AUDIO_GROUP_RE.find(line)?.groupValues?.get(1)
+                var j = i + 1
+                var variantUri: String? = null
+                while (j < lines.size) {
+                    val cand = lines[j].trim()
+                    if (cand.isEmpty()) {
+                        j++
+                        continue
+                    }
+                    if (cand.startsWith("#")) {
+                        if (cand.startsWith("#EXT-X-STREAM-INF:")) break
+                        j++
+                        continue
+                    }
+                    variantUri = cand
+                    break
+                }
+                if (variantUri != null) {
+                    variants.add(Variant(resolve(variantUri, baseUrl), bw, height, audioGroupId))
                 }
             } else if (line.startsWith("#EXT-X-KEY:")) {
                 val method = KEY_METHOD_RE.find(line)?.groupValues?.get(1)
@@ -1146,16 +1370,72 @@ object HlsDownloader {
                 currentKey = if (method == "NONE") null else KeyInfo(method, uri?.let { resolve(it, baseUrl) }, iv)
             } else if (line.startsWith("#EXT-X-MAP:")) {
                 val uri = KEY_URI_RE.find(line)?.groupValues?.get(1)
-                if (uri != null) initUri = resolve(uri, baseUrl)
+                if (uri != null) {
+                    initUri = resolve(uri, baseUrl)
+                    val brSpec = MAP_BYTERANGE_RE.find(line)?.groupValues?.get(1)?.trim()
+                    if (!brSpec.isNullOrEmpty()) {
+                        val atIdx = brSpec.indexOf('@')
+                        if (atIdx >= 0) {
+                            initByteRangeLen = brSpec.substring(0, atIdx).trim().toLongOrNull() ?: -1L
+                            initByteRangeOff = brSpec.substring(atIdx + 1).trim().toLongOrNull() ?: 0L
+                        } else {
+                            initByteRangeLen = brSpec.toLongOrNull() ?: -1L
+                            initByteRangeOff = 0L
+                        }
+                    } else {
+                        initByteRangeLen = -1L
+                        initByteRangeOff = -1L
+                    }
+                }
+            } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
+                val spec = line.substringAfter(':').trim()
+                val atIdx = spec.indexOf('@')
+                if (atIdx >= 0) {
+                    pendingByteRangeLen = spec.substring(0, atIdx).trim().toLongOrNull() ?: -1L
+                    pendingByteRangeOff = spec.substring(atIdx + 1).trim().toLongOrNull() ?: -1L
+                } else {
+                    pendingByteRangeLen = spec.toLongOrNull() ?: -1L
+                    pendingByteRangeOff = -1L
+                }
             } else if (line.startsWith("#EXTINF:")) {
                 expectSeg = true
             } else if (!line.startsWith("#") && expectSeg) {
-                segs.add(Seg(resolve(line, baseUrl), mediaSeq + seqOffset, currentKey, discontinuityGroup))
+                val resolvedUri = resolve(line, baseUrl)
+                val seg = if (pendingByteRangeLen > 0L) {
+                    val effectiveOff = if (pendingByteRangeOff >= 0L) {
+                        pendingByteRangeOff
+                    } else {
+                        lastByteRangeEndByUri[resolvedUri] ?: 0L
+                    }
+                    lastByteRangeEndByUri[resolvedUri] = effectiveOff + pendingByteRangeLen
+                    Seg(
+                        uri = resolvedUri,
+                        seq = mediaSeq + seqOffset,
+                        key = currentKey,
+                        discontinuityGroup = discontinuityGroup,
+                        byteRangeLength = pendingByteRangeLen,
+                        byteRangeOffset = effectiveOff
+                    )
+                } else {
+                    Seg(resolvedUri, mediaSeq + seqOffset, currentKey, discontinuityGroup)
+                }
+                segs.add(seg)
                 seqOffset++
                 expectSeg = false
+                pendingByteRangeLen = -1L
+                pendingByteRangeOff = -1L
             }
         }
-        return ParsedPlaylist(baseUrl, variants, segs, initUri)
+        return ParsedPlaylist(
+            baseUrl = baseUrl,
+            variants = variants,
+            segs = segs,
+            initUri = initUri,
+            initByteRangeLength = initByteRangeLen,
+            initByteRangeOffset = initByteRangeOff,
+            separateAudioGroups = separateAudioGroups,
+            hasSeparateAudioTrack = hasSeparateAudioTrack
+        )
     }
 
     /**

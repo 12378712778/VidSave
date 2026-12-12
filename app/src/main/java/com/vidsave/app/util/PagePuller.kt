@@ -15,10 +15,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 
 /**
@@ -42,7 +46,10 @@ object PagePuller {
 
     private const val TAG = "VidSave"
     private const val BRIDGE = "VS"
-    private const val MAX_BYTES = 20L * 1024 * 1024 * 1024
+    const val DEFAULT_MAX_BYTES = 20L * 1024 * 1024 * 1024
+    private const val MAX_BYTES = DEFAULT_MAX_BYTES
+    private const val DISK_RESERVE_BYTES = 200L * 1024 * 1024
+    private const val MIN_DYNAMIC_MAX_BYTES = 64L * 1024 * 1024
     private const val IDLE_TIMEOUT_MS = 90_000L
     private const val PAGE_TIMEOUT_MS = 30_000L
     private const val PROGRESS_EVERY_MS = 500L
@@ -51,7 +58,65 @@ object PagePuller {
     private const val SMALL_SEGMENTS = 8
     private const val SHORT_SECONDS = 10.0
 
+    private val SECOND_LEVEL_TLDS = setOf(
+        "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn",
+        "com.tw", "com.hk", "co.jp", "com.au"
+    )
+
+    private val secureRandom = SecureRandom()
+
     private fun fmtSec(v: Double): String = String.format(Locale.US, "%.1f", v)
+
+    private fun generateNonce(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        val sb = StringBuilder(32)
+        for (b in bytes) {
+            sb.append(String.format(Locale.US, "%02x", b))
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 校验当前 WebView 页面 URL 与目标页面是否属于同一主域/目标站点，
+     * 防止重定向到第三方广告域后注入 pullJs 泄漏 nonce。
+     */
+    internal fun isSameTargetSite(currentUrl: String?, targetUrl: String): Boolean {
+        if (currentUrl.isNullOrBlank()) return false
+        val curUri = runCatching { URI(currentUrl) }.getOrNull() ?: return false
+        val tgtUri = runCatching { URI(targetUrl) }.getOrNull() ?: return false
+        val curScheme = curUri.scheme?.lowercase(Locale.ROOT) ?: return false
+        val tgtScheme = tgtUri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (curScheme != "https" && curScheme != "http") return false
+        if (tgtScheme == "https" && curScheme != "https") return false
+        val curHost = curUri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        val tgtHost = tgtUri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        if (curHost == tgtHost) return true
+        val curBase = registrableHost(curHost)
+        val tgtBase = registrableHost(tgtHost)
+        return curBase.isNotEmpty() && curBase == tgtBase
+    }
+
+    private fun registrableHost(host: String): String {
+        val parts = host.split('.').filter { it.isNotEmpty() }
+        if (parts.size < 2) return host
+        val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+        return if (parts.size >= 3 && lastTwo in SECOND_LEVEL_TLDS) {
+            "${parts[parts.size - 3]}.$lastTwo"
+        } else {
+            lastTwo
+        }
+    }
+
+    private fun computeMaxBytes(out: File): Long {
+        val dir = out.parentFile ?: out
+        val usable = runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            dir.usableSpace
+        }.getOrDefault(0L)
+        if (usable <= 0L) return MAX_BYTES
+        return minOf(MAX_BYTES, (usable - DISK_RESERVE_BYTES).coerceAtLeast(MIN_DYNAMIC_MAX_BYTES))
+    }
 
     /**
      * 页面 JS 通过它把分片交给本机。方法跑在 WebView 的 JS 线程上，不是主线程，
@@ -61,7 +126,9 @@ object PagePuller {
         private val out: File,
         private val onLog: (String) -> Unit,
         private val onProgress: (Float, String) -> Unit,
-        private val onStateChanged: (() -> Unit)? = null
+        private val onStateChanged: (() -> Unit)? = null,
+        private val expectedNonce: String? = null,
+        private val maxBytes: Long = DEFAULT_MAX_BYTES
     ) {
         @Volatile
         var finished = false
@@ -100,6 +167,7 @@ object PagePuller {
         private val ioLock = Any()
         private var started = false
         private var hasInitSegment = false
+        private var isSlidingWindow = false
         private var fos: FileOutputStream? = null
         private var key: ByteArray? = null
         private var keySpec: SecretKeySpec? = null
@@ -110,113 +178,144 @@ object PagePuller {
         private var nextSeq: Int? = null
         private var lastProgressAt = 0L
 
+        private fun isNonceValid(nonce: String?): Boolean {
+            val expected = expectedNonce ?: return true
+            if (nonce.isNullOrEmpty() || nonce.length != expected.length) return false
+            return MessageDigest.isEqual(
+                expected.toByteArray(Charsets.UTF_8),
+                nonce.toByteArray(Charsets.UTF_8)
+            )
+        }
+
         @JavascriptInterface
-        fun start(infoJson: String) {
+        fun start(infoJson: String, nonce: String) {
+            if (!isNonceValid(nonce)) return
+            startInternal(infoJson)
+        }
+
+        private fun startInternal(infoJson: String) {
             synchronized(ioLock) {
-            if (started || finished) return
-            try {
-                val o = JSONObject(infoJson)
-                count = o.optInt("count", 0)
-                val k = o.optJSONObject("key")
-                if (k != null) {
-                    keyMethod = k.optString("method", "NONE").uppercase()
-                    val decodedKey = Base64.decode(k.optString("b64", ""), Base64.DEFAULT)
-                    key = decodedKey
-                    if (decodedKey.size == 16 && keyMethod.startsWith("AES-128")) {
-                        keySpec = SecretKeySpec(decodedKey, "AES")
+                if (started || finished) return
+                try {
+                    val o = JSONObject(infoJson)
+                    count = o.optInt("count", 0)
+                    val k = o.optJSONObject("key")
+                    if (k != null) {
+                        keyMethod = k.optString("method", "NONE").uppercase()
+                        val decodedKey = Base64.decode(k.optString("b64", ""), Base64.DEFAULT)
+                        key = decodedKey
+                        if (decodedKey.size == 16 && keyMethod.startsWith("AES-128")) {
+                            keySpec = SecretKeySpec(decodedKey, "AES")
+                        }
+                        // 同样的问题：没写 IV 时是 JSON null，optString 会给字符串 "null"，
+                        // 丢进 hexToIv 直接 NumberFormatException。没 IV 就走「按分片序号推 IV」。
+                        val ivRaw = k.opt("iv")
+                        val iv = if (ivRaw is String) ivRaw.trim() else ""
+                        keyIv = if (iv.isBlank()) null else hexToIv(iv)
                     }
-                    // 同样的问题：没写 IV 时是 JSON null，optString 会给字符串 "null"，
-                    // 丢进 hexToIv 直接 NumberFormatException。没 IV 就走「按分片序号推 IV」。
-                    val ivRaw = k.opt("iv")
-                    val iv = if (ivRaw is String) ivRaw.trim() else ""
-                    keyIv = if (iv.isBlank()) null else hexToIv(iv)
-                }
-                // 坑：JS 里没有 EXT-X-MAP 时传的是 `"init": null`，
-                // optString 会把它变成字符串 "null"，Base64 一解正好 3 个字节
-                // (9e e9 65)，直接糊在 .ts 开头，整条流就错位了。
-                // 只认真正的字符串。
-                val initRaw = o.opt("init")
-                val initB64 = if (initRaw is String) initRaw else ""
-                val diag = o.optJSONObject("diag")
-                val totalSeconds = diag?.optDouble("duration", 0.0) ?: 0.0
+                    // 坑：JS 里没有 EXT-X-MAP 时传的是 `"init": null`，
+                    // optString 会把它变成字符串 "null"，Base64 一解正好 3 个字节
+                    // (9e e9 65)，直接糊在 .ts 开头，整条流就错位了。
+                    // 只认真正的字符串。
+                    val initRaw = o.opt("init")
+                    val initB64 = if (initRaw is String) initRaw else ""
+                    val diag = o.optJSONObject("diag")
+                    isSlidingWindow = diag != null && !diag.optBoolean("endlist", true)
+                    val totalSeconds = diag?.optDouble("duration", 0.0) ?: 0.0
 
-                out.parentFile?.mkdirs()
-                if (out.exists()) out.delete()
-                fos = FileOutputStream(out, true)
-                started = true
-                lastAt = SystemClock.elapsedRealtime()
+                    out.parentFile?.mkdirs()
+                    if (out.exists()) out.delete()
+                    fos = FileOutputStream(out, true)
+                    started = true
+                    lastAt = SystemClock.elapsedRealtime()
 
-                onLog(
-                    "播放列表共 $count 个分片" +
-                        if (keyMethod == "NONE") "，未加密" else "，加密方式 $keyMethod"
-                )
-                logPlaylist(diag)
-                if (count < SMALL_SEGMENTS || totalSeconds < SHORT_SECONDS) {
                     onLog(
-                        "这个播放列表只有 $count 个分片 / ${fmtSec(totalSeconds)} 秒，" +
-                            "可能是预览或滑动窗口，不一定是完整视频"
+                        "播放列表共 $count 个分片" +
+                            if (keyMethod == "NONE") "，未加密" else "，加密方式 $keyMethod"
                     )
-                }
+                    logPlaylist(diag)
+                    if (count < SMALL_SEGMENTS || totalSeconds < SHORT_SECONDS) {
+                        onLog(
+                            "这个播放列表只有 $count 个分片 / ${fmtSec(totalSeconds)} 秒，" +
+                                "可能是预览或滑动窗口，不一定是完整视频"
+                        )
+                    }
 
-                if (initB64.isNotBlank()) {
-                    hasInitSegment = true
-                    write(Base64.decode(initB64, Base64.DEFAULT))
+                    if (initB64.isNotBlank()) {
+                        hasInitSegment = true
+                        write(Base64.decode(initB64, Base64.DEFAULT))
+                    }
+                } catch (t: Throwable) {
+                    failInternal("初始化失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
                 }
-            } catch (t: Throwable) {
-                fail("初始化失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
-            }
             }
         }
 
         /** 页面里想说什么就直接说（滑动窗口轮次、选中的变体等） */
         @JavascriptInterface
-        fun log(msg: String) {
+        fun log(msg: String, nonce: String) {
+            if (!isNonceValid(nonce)) return
             onLog(msg)
         }
 
         /** 滑动窗口里分片总数会变，进度分母跟着更新 */
         @JavascriptInterface
-        fun total(n: Int) {
+        fun total(n: Int, nonce: String) {
+            if (!isNonceValid(nonce)) return
             if (n > count) count = n
         }
 
         @JavascriptInterface
-        fun seg(index: Int, b64: String, seq: Int, status: Int) {
+        fun seg(index: Int, b64: String, seq: Int, status: Int, nonce: String) {
+            if (!isNonceValid(nonce)) return
+            segInternal(index, b64, seq, status)
+        }
+
+        private fun segInternal(index: Int, b64: String, seq: Int, status: Int) {
             synchronized(ioLock) {
-            if (finished) return
-            try {
-                val expect = nextSeq
-                if (expect != null && seq != expect) {
-                    fail("分片序号不连续：期望 $expect 实际 $seq")
-                    return
-                }
-                val raw = Base64.decode(b64, Base64.DEFAULT)
-                val decoded = if (key == null || keyMethod == "NONE") raw else decrypt(raw, seq)
-                val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
-                write(plain)
-                nextSeq = seq + 1
-                lastAt = SystemClock.elapsedRealtime()
+                if (finished) return
+                try {
+                    val expect = nextSeq
+                    if (expect != null && seq != expect) {
+                        if (isSlidingWindow && seq > expect) {
+                            onLog("滑动窗口分片跳号：期望 $expect 实际 $seq，跳号续录")
+                        } else {
+                            failInternal("分片序号不连续：期望 $expect 实际 $seq")
+                            return
+                        }
+                    }
+                    val raw = Base64.decode(b64, Base64.DEFAULT)
+                    val decoded = if (key == null || keyMethod == "NONE") raw else decrypt(raw, seq)
+                    val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
+                    write(plain)
+                    nextSeq = seq + 1
+                    lastAt = SystemClock.elapsedRealtime()
 
-                segs++
-                if (raw.size < minSegBytes) minSegBytes = raw.size
-                if (raw.size > maxSegBytes) maxSegBytes = raw.size
-                // 只打头 3 个：既够定性，又不至于把日志刷爆
-                if (segs <= 3) onLog("分片 #$index 状态码 $status｜${raw.size} 字节")
+                    segs++
+                    if (raw.size < minSegBytes) minSegBytes = raw.size
+                    if (raw.size > maxSegBytes) maxSegBytes = raw.size
+                    // 只打头 3 个：既够定性，又不至于把日志刷爆
+                    if (segs <= 3) onLog("分片 #$index 状态码 $status｜${raw.size} 字节")
 
-                val now = System.currentTimeMillis()
-                if (now - lastProgressAt > PROGRESS_EVERY_MS) {
-                    lastProgressAt = now
-                    val pct = if (count > 0) (index + 1) * 100f / count else -1f
-                    onProgress(pct, "分片 ${index + 1}/$count")
+                    val now = System.currentTimeMillis()
+                    if (now - lastProgressAt > PROGRESS_EVERY_MS) {
+                        lastProgressAt = now
+                        val pct = if (count > 0) (index + 1) * 100f / count else -1f
+                        onProgress(pct, "分片 ${index + 1}/$count")
+                    }
+                } catch (t: Throwable) {
+                    failInternal("分片 $index 处理失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
                 }
-            } catch (t: Throwable) {
-                fail("分片 $index 处理失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
-            }
             }
         }
 
         @JavascriptInterface
-        fun done(n: Int) {
+        fun done(n: Int, nonce: String) {
+            if (!isNonceValid(nonce)) return
+            doneInternal(n)
+        }
+
+        private fun doneInternal(n: Int) {
             val notify = synchronized(ioLock) {
                 if (finished) return
                 closeQuietly()
@@ -227,7 +326,12 @@ object PagePuller {
         }
 
         @JavascriptInterface
-        fun fail(msg: String) {
+        fun fail(msg: String, nonce: String) {
+            if (!isNonceValid(nonce)) return
+            failInternal(msg)
+        }
+
+        private fun failInternal(msg: String) {
             val notify = synchronized(ioLock) {
                 if (finished) return
                 error = msg
@@ -290,7 +394,7 @@ object PagePuller {
             val f = fos ?: throw IllegalStateException("文件还没打开")
             f.write(b)
             written += b.size
-            if (written > MAX_BYTES) throw IllegalStateException("超过体积上限")
+            if (written > maxBytes) throw IllegalStateException("超过体积上限")
         }
 
         private fun decrypt(raw: ByteArray, seq: Int): ByteArray {
@@ -341,232 +445,265 @@ object PagePuller {
         timeoutMs: Long = 25 * 60_000L,
         onLog: (String) -> Unit,
         onProgress: (Float, String) -> Unit
-    ): File? = withContext(Dispatchers.Main) {
-        suspendCancellableCoroutine { cont ->
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            var wakeTick: (() -> Unit)? = null
-            val bridge = Bridge(out, onLog, onProgress) { wakeTick?.invoke() }
-            val startedAt = SystemClock.elapsedRealtime()
-            val script = pullJs(playlistUrls)
+    ): File? {
+        val dynamicMaxBytes = withContext(Dispatchers.IO) { computeMaxBytes(out) }
+        val nonce = generateNonce()
+        return withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { cont ->
+                val handler = android.os.Handler(android.os.Looper.getMainLooper())
+                var wakeTick: (() -> Unit)? = null
+                val bridge = Bridge(
+                    out = out,
+                    onLog = onLog,
+                    onProgress = onProgress,
+                    onStateChanged = { wakeTick?.invoke() },
+                    expectedNonce = nonce,
+                    maxBytes = dynamicMaxBytes
+                )
+                val startedAt = SystemClock.elapsedRealtime()
+                val script = pullJs(playlistUrls, nonce)
 
-            var finished = false
-            var webView: WebView? = null
-            var pageLoaded = false
-            var pageStartedAt = 0L
-            var loadedAt = 0L
-            var injectedAt = 0L
-            var pageError: String? = null
+                var finished = false
+                var webView: WebView? = null
+                var pageLoaded = false
+                var pageStartedAt = 0L
+                var loadedAt = 0L
+                var injectedAt = 0L
+                var pageError: String? = null
 
-            fun finish(result: File?) {
-                if (finished) return
-                finished = true
-                handler.removeCallbacksAndMessages(null)
-                webView?.let { WindowSniffer.unmount(it) }
-                runCatching {
-                    webView?.stopLoading()
-                    webView?.loadUrl("about:blank")
-                    webView?.destroy()
-                }
-                webView = null
-                // 没产出完整文件就把临时 .ts 删掉，别留在私密目录里
-                if (result == null) bridge.dropPartial()
-                if (cont.isActive) cont.resume(result)
-            }
-
-            val tick = object : Runnable {
-                override fun run() {
+                fun finish(result: File?) {
                     if (finished) return
-                    val now = SystemClock.elapsedRealtime()
-                    when {
-                        bridge.finished -> {
-                            val err = bridge.error
-                            when {
-                                err != null -> {
-                                    onLog("页面内取分片失败：$err")
-                                    finish(null)
-                                }
-                                out.length() <= 0L -> {
-                                    onLog("页面内取分片没写出任何数据")
-                                    finish(null)
-                                }
-                                else -> {
-                                    val minSeg = if (bridge.segs > 0) bridge.minSegBytes else 0
-                                    onLog(
-                                        "页面内取分片完成（${out.length() / 1024} KB）" +
-                                            "｜分片 ${bridge.segs} 个" +
-                                            "｜单分片最小 $minSeg / 最大 ${bridge.maxSegBytes} 字节"
-                                    )
-                                    finish(out)
+                    finished = true
+                    handler.removeCallbacksAndMessages(null)
+                    webView?.let { WindowSniffer.unmount(it) }
+                    runCatching {
+                        webView?.stopLoading()
+                        webView?.removeJavascriptInterface(BRIDGE)
+                        webView?.loadUrl("about:blank")
+                        webView?.destroy()
+                    }
+                    webView = null
+                    // 没产出完整文件就把临时 .ts 删掉，切到 IO 避免主线程争抢 ioLock 触发 ANR
+                    if (result == null) {
+                        Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                            runCatching { bridge.dropPartial() }
+                        }
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+
+                fun tryInjectScript(now: Long): Boolean {
+                    val curUrl = runCatching { webView?.url }.getOrNull()
+                    if (!isSameTargetSite(curUrl, pageUrl)) {
+                        onLog("当前页面已跳转到非目标站点（${curUrl?.take(80) ?: "unknown"}），拒绝注入拉片脚本")
+                        finish(null)
+                        return false
+                    }
+                    injectedAt = now
+                    runCatching { webView?.evaluateJavascript(script, null) }
+                    return true
+                }
+
+                val tick = object : Runnable {
+                    override fun run() {
+                        if (finished) return
+                        val now = SystemClock.elapsedRealtime()
+                        when {
+                            bridge.finished -> {
+                                val err = bridge.error
+                                when {
+                                    err != null -> {
+                                        onLog("页面内取分片失败：$err")
+                                        finish(null)
+                                    }
+                                    out.length() <= 0L -> {
+                                        onLog("页面内取分片没写出任何数据")
+                                        finish(null)
+                                    }
+                                    else -> {
+                                        val minSeg = if (bridge.segs > 0) bridge.minSegBytes else 0
+                                        onLog(
+                                            "页面内取分片完成（${out.length() / 1024} KB）" +
+                                                "｜分片 ${bridge.segs} 个" +
+                                                "｜单分片最小 $minSeg / 最大 ${bridge.maxSegBytes} 字节"
+                                        )
+                                        finish(out)
+                                    }
                                 }
                             }
-                        }
 
-                        now - startedAt > timeoutMs -> {
-                            onLog("页面内取分片超时（${timeoutMs / 60_000} 分钟）")
-                            finish(null)
-                        }
+                            now - startedAt > timeoutMs -> {
+                                onLog("页面内取分片超时（${timeoutMs / 60_000} 分钟）")
+                                finish(null)
+                            }
 
-                        bridge.written > 0L && now - bridge.lastAt > IDLE_TIMEOUT_MS -> {
-                            onLog("页面内取分片卡住了（${IDLE_TIMEOUT_MS / 1000}s 没有新分片）")
-                            finish(null)
-                        }
+                            bridge.written > 0L && now - bridge.lastAt > IDLE_TIMEOUT_MS -> {
+                                onLog("页面内取分片卡住了（${IDLE_TIMEOUT_MS / 1000}s 没有新分片）")
+                                finish(null)
+                            }
 
-                        !pageLoaded && pageStartedAt > 0L && now - pageStartedAt > 6_000L -> {
-                            // 主文档已开始加载满 6 秒（被第三方广告/统计脚本拖住 onPageFinished），直接注入脚本开拉
-                            onLog("页面加载满 6s，提前注入拉分片脚本")
+                            !pageLoaded && pageStartedAt > 0L && now - pageStartedAt > 6_000L -> {
+                                // 主文档已开始加载满 6 秒（被第三方广告/统计脚本拖住 onPageFinished），直接注入脚本开拉
+                                onLog("页面加载满 6s，提前注入拉分片脚本")
+                                pageLoaded = true
+                                loadedAt = now
+                                handler.post(this)
+                            }
+
+                            !pageLoaded && now - startedAt > PAGE_TIMEOUT_MS -> {
+                                val why = pageError?.let { "：$it" } ?: ""
+                                onLog("页面 ${PAGE_TIMEOUT_MS / 1000}s 内没加载完$why")
+                                finish(null)
+                            }
+
+                            else -> {
+                                // 页面加载完等 800ms 即启动（若遇 Cloudflare 401，JS 内置 tryText 会自动重试）
+                                if (pageLoaded && injectedAt == 0L && now - loadedAt > 800) {
+                                    if (!tryInjectScript(now)) return
+                                } else if (pageLoaded && bridge.count == 0 && now - injectedAt > 8_000) {
+                                    // 上一轮还没开始就哑了，再催一次（JS 里有防重入）
+                                    if (!tryInjectScript(now)) return
+                                }
+                                handler.postDelayed(this, 500)
+                            }
+                        }
+                    }
+                }
+
+                val host = WindowSniffer.host()
+                val created = runCatching { WebViewExtractor.buildWebView(host ?: context) }
+                val wv = created.getOrNull()
+                if (wv == null) {
+                    val e = created.exceptionOrNull()
+                    Log.w(TAG, "puller webview unavailable", e)
+                    onLog("WebView 起不来：${e?.javaClass?.simpleName}: ${e?.message ?: ""}")
+                    finish(null)
+                    return@suspendCancellableCoroutine
+                }
+
+                webView = wv
+                if (host != null) WindowSniffer.mount(host, wv)
+                wv.addJavascriptInterface(bridge, BRIDGE)
+                wv.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val scheme = request?.url?.scheme?.lowercase()
+                        return scheme != null && scheme != "http" && scheme != "https"
+                    }
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val rawUrl = request?.url?.toString() ?: return null
+                        val u = rawUrl.lowercase()
+                        // 严禁拦截伪装成 .png/.jpg/.gif 等图片后缀的 HLS 播放列表与媒体分片
+                        val looksLikeMedia = u.contains("/hls/") || u.contains("m3u8") ||
+                            u.contains("/api/hls/") || u.contains("/stream/") ||
+                            u.contains("auth=") || u.contains("exp=") ||
+                            u.contains("token=") || u.contains("sign=") ||
+                            playlistUrls.any { it.equals(rawUrl, ignoreCase = true) }
+                        if (looksLikeMedia) return null
+                        val path = u.substringBefore('?')
+                        val staticExt = path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+                            path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg") ||
+                            path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") ||
+                            path.endsWith(".css") || path.endsWith(".ico")
+                        val adHost = u.contains("playhubconnect") || u.contains("bkcdn.net") ||
+                            u.contains("adnet-a") || u.contains("adnet-b") ||
+                            u.contains("doubleclick") || u.contains("googlesyndication")
+                        if (staticExt || adHost) {
+                            return WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                        }
+                        return null
+                    }
+
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                        super.onPageStarted(view, url, favicon)
+                        if (pageStartedAt == 0L) pageStartedAt = SystemClock.elapsedRealtime()
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        if (!pageLoaded) {
                             pageLoaded = true
-                            loadedAt = now
-                            handler.post(this)
-                        }
-
-                        !pageLoaded && now - startedAt > PAGE_TIMEOUT_MS -> {
-                            val why = pageError?.let { "：$it" } ?: ""
-                            onLog("页面 ${PAGE_TIMEOUT_MS / 1000}s 内没加载完$why")
-                            finish(null)
-                        }
-
-                        else -> {
-                            // 页面加载完等 800ms 即启动（若遇 Cloudflare 401，JS 内置 tryText 会自动重试）
-                            if (pageLoaded && injectedAt == 0L && now - loadedAt > 800) {
-                                injectedAt = now
-                                runCatching { webView?.evaluateJavascript(script, null) }
-                            } else if (pageLoaded && bridge.count == 0 && now - injectedAt > 8_000) {
-                                // 上一轮还没开始就哑了，再催一次（JS 里有防重入）
-                                injectedAt = now
-                                runCatching { webView?.evaluateJavascript(script, null) }
-                            }
-                            handler.postDelayed(this, 500)
+                            loadedAt = SystemClock.elapsedRealtime()
                         }
                     }
-                }
-            }
 
-            val host = WindowSniffer.host()
-            val created = runCatching { WebViewExtractor.buildWebView(host ?: context) }
-            val wv = created.getOrNull()
-            if (wv == null) {
-                val e = created.exceptionOrNull()
-                Log.w(TAG, "puller webview unavailable", e)
-                onLog("WebView 起不来：${e?.javaClass?.simpleName}: ${e?.message ?: ""}")
-                finish(null)
-                return@suspendCancellableCoroutine
-            }
-
-            webView = wv
-            if (host != null) WindowSniffer.mount(host, wv)
-            wv.addJavascriptInterface(bridge, BRIDGE)
-            wv.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): Boolean {
-                    val scheme = request?.url?.scheme?.lowercase()
-                    return scheme != null && scheme != "http" && scheme != "https"
-                }
-
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): WebResourceResponse? {
-                    val rawUrl = request?.url?.toString() ?: return null
-                    val u = rawUrl.lowercase()
-                    // 严禁拦截伪装成 .png/.jpg/.gif 等图片后缀的 HLS 播放列表与媒体分片
-                    val looksLikeMedia = u.contains("/hls/") || u.contains("m3u8") ||
-                        u.contains("/api/hls/") || u.contains("/stream/") ||
-                        u.contains("auth=") || u.contains("exp=") ||
-                        u.contains("token=") || u.contains("sign=") ||
-                        playlistUrls.any { it.equals(rawUrl, ignoreCase = true) }
-                    if (looksLikeMedia) return null
-                    val path = u.substringBefore('?')
-                    val staticExt = path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
-                        path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg") ||
-                        path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") ||
-                        path.endsWith(".css") || path.endsWith(".ico")
-                    val adHost = u.contains("playhubconnect") || u.contains("bkcdn.net") ||
-                        u.contains("adnet-a") || u.contains("adnet-b") ||
-                        u.contains("doubleclick") || u.contains("googlesyndication")
-                    if (staticExt || adHost) {
-                        return WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        super.onReceivedError(view, request, error)
+                        if (request?.isForMainFrame == true) {
+                            pageError = "${error?.errorCode} ${error?.description ?: ""}"
+                        }
                     }
-                    return null
-                }
 
-                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    super.onPageStarted(view, url, favicon)
-                    if (pageStartedAt == 0L) pageStartedAt = SystemClock.elapsedRealtime()
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    if (!pageLoaded) {
-                        pageLoaded = true
-                        loadedAt = SystemClock.elapsedRealtime()
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?
+                    ) {
+                        super.onReceivedHttpError(view, request, errorResponse)
+                        if (request?.isForMainFrame == true) {
+                            pageError = "HTTP ${errorResponse?.statusCode}"
+                        }
                     }
                 }
 
-                override fun onReceivedError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    error: WebResourceError?
-                ) {
-                    super.onReceivedError(view, request, error)
-                    if (request?.isForMainFrame == true) {
-                        pageError = "${error?.errorCode} ${error?.description ?: ""}"
-                    }
+                cont.invokeOnCancellation { handler.post { finish(null) } }
+
+                val loaded = runCatching { wv.loadUrl(pageUrl) }
+                if (loaded.isFailure) {
+                    val err = loaded.exceptionOrNull()
+                    onLog("页面打不开：${err?.javaClass?.simpleName}: ${err?.message ?: ""}")
+                    finish(null)
+                    return@suspendCancellableCoroutine
                 }
 
-                override fun onReceivedHttpError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    errorResponse: WebResourceResponse?
-                ) {
-                    super.onReceivedHttpError(view, request, errorResponse)
-                    if (request?.isForMainFrame == true) {
-                        pageError = "HTTP ${errorResponse?.statusCode}"
-                    }
-                }
+                wakeTick = { handler.post { tick.run() } }
+                handler.postDelayed(tick, 250)
             }
-
-            cont.invokeOnCancellation { handler.post { finish(null) } }
-
-            val loaded = runCatching { wv.loadUrl(pageUrl) }
-            if (loaded.isFailure) {
-                val err = loaded.exceptionOrNull()
-                onLog("页面打不开：${err?.javaClass?.simpleName}: ${err?.message ?: ""}")
-                finish(null)
-                return@suspendCancellableCoroutine
-            }
-
-            wakeTick = { handler.post { tick.run() } }
-            handler.postDelayed(tick, 250)
         }
     }
 
     private fun jsQuote(s: String): String =
-        "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        "\"" + s
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029") + "\""
 
     /**
-     * 全部逻辑放在页面里：取播放列表 → 解析 → 取密钥/初始化段 → 6 路并发 fetch 分片 → 严格按序交给本机。
+     * 全部逻辑放在页面里：取播放列表 → 解析 → 取密钥/初始化段 → 并发 fetch 分片 → 严格按序交给本机。
      * 写成 Promise 链而不是 async/await，老一点的 WebView 也能跑。
      *
      * 播放列表没有 `#EXT-X-ENDLIST` 时按滑动窗口处理：每 4 秒重新取一次，
      * 只补新出现的分片（按序号去重），直到出现 ENDLIST、连续 6 轮没有新增、
      * 或累计时长到 25 分钟。
      */
-    private fun pullJs(urls: List<String>): String {
+    private fun pullJs(urls: List<String>, nonce: String): String {
         val arr = urls.joinToString(",") { jsQuote(it) }
         return """
 (function(){
   if (window.__vsPull) return 'busy';
   window.__vsPull = 1;
   var VS = window.VS;
+  var NONCE = "$nonce";
   var LIST = [$arr];
   var SEG_CONC = 10;
   var began = false;
   var segIndex = 0;   // 跨轮次的全局分片下标，给进度和「前 3 个」日志用
   var fetched = 0;    // 已经交给本机的分片数
 
-  function log(m){ try { VS.log(String(m)); } catch (e) {} }
+  function log(m){ try { VS.log(String(m), NONCE); } catch (e) {} }
   function b64(u8){
     var CH = 0x8000, parts = [];
     for (var i = 0; i < u8.length; i += CH) {
@@ -713,7 +850,7 @@ object PagePuller {
           var idx = segIndex++;
           fetched++;
           try {
-            VS.seg(idx, b64(new Uint8Array(g.ab)), s.seq, g.st);
+            VS.seg(idx, b64(new Uint8Array(g.ab)), s.seq, g.st, NONCE);
           } catch (e) {
             failed = true;
             reject(e);
@@ -754,7 +891,7 @@ object PagePuller {
   // 滑动窗口：没有 ENDLIST 就每 4 秒重取一次，只补 seq 比 lastSeq 大的新分片
   function follow(url, lastSeq, durSoFar){
     var dry = 0;
-    function stop(msg){ log(msg); VS.done(0); return null; }
+    function stop(msg){ log(msg); VS.done(0, NONCE); return null; }
     function round(){
       if (dry >= 6) return stop('连续 6 轮没有新分片，按滑动窗口结束');
       if (durSoFar >= 1500) return stop('累计时长到 25 分钟上限，按滑动窗口结束');
@@ -778,12 +915,12 @@ object PagePuller {
           return takeSegs(fresh).then(function(){
             lastSeq = fresh[fresh.length - 1].seq;
             durSoFar += addDur;
-            VS.total(fetched);
+            VS.total(fetched, NONCE);
             log('滑动窗口新增 ' + fresh.length + ' 个分片，累计 ' + fetched +
                 ' 个 / ' + Math.round(durSoFar) + ' 秒');
             if (q.endlist) {
               log('出现 #EXT-X-ENDLIST，取完了');
-              VS.done(0);
+              VS.done(0, NONCE);
               return null;
             }
             return round();
@@ -813,9 +950,9 @@ object PagePuller {
     }
     return Promise.all(tasks).then(function(){
       began = true;
-      VS.start(JSON.stringify(info));
+      VS.start(JSON.stringify(info), NONCE);
       return takeSegs(p.segs).then(function(){
-        if (diag.endlist) { VS.done(p.segs.length); return null; }
+        if (diag.endlist) { VS.done(p.segs.length, NONCE); return null; }
         log('这份播放列表没有 #EXT-X-ENDLIST，按滑动窗口继续追（每 4 秒一轮，最多 6 轮无新增）');
         return follow(p.base, p.segs[p.segs.length - 1].seq, p.duration);
       });
@@ -877,11 +1014,11 @@ object PagePuller {
   try {
     runAll(0).catch(function(e){
       window.__vsPull = 0;
-      VS.fail(String(e && e.message ? e.message : e));
+      VS.fail(String(e && e.message ? e.message : e), NONCE);
     });
   } catch (e) {
     window.__vsPull = 0;
-    VS.fail(String(e && e.message ? e.message : e));
+    VS.fail(String(e && e.message ? e.message : e), NONCE);
   }
   return 'started';
 })()

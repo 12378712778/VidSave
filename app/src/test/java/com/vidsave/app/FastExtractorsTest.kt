@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.json.JSONObject
 import org.junit.Before
 import org.junit.Test
 
@@ -210,5 +211,136 @@ class FastExtractorsTest {
             graphqlBaseUrlOverride = root
         )
         assertTrue("400 不应抛异常，应静默回落", res.isEmpty())
+    }
+
+    @Test
+    fun stripQuotedStatus_removesSyndicationV1AndGraphqlQuotedNodes() {
+        val root = JSONObject(
+            """
+            {
+              "text": "main tweet",
+              "quoted_tweet": { "id": "1", "video": { "url": "https://video.twimg.com/qt.mp4" } },
+              "quoted_status": { "id": "2", "extended_entities": { "media": [] } },
+              "nested": [
+                { "quoted_status_result": { "result": { "legacy": {} } }, "keep": true }
+              ]
+            }
+            """.trimIndent()
+        )
+        FastExtractors.stripQuotedStatus(root)
+        assertFalse(root.has("quoted_tweet"))
+        assertFalse(root.has("quoted_status"))
+        val nestedObj = root.getJSONArray("nested").getJSONObject(0)
+        assertFalse(nestedObj.has("quoted_status_result"))
+        assertTrue(nestedObj.getBoolean("keep"))
+        assertEquals("main tweet", root.getString("text"))
+    }
+
+    @Test
+    fun parseXResponseAll_keepsMainVideoAndStripsQuotedTweetAndQuotedStatus() {
+        val syndicationJson = """
+            {
+              "text": "Main syndication clip",
+              "user": { "screen_name": "mainuser" },
+              "mediaDetails": [
+                {
+                  "video_info": {
+                    "variants": [
+                      { "bitrate": 1200000, "content_type": "video/mp4", "url": "https://video.twimg.com/main_syn.mp4" }
+                    ]
+                  }
+                }
+              ],
+              "quoted_tweet": {
+                "mediaDetails": [
+                  {
+                    "video_info": {
+                      "variants": [
+                        { "bitrate": 9999999, "content_type": "video/mp4", "url": "https://video.twimg.com/quoted_syn.mp4" }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val synRes = FastExtractors.parseXResponseAll("1001", syndicationJson)
+        assertEquals(1, synRes.size)
+        assertEquals("https://video.twimg.com/main_syn.mp4", synRes[0].mediaUrl)
+
+        val v1Json = """
+            {
+              "full_text": "Main v1.1 clip",
+              "user": { "screen_name": "v1user" },
+              "extended_entities": {
+                "media": [
+                  {
+                    "video_info": {
+                      "variants": [
+                        { "bitrate": 1500000, "content_type": "video/mp4", "url": "https://video.twimg.com/main_v1.mp4" }
+                      ]
+                    }
+                  }
+                ]
+              },
+              "quoted_status": {
+                "extended_entities": {
+                  "media": [
+                    {
+                      "video_info": {
+                        "variants": [
+                          { "bitrate": 9999999, "content_type": "video/mp4", "url": "https://video.twimg.com/quoted_v1.mp4" }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val v1Res = FastExtractors.parseXResponseAll("1002", v1Json)
+        assertEquals(1, v1Res.size)
+        assertEquals("https://video.twimg.com/main_v1.mp4", v1Res[0].mediaUrl)
+
+        val gqlJson = """
+            {
+              "data": {
+                "tweetResult": {
+                  "result": {
+                    "legacy": {
+                      "full_text": "Main gql clip",
+                      "extended_entities": {
+                        "media": [{
+                          "video_info": {
+                            "variants": [
+                              { "bitrate": 1800000, "content_type": "video/mp4", "url": "https://video.twimg.com/main_gql.mp4" }
+                            ]
+                          }
+                        }]
+                      }
+                    },
+                    "quoted_status_result": {
+                      "result": {
+                        "legacy": {
+                          "extended_entities": {
+                            "media": [{
+                              "video_info": {
+                                "variants": [
+                                  { "bitrate": 9999999, "content_type": "video/mp4", "url": "https://video.twimg.com/quoted_gql.mp4" }
+                                ]
+                              }
+                            }]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val gqlRes = FastExtractors.parseGraphqlAll("1003", gqlJson)
+        assertEquals(1, gqlRes.size)
+        assertEquals("https://video.twimg.com/main_gql.mp4", gqlRes[0].mediaUrl)
     }
 }

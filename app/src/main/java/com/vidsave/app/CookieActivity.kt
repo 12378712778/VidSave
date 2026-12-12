@@ -6,17 +6,24 @@ import android.annotation.SuppressLint
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.vidsave.app.databinding.ActivityCookieBinding
 import com.vidsave.app.util.CookieStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 在应用内登录 X，然后把 cookie 存成 yt-dlp 认的 cookies.txt。
@@ -36,6 +43,17 @@ class CookieActivity : AppCompatActivity() {
         setContentView(b.root)
         EdgeToEdgeHelper.applySystemBarPadding(b.root)
 
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (b.webView.canGoBack()) {
+                    b.webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
         b.btnExport.setOnClickListener { export() }
         b.btnClear.setOnClickListener { clear() }
         b.btnPaste.setOnClickListener { pasteDialog() }
@@ -48,8 +66,10 @@ class CookieActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         runCatching {
-            b.webView.loadUrl("about:blank")
-            b.webView.destroy()
+            val wv = b.webView
+            wv.stopLoading()
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
         }
         super.onDestroy()
     }
@@ -60,6 +80,7 @@ class CookieActivity : AppCompatActivity() {
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.databaseEnabled = true
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         s.userAgentString = mobileUa
         s.loadsImagesAutomatically = true
 
@@ -79,31 +100,41 @@ class CookieActivity : AppCompatActivity() {
     }
 
     private fun export() {
-        val r = CookieStore.exportFromWebView(this, CookieStore.X_URLS)
-        when {
-            r.count == 0 -> {
-                warn("一条 cookie 都没拿到。先在上面把 X 登录完，等页面加载出来再点导出。")
+        val appCtx = applicationContext
+        lifecycleScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                CookieStore.exportFromWebView(appCtx, CookieStore.X_URLS)
             }
+            when {
+                r.count == 0 -> {
+                    warn("一条 cookie 都没拿到。先在上面把 X 登录完，等页面加载出来再点导出。")
+                }
 
-            !r.hasAuthToken -> {
-                warn(
-                    "导出了 ${r.count} 条，但里面没有 auth_token。" +
-                        "说明登录态没取到，试试退出登录重新登，或者用「粘贴」手动导入。"
-                )
-            }
+                !r.hasAuthToken -> {
+                    warn(
+                        "导出了 ${r.count} 条，但里面没有 auth_token。" +
+                            "说明登录态没取到，试试退出登录重新登，或者用「粘贴」手动导入。"
+                    )
+                }
 
-            else -> {
-                ok("已导出 ${r.count} 条 cookie（含登录态），可以回去下载了。")
+                else -> {
+                    ok("已导出 ${r.count} 条 cookie（含登录态），可以回去下载了。")
+                }
             }
+            refreshStatus()
         }
-        refreshStatus()
     }
 
     private fun clear() {
-        CookieStore.clear(this)
+        val appCtx = applicationContext
         runCatching { b.webView.clearCache(true) }
-        refreshStatus()
-        toast("已清空")
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                CookieStore.clear(appCtx)
+            }
+            refreshStatus()
+            toast("已清空")
+        }
     }
 
     private fun pasteDialog() {
@@ -124,23 +155,35 @@ class CookieActivity : AppCompatActivity() {
             .setMessage("从浏览器开发者工具里复制 Cookie 请求头的值，或整份 cookies.txt 内容。")
             .setView(wrap)
             .setPositiveButton("导入") { _, _ ->
-                val r = CookieStore.importFromText(this, input.text?.toString().orEmpty())
-                if (r.count == 0) {
-                    warn("没解析出有效 cookie，格式大概是 name=value; name2=value2")
-                } else {
-                    ok(
-                        "已导入 ${r.count} 条" +
-                            if (r.hasAuthToken) "（含登录态）" else "（没有 auth_token，多半不够用）"
-                    )
+                val raw = input.text?.toString().orEmpty()
+                val appCtx = applicationContext
+                lifecycleScope.launch {
+                    val r = withContext(Dispatchers.IO) {
+                        CookieStore.importFromText(appCtx, raw)
+                    }
+                    if (r.count == 0) {
+                        warn("没解析出有效 cookie，格式大概是 name=value; name2=value2")
+                    } else {
+                        ok(
+                            "已导入 ${r.count} 条" +
+                                if (r.hasAuthToken) "（含登录态）" else "（没有 auth_token，多半不够用）"
+                        )
+                    }
+                    refreshStatus()
                 }
-                refreshStatus()
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
     private fun refreshStatus() {
-        b.tvStatus.text = "当前：${CookieStore.summary(this)}　登录完点「导出登录状态」。"
+        val appCtx = applicationContext
+        lifecycleScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                CookieStore.summary(appCtx)
+            }
+            b.tvStatus.text = "当前：$summary　登录完点「导出登录状态」。"
+        }
     }
 
     private fun ok(msg: String) {

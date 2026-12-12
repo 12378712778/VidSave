@@ -1,7 +1,18 @@
 package com.vidsave.app
 
 import com.vidsave.app.util.NetClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import okhttp3.Call
 import okhttp3.Dns
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
@@ -9,6 +20,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -80,5 +94,55 @@ class NetClientTest {
 
         assertSame(c1, c2)
         assertNotSame(c1, c3)
+    }
+
+    @Test
+    fun executeCancellable_cancelsUnderlyingOkHttpCallAndThrowsCancellationException() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeadersDelay(10, TimeUnit.SECONDS)
+                    .setBody("delayed")
+            )
+            val callStarted = CountDownLatch(1)
+            val callCanceled = AtomicBoolean(false)
+            val caughtCancel = AtomicBoolean(false)
+
+            val testClient = OkHttpClient.Builder()
+                .eventListener(object : EventListener() {
+                    override fun callStart(call: Call) {
+                        callStarted.countDown()
+                    }
+
+                    override fun canceled(call: Call) {
+                        callCanceled.set(true)
+                    }
+                })
+                .build()
+
+            val req = Request.Builder().url(server.url("/slow")).build()
+            val startMs = System.currentTimeMillis()
+            val job = launch(Dispatchers.IO) {
+                try {
+                    NetClient.executeCancellable(req, testClient).use { }
+                } catch (e: CancellationException) {
+                    caughtCancel.set(true)
+                    throw e
+                }
+            }
+
+            assertTrue("请求应在 3 秒内发出", callStarted.await(3, TimeUnit.SECONDS))
+            job.cancelAndJoin()
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            assertTrue("协程取消时应抛出 CancellationException", caughtCancel.get())
+            assertTrue("协程取消时应立即取消底层 OkHttp Call", callCanceled.get())
+            assertTrue("取消耗时过长（${elapsedMs}ms），未立即中断", elapsedMs < 3_000L)
+        } finally {
+            runCatching { server.shutdown() }
+        }
     }
 }

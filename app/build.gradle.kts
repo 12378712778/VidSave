@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -18,6 +20,36 @@ kotlin {
  */
 val emuBuild = project.findProperty("vidsave.emu")?.toString() == "true"
 
+/**
+ * Release 签名配置：优先读取根目录 `keystore.properties`，其次读取环境变量
+ * (`VS_STORE_FILE` / `VS_STORE_PASSWORD` / `VS_KEY_ALIAS` / `VS_KEY_PASSWORD`)；
+ * 未配置时平滑回退到 debug 签名，确保本地无 keystore 也能直接打出自用包。
+ */
+val keystoreProps = Properties().apply {
+    val propsFile = rootProject.file("keystore.properties")
+    if (propsFile.isFile) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+
+fun resolveSigningValue(propKey: String, envKey: String): String? =
+    keystoreProps.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: keystoreProps.getProperty(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseStoreFilePath = resolveSigningValue("storeFile", "VS_STORE_FILE")
+val releaseStorePassword = resolveSigningValue("storePassword", "VS_STORE_PASSWORD")
+val releaseKeyAlias = resolveSigningValue("keyAlias", "VS_KEY_ALIAS")
+val releaseKeyPassword = resolveSigningValue("keyPassword", "VS_KEY_PASSWORD")
+val releaseStoreFileObj = releaseStoreFilePath?.let { path ->
+    val direct = file(path)
+    if (direct.isFile) direct else rootProject.file(path).takeIf { it.isFile }
+}
+val hasReleaseSigning = releaseStoreFileObj != null &&
+    !releaseStorePassword.isNullOrEmpty() &&
+    !releaseKeyAlias.isNullOrEmpty() &&
+    !releaseKeyPassword.isNullOrEmpty()
+
 android {
     namespace = "com.vidsave.app"
     compileSdk = 36
@@ -26,11 +58,22 @@ android {
         applicationId = "com.vidsave.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 77
-        versionName = "4.4.6"
+        versionCode = 80
+        versionName = "4.4.9"
 
         // ABI 过滤下沉到各 buildType：release 固定 ARM，debug 才可能临时带 x86_64
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFileObj
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
@@ -41,7 +84,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
 
             // 铁律：正式包只允许 arm64-v8a / armeabi-v7a
             ndk {
@@ -95,7 +142,7 @@ android {
 
     lint {
         abortOnError = false
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
     }
 }
 

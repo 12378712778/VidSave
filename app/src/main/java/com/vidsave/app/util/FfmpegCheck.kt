@@ -59,9 +59,9 @@ object FfmpegCheck {
             cached?.let { return it }
             val stamp = appStamp(context)
             val sp = runCatching { context.getSharedPreferences(CACHE_PREF, Context.MODE_PRIVATE) }.getOrNull()
-            if (sp != null && sp.getString("stamp", null) == stamp && sp.contains("usable")) {
+            if (sp != null && sp.getString("stamp", null) == stamp && sp.getBoolean("usable", false)) {
                 val hit = Status(
-                    usable = sp.getBoolean("usable", false),
+                    usable = true,
                     pageSize = pageSize(),
                     reason = sp.getString("reason", "cached").orEmpty()
                 )
@@ -74,14 +74,16 @@ object FfmpegCheck {
             val s = runCatching { probe(context) }.getOrElse {
                 Status(false, pageSize(), "探测异常 ${it.javaClass.simpleName}: ${it.message ?: ""}")
             }
-            cached = s
-            if (sp != null) {
-                runCatching {
-                    sp.edit()
-                        .putString("stamp", stamp)
-                        .putBoolean("usable", s.usable)
-                        .putString("reason", s.reason)
-                        .apply()
+            if (s.usable) {
+                cached = s
+                if (sp != null) {
+                    runCatching {
+                        sp.edit()
+                            .putString("stamp", stamp)
+                            .putBoolean("usable", true)
+                            .putString("reason", s.reason)
+                            .apply()
+                    }
                 }
             }
             Log.i(TAG, "ffmpeg probe usable=${s.usable} pageSize=${s.pageSize} reason=${s.reason}")
@@ -144,7 +146,7 @@ object FfmpegCheck {
             reader.start()
 
             if (!p.waitFor(10, TimeUnit.SECONDS)) {
-                runCatching { p.destroy() }
+                runCatching { p.destroyForcibly() }
                 return Status(false, page, "libffmpeg.so -version 10 秒没返回（卡住了）")
             }
             reader.join(1000)

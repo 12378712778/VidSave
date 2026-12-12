@@ -273,7 +273,31 @@ object FastExtractors {
         return resp.body
     }
 
-    /** 解析 GraphQL TweetResultByRestId：复用 [VideoJson.extract] 抓最高码率 MP4 */
+    private val QUOTED_STATUS_KEYS = arrayOf("quoted_tweet", "quoted_status", "quoted_status_result")
+
+    /** 递归剔除引用推文节点（syndication / v1.1 / GraphQL），避免把引用推文里的视频误当成本条推文视频 */
+    internal fun stripQuotedStatus(el: Any?): Any? {
+        when (el) {
+            is JSONObject -> {
+                for (k in QUOTED_STATUS_KEYS) {
+                    el.remove(k)
+                }
+                val keys = el.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    stripQuotedStatus(el.opt(key))
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until el.length()) {
+                    stripQuotedStatus(el.opt(i))
+                }
+            }
+        }
+        return el
+    }
+
+    /** 解析 GraphQL TweetResultByRestId：剔除引用推文后复用 [VideoJson.extract] 抓最高码率 MP4 */
     internal fun parseGraphqlAll(tweetId: String, body: String): List<FastMedia> = runCatching {
         val root = JSONObject(body)
         val result = root.optJSONObject("data")
@@ -285,9 +309,10 @@ object FastExtractors {
         } else {
             result
         }
+        stripQuotedStatus(tweet)
         val legacy = tweet.optJSONObject("legacy")
 
-        val urls = VideoJson.extract(body).map { it.url }
+        val urls = VideoJson.extract(tweet.toString()).map { it.url }
         if (urls.isEmpty()) return@runCatching emptyList()
 
         val user = tweet.optJSONObject("core")
@@ -321,9 +346,10 @@ object FastExtractors {
         Log.d(TAG, "GraphQL parse skipped for $tweetId: ${it.message}")
     }.getOrDefault(emptyList())
 
-    private fun parseXResponseAll(tweetId: String, body: String): List<FastMedia> = runCatching {
+    internal fun parseXResponseAll(tweetId: String, body: String): List<FastMedia> = runCatching {
         val json = JSONObject(body)
-        val hits = VideoJson.extract(body)
+        stripQuotedStatus(json)
+        val hits = VideoJson.extract(json.toString())
         val urls: List<String> = when {
             hits.isNotEmpty() -> hits.map { it.url }
             else -> listOfNotNull(bestMp4FromTopVideo(json))

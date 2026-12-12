@@ -11,6 +11,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,13 +22,12 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * 私密空间的存储层。
  *
- * 文件原样落在 `getExternalFilesDir/vault/`，这是**应用专属外部目录**：
- * Android 11+ 其他应用（含文件管理器、相册）连列目录都做不到，卸载应用才会被清掉。
- * 文件名换成随机 id，从名字看不出内容。
- *
- * v2.0.0 起不再加密 —— 目的是「藏起来」而不是「抗取证」。
- * 好处是导入是纯 rename（瞬间完成）、播放零解密。
- * 早期版本加密过的文件仍然能播能导出（[Item.encrypted] = true，走解密路径）。
+ * 4.4.7 起：
+ * - 私密目录迁至应用内部存储 `filesDir/vault/` 并自动写入 `.nomedia`；
+ * - [dataFile] 保留对旧外置目录 `getExternalFilesDir(null)/vault/` 的只读兜底查找，避免旧视频丢失；
+ * - 新入库（[importFile] / [register]）默认走 **VSE3 信封加密**落盘，磁盘文件名仅用随机 UUID（`${id}.vse`），
+ *   原始标题仅保存在内部元数据索引中，`encrypted = true`；
+ * - 保留明文 `.mp4`/`.ts` 与旧 VSE1/VSE2 文件的只读播放与导出兼容。
  */
 object VaultStore {
 
@@ -45,7 +46,11 @@ object VaultStore {
     private val SANITIZE_RE = Regex("[\\\\/:*?\"<>|]")
 
     /** 原子内存快照缓存：避免多线程预热与列表读取时出现撕裂读或重复解析 JSON */
-    private data class CacheSnapshot(val raw: String, val items: List<Item>, val byId: Map<String, Item> = items.associateBy { it.id })
+    private data class CacheSnapshot(
+        val raw: String,
+        val items: List<Item>,
+        val byId: Map<String, Item> = items.associateBy { it.id }
+    )
 
     @Volatile
     private var cache: CacheSnapshot? = null
@@ -57,6 +62,8 @@ object VaultStore {
     private var fileIndexDirPath: String = ""
     @Volatile
     private var fileIndexDirMtime: Long = -1L
+    @Volatile
+    private var fileIndexLegacyMtime: Long = -1L
 
     /** HLS 断点缓存体积 30s TTL 内存缓存 */
     @Volatile
@@ -73,7 +80,7 @@ object VaultStore {
         val addedAt: Long,
         val mime: String,
         val ext: String = "",
-        /** 老版本加密过的文件。新导入的都是 false */
+        /** 是否加密落盘（4.4.7+ 新入库默认走 VSE3 加密为 true；保留老明文文件只读兼容） */
         val encrypted: Boolean = false,
         /** 视频时长（毫秒）；-1 表示未探测，0 表示探测失败/无时长 */
         val durationMs: Long = -1L,
@@ -103,12 +110,65 @@ object VaultStore {
 
     // ---------------------------------------------------------------- 路径
 
+    /** 内部存储私密目录：`filesDir/vault/`，自动写入 `.nomedia` */
     fun dir(context: Context): File =
-        File(context.getExternalFilesDir(null) ?: context.filesDir, "vault").apply { mkdirs() }
+        File(context.filesDir, "vault").apply {
+            mkdirs()
+            ensureNoMedia(this)
+        }
+
+    /** 历史外置专属目录（只读兜底查找，避免升级后旧视频丢失） */
+    private fun legacyExternalDir(context: Context): File? =
+        context.getExternalFilesDir(null)?.let { extRoot ->
+            val legacy = File(extRoot, "vault")
+            if (legacy.absolutePath == File(context.filesDir, "vault").absolutePath) null else legacy
+        }
+
+    private fun ensureNoMedia(directory: File) {
+        val nomedia = File(directory, ".nomedia")
+        if (!nomedia.exists()) {
+            runCatching { nomedia.createNewFile() }
+        }
+    }
 
     /** 老格式解密出来的临时文件放这里 */
     fun tmpDir(context: Context): File =
         File(context.cacheDir, "vault_tmp").apply { mkdirs() }
+
+    /**
+     * 外部应用交接（如跳转 SubNova 导字幕）活跃临时文件的短暂豁免记录。
+     * 切后台时仅豁免该单条活跃交接文件（最长 30 分钟），其余 vault_tmp 与全部 vault_thumbs 仍立即清除；
+     * 回到 VidSave 前台、超时或清空私密空间时立刻删除。
+     */
+    @Volatile private var activeHandoffPath: String? = null
+    @Volatile private var activeHandoffAtMs: Long = 0L
+    private const val HANDOFF_TTL_MS = 30L * 60L * 1000L
+
+    fun markActiveHandoff(file: File) {
+        activeHandoffPath = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        activeHandoffAtMs = System.currentTimeMillis()
+    }
+
+    fun clearActiveHandoff(context: Context? = null) {
+        val path = activeHandoffPath
+        activeHandoffPath = null
+        activeHandoffAtMs = 0L
+        if (!path.isNullOrBlank()) {
+            runCatching { File(path).delete() }
+        }
+    }
+
+    private fun isExemptHandoff(file: File, now: Long): Boolean {
+        val target = activeHandoffPath ?: return false
+        val age = now - activeHandoffAtMs
+        if (age !in 0L until HANDOFF_TTL_MS) {
+            activeHandoffPath = null
+            activeHandoffAtMs = 0L
+            return false
+        }
+        val cand = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        return cand == target
+    }
 
     /** 列表缩略图磁盘缓存目录（避免每次重进私密空间重复解码视频帧） */
     fun thumbDir(context: Context): File =
@@ -122,46 +182,72 @@ object VaultStore {
             name.endsWith(".ytdl") ||
             name.endsWith(".temp") ||
             name.endsWith(".meta") ||
-            name.endsWith(".hls_tmp.ts")
+            name.endsWith(".hls_tmp.ts") ||
+            name.endsWith(".vse.tmp")
 
-    private fun refreshFileIndexIfNeeded(d: File) {
-        val path = d.absolutePath
-        val mtime = d.lastModified()
-        if (fileIndexDirPath == path && fileIndexDirMtime == mtime && fileIndexDirMtime >= 0L) return
-        synchronized(fileIndexLock) {
-            val freshMtime = d.lastModified()
-            if (fileIndexDirPath == path && fileIndexDirMtime == freshMtime && fileIndexDirMtime >= 0L) return
-            val freshMap = HashMap<String, File>()
-            runCatching {
-                d.listFiles()?.forEach { f ->
-                    if (!f.isFile) return@forEach
-                    val name = f.name
-                    if (name.startsWith(".") || isJunkVaultFile(name) || FRAGMENT_RE.containsMatchIn(name)) {
-                        return@forEach
-                    }
-                    val dot = name.indexOf('.')
-                    if (dot > 0) {
-                        val id = name.substring(0, dot)
-                        val prev = freshMap[id]
-                        if (prev == null || prev.extension.equals("vse", ignoreCase = true)) {
-                            freshMap[id] = f
-                        }
+    private fun scanDirIntoMap(d: File, target: HashMap<String, File>, overwriteExisting: Boolean) {
+        if (!d.isDirectory) return
+        runCatching {
+            d.listFiles()?.forEach { f ->
+                if (!f.isFile) return@forEach
+                val name = f.name
+                if (name.startsWith(".") || isJunkVaultFile(name) || FRAGMENT_RE.containsMatchIn(name)) {
+                    return@forEach
+                }
+                val dot = name.indexOf('.')
+                if (dot > 0) {
+                    val id = name.substring(0, dot)
+                    val prev = target[id]
+                    if (prev == null || (overwriteExisting && prev.extension.equals("vse", ignoreCase = true))) {
+                        target[id] = f
+                    } else if (overwriteExisting && f.extension.equals("vse", ignoreCase = true)) {
+                        target[id] = f
                     }
                 }
             }
+        }
+    }
+
+    private fun refreshFileIndexIfNeeded(d: File, legacy: File?) {
+        val path = d.absolutePath
+        val mtime = d.lastModified()
+        val legacyMtime = if (legacy != null && legacy.isDirectory) legacy.lastModified() else -1L
+        if (fileIndexDirPath == path &&
+            fileIndexDirMtime == mtime &&
+            fileIndexLegacyMtime == legacyMtime &&
+            fileIndexDirMtime >= 0L
+        ) {
+            return
+        }
+        synchronized(fileIndexLock) {
+            val freshMtime = d.lastModified()
+            val freshLegacyMtime = if (legacy != null && legacy.isDirectory) legacy.lastModified() else -1L
+            if (fileIndexDirPath == path &&
+                fileIndexDirMtime == freshMtime &&
+                fileIndexLegacyMtime == freshLegacyMtime &&
+                fileIndexDirMtime >= 0L
+            ) {
+                return
+            }
+            val freshMap = HashMap<String, File>()
+            // 先扫旧外置目录作为只读兜底，再扫内部存储目录覆盖（内部目录优先）
+            if (legacy != null && legacy.isDirectory) {
+                scanDirIntoMap(legacy, freshMap, overwriteExisting = true)
+            }
+            scanDirIntoMap(d, freshMap, overwriteExisting = true)
             fileIndex.clear()
             fileIndex.putAll(freshMap)
             fileIndexDirPath = path
             fileIndexDirMtime = freshMtime
+            fileIndexLegacyMtime = freshLegacyMtime
         }
     }
 
     /**
      * 实际数据文件。
      *
-     * 注意不能只按元数据拼路径 —— 老记录没有 [Item.ext] / [Item.encrypted] 字段，
-     * 解析时会默认成「加密遗留」，拼出 `<id>.vse` 但实际文件是 `<id>.mp4`。
-     * 优先 O(1) 命中进程级 [fileIndex] 与预期路径，未命中再按目录时间戳懒刷新一次索引。
+     * 优先在内部存储 `filesDir/vault/` 查找；未命中时对旧外置目录 `getExternalFilesDir(null)/vault/`
+     * 做只读兜底查找，保证升级后老用户的加密或明文视频不丢失。
      */
     fun dataFile(context: Context, item: Item): File {
         val d = dir(context)
@@ -174,8 +260,43 @@ object VaultStore {
             return expected
         }
 
+        // 检查同目录另一种扩展名（如老记录 metadata 标记偏差）
+        val altInternal = if (item.encrypted && item.ext.isNotBlank()) {
+            File(d, "${item.id}.${item.ext}")
+        } else if (!item.encrypted) {
+            File(d, "${item.id}.vse")
+        } else {
+            null
+        }
+        if (altInternal != null && altInternal.isFile) {
+            fileIndex[item.id] = altInternal
+            return altInternal
+        }
+
+        // 旧外置目录只读兜底
+        val legacy = legacyExternalDir(context)
+        if (legacy != null && legacy.isDirectory) {
+            val legacyExpected = File(legacy, "${item.id}.$suffix")
+            if (legacyExpected.isFile) {
+                fileIndex[item.id] = legacyExpected
+                return legacyExpected
+            }
+            val legacyVse = File(legacy, "${item.id}.vse")
+            if (legacyVse.isFile) {
+                fileIndex[item.id] = legacyVse
+                return legacyVse
+            }
+            if (item.ext.isNotBlank()) {
+                val legacyPlain = File(legacy, "${item.id}.${item.ext}")
+                if (legacyPlain.isFile) {
+                    fileIndex[item.id] = legacyPlain
+                    return legacyPlain
+                }
+            }
+        }
+
         // 元数据不准时兜底：按目录时间戳增量刷新一次索引，O(1) 命中
-        refreshFileIndexIfNeeded(d)
+        refreshFileIndexIfNeeded(d, legacy)
         fileIndex[item.id]?.takeIf { it.isFile }?.let { return it }
         return expected
     }
@@ -184,7 +305,7 @@ object VaultStore {
     private fun looksLikeMedia(file: File): Boolean {
         if (!file.isFile || file.length() < 12) return false
         return runCatching {
-            java.io.FileInputStream(file).use { fis ->
+            FileInputStream(file).use { fis ->
                 val head = ByteArray(564)
                 var n = 0
                 while (n < head.size) {
@@ -196,8 +317,10 @@ object VaultStore {
 
                 fun u(i: Int): Int = head[i].toInt() and 0xFF
 
-                // 显式排除 VSE2 加密头，避免密文偶发命中媒体魔数
-                if (u(0) == 'V'.code && u(1) == 'S'.code && u(2) == 'E'.code && u(3) == '2'.code) {
+                // 显式排除 VSE2 / VSE3 加密头，避免密文偶发命中媒体魔数
+                if (u(0) == 'V'.code && u(1) == 'S'.code && u(2) == 'E'.code &&
+                    (u(3) == '2'.code || u(3) == '3'.code)
+                ) {
                     return@use false
                 }
 
@@ -335,25 +458,84 @@ object VaultStore {
     fun newId(): String = UUID.randomUUID().toString().replace("-", "")
 
     /**
-     * 文件已经躺在私密目录里时，只做登记、不搬动。
+     * 下载落盘后入库登记：默认走 **VSE3 信封加密**落盘为 `${id}.vse` 并删除明文原文件；
+     * 原始标题仅存内部元数据索引，`encrypted = true`。
      *
-     * 这是「直接下到私密空间」的关键：yt-dlp 的 -o 直接指向 vault 目录，
-     * 下完这里登记一下就算入库，中间没有任何可能失败的搬运环节。
-     * 耗时 IO 探测（probeDurationMs）放在锁外，避免阻塞并发元数据的读写。
+     * 若当前环境无 Keystore（如 JVM 单测环境），则保留明文文件兼容。
      */
     fun register(context: Context, id: String, file: File, displayName: String): Item {
+        val name = displayName.ifBlank { file.name }
+        val ext = file.extension.lowercase(Locale.ROOT).ifBlank { "mp4" }
+        val mime = MediaExport.mimeOf(file)
+        val plainSize = file.length()
+        val vaultDir = dir(context)
+
+        // 已是分块密文（VSE2/VSE3）时直接登记
+        if (VaultChunked.isChunked(file)) {
+            val dstVse = File(vaultDir, "$id.vse")
+            val finalFile = if (file.absolutePath != dstVse.absolutePath && moveInto(file, dstVse)) {
+                dstVse
+            } else {
+                file
+            }
+            val hdr = VaultChunked.openHeader(finalFile)
+            val item = Item(
+                id = id,
+                name = name,
+                sizeBytes = hdr?.plainSize ?: finalFile.length(),
+                addedAt = System.currentTimeMillis(),
+                mime = mime,
+                ext = ext,
+                encrypted = true,
+                durationMs = -1L
+            )
+            if (finalFile.isFile) fileIndex[id] = finalFile
+            add(context, item)
+            return item
+        }
+
         val durationMs = probeDurationMs(file)
+        var finalFile = file
+        var encrypted = false
+
+        if (VaultCrypto.isAvailable()) {
+            if (!file.isFile || plainSize <= 0L) {
+                runCatching { file.delete() }
+                throw IOException("私密空间加密失败")
+            }
+            val dstVse = File(vaultDir, "$id.vse")
+            val tmpVse = File(vaultDir, ".enc_$id.vse.tmp")
+            var encryptError: Throwable? = null
+            val ok = try {
+                VaultChunked.encrypt(file, tmpVse, name) && tmpVse.renameTo(dstVse)
+            } catch (e: Throwable) {
+                encryptError = e
+                Log.e(TAG, "vault register vse3 encrypt failed: $id", e)
+                false
+            } finally {
+                if (tmpVse.exists()) runCatching { tmpVse.delete() }
+            }
+            if (!ok) {
+                runCatching { dstVse.delete() }
+                runCatching { file.delete() }
+                throw IOException("私密空间加密失败", encryptError)
+            }
+            runCatching { file.delete() }
+            finalFile = dstVse
+            encrypted = true
+        }
+
         val item = Item(
             id = id,
-            name = displayName.ifBlank { file.name },
-            sizeBytes = file.length(),
+            name = name,
+            sizeBytes = plainSize,
             addedAt = System.currentTimeMillis(),
-            mime = MediaExport.mimeOf(file),
-            ext = file.extension.lowercase(Locale.ROOT).ifBlank { "mp4" },
-            encrypted = false,
+            mime = mime,
+            ext = ext,
+            encrypted = encrypted,
             durationMs = durationMs
         )
-        if (file.isFile) fileIndex[id] = file
+        if (finalFile.isFile) fileIndex[id] = finalFile
         add(context, item)
         return item
     }
@@ -408,7 +590,6 @@ object VaultStore {
         if (changedCount > 0) write(context, updated)
         return changedCount
     }
-
 
     /** 切换星标收藏状态，返回切换后的新状态 */
     @Synchronized
@@ -475,7 +656,7 @@ object VaultStore {
         return changed
     }
 
-    /** 清掉下载中断留下的碎片（.part / .ytdl / .temp / .hls_tmp.ts / 僵尸空文件 / yt-dlp 的 .f137.mp4 中间片） */
+    /** 清掉下载中断留下的碎片（.part / .ytdl / .temp / .hls_tmp.ts / .vse.tmp / 僵尸空文件 / yt-dlp 的 .f137.mp4 中间片） */
     fun cleanPartials(context: Context, keepIds: Set<String> = emptySet()) {
         val now = System.currentTimeMillis()
         val zeroByteGraceMs = 5 * 60_000L
@@ -484,6 +665,7 @@ object VaultStore {
             dir(context).listFiles()?.forEach { f ->
                 if (!f.isFile) return@forEach
                 val name = f.name
+                if (name == ".nomedia") return@forEach
                 if (keepIds.isNotEmpty() && keepIds.any { id -> id.isNotBlank() && name.startsWith("$id.") }) {
                     return@forEach
                 }
@@ -492,6 +674,7 @@ object VaultStore {
                     name.endsWith(".ytdl") ||
                     name.endsWith(".temp") ||
                     name.endsWith(".hls_tmp.ts") ||
+                    name.endsWith(".vse.tmp") ||
                     staleEmpty ||
                     FRAGMENT_RE.containsMatchIn(name)
                 if (junk && runCatching { f.delete() }.getOrDefault(false)) {
@@ -508,13 +691,18 @@ object VaultStore {
 
     private fun hlsCacheDirs(context: Context): List<File> {
         val found = ArrayList<File>()
-        runCatching {
-            dir(context).listFiles()?.forEach { f ->
-                if (f.isDirectory && f.name.startsWith(HLS_CACHE_PREFIX)) {
-                    found += f
+        fun scanHls(parent: File?) {
+            if (parent == null || !parent.isDirectory) return
+            runCatching {
+                parent.listFiles()?.forEach { f ->
+                    if (f.isDirectory && f.name.startsWith(HLS_CACHE_PREFIX)) {
+                        found += f
+                    }
                 }
             }
         }
+        scanHls(dir(context))
+        scanHls(legacyExternalDir(context))
         runCatching {
             val base = context.getExternalFilesDir(null) ?: context.filesDir
             val workDir = File(base, "work")
@@ -577,10 +765,10 @@ object VaultStore {
     }
 
     /**
-     * 把文件收进私密空间。
+     * 把文件收进私密空间：默认走 **VSE3 信封加密**落盘为 `filesDir/vault/${id}.vse`，
+     * 原始标题仅存内部元数据索引，`encrypted = true`，加密完成后删除源文件。
      *
-     * 新旧两版并存：老调用方（还带着加密流程的）走 [importEncrypted]，
-     * 现在的默认路径是直接搬文件 —— 同分区 rename，毫秒级。
+     * 若当前环境无 Keystore（如 JVM 单测），降级为同目录移动落盘以保持单测兼容。
      */
     suspend fun importFile(
         context: Context,
@@ -589,10 +777,46 @@ object VaultStore {
     ): Item? = withContext(Dispatchers.IO) {
         if (!src.isFile || src.length() == 0L) return@withContext null
 
-        val id = UUID.randomUUID().toString().replace("-", "")
+        val id = newId()
         val ext = src.extension.lowercase(Locale.ROOT).ifBlank { "mp4" }
-        val dst = File(dir(context), "$id.$ext")
+        val name = displayName.ifBlank { src.name }
+        val mime = MediaExport.mimeOf(src)
+        val plainSize = src.length()
+        val durationMs = probeDurationMs(src)
+        val vaultDir = dir(context)
 
+        if (VaultCrypto.isAvailable()) {
+            val dstVse = File(vaultDir, "$id.vse")
+            val tmpVse = File(vaultDir, ".enc_$id.vse.tmp")
+            val ok = try {
+                VaultChunked.encrypt(src, tmpVse, name) && tmpVse.renameTo(dstVse)
+            } catch (e: Throwable) {
+                Log.e(TAG, "vault import vse3 encrypt failed: ${src.name}", e)
+                false
+            } finally {
+                if (tmpVse.exists()) runCatching { tmpVse.delete() }
+            }
+            if (!ok) {
+                runCatching { dstVse.delete() }
+                return@withContext null
+            }
+            runCatching { src.delete() }
+            val item = Item(
+                id = id,
+                name = name,
+                sizeBytes = plainSize,
+                addedAt = System.currentTimeMillis(),
+                mime = mime,
+                ext = ext,
+                encrypted = true,
+                durationMs = durationMs
+            )
+            fileIndex[id] = dstVse
+            add(context, item)
+            return@withContext item
+        }
+
+        val dst = File(vaultDir, "$id.$ext")
         val moved = moveInto(src, dst)
         if (!moved) {
             Log.e(TAG, "vault import failed: ${src.name}")
@@ -601,13 +825,13 @@ object VaultStore {
 
         val item = Item(
             id = id,
-            name = displayName.ifBlank { src.name },
+            name = name,
             sizeBytes = dst.length(),
             addedAt = System.currentTimeMillis(),
             mime = MediaExport.mimeOf(dst),
             ext = ext,
             encrypted = false,
-            durationMs = probeDurationMs(dst)
+            durationMs = durationMs
         )
         fileIndex[id] = dst
         add(context, item)
@@ -647,7 +871,7 @@ object VaultStore {
      * 播放用路径。**按文件内容判断，不信元数据** ——
      * 元数据可能因为版本迁移标错，但文件头不会撒谎。
      *
-     * @return 明文媒体文件路径；需要解密（分块或整块）则返回 null
+     * @return 明文媒体文件路径；需要解密（VSE3/VSE2 分块或 VSE1 整块）则返回 null
      */
     fun playablePath(context: Context, item: Item): String? {
         val f = dataFile(context, item)
@@ -656,7 +880,7 @@ object VaultStore {
         return if (looksLikeMedia(f)) f.absolutePath else null
     }
 
-    /** 分块加密文件的流式数据源（VSE2 才支持） */
+    /** 分块加密文件的流式数据源（支持 VSE3 与 VSE2） */
     fun openMediaSource(context: Context, item: Item): VaultChunked.MediaSource? {
         val f = dataFile(context, item)
         if (!f.isFile) return null
@@ -681,7 +905,7 @@ object VaultStore {
         } catch (e: CancellationException) {
             runCatching { tmp.delete() }
             throw e
-        } catch (e: Throwable) {
+        } catch (_: Throwable) {
             runCatching { tmp.delete() }
             return@withContext null
         }
@@ -745,15 +969,25 @@ object VaultStore {
         return toDelete.size
     }
 
-    /** 清空：删所有数据 + 元数据 */
+    /** 清空：删所有数据 + 元数据（含旧外置目录残余） */
     @Synchronized
     fun clearAll(context: Context) {
-        runCatching { dir(context).listFiles()?.forEach { it.deleteRecursively() } }
-        runCatching { thumbDir(context).listFiles()?.forEach { it.delete() } }
+        val internal = dir(context)
+        runCatching {
+            internal.listFiles()?.forEach { f ->
+                if (f.name != ".nomedia") f.deleteRecursively()
+            }
+        }
+        ensureNoMedia(internal)
+        legacyExternalDir(context)?.let { legacy ->
+            runCatching { legacy.listFiles()?.forEach { it.deleteRecursively() } }
+        }
+        clearTransientCaches(context)
         Prefs.clearAllPlaybackPositions(context)
         fileIndex.clear()
         fileIndexDirPath = ""
         fileIndexDirMtime = -1L
+        fileIndexLegacyMtime = -1L
         cachedHlsBytes = -1L
         cachedHlsAtMs = 0L
         cachedHlsBasePath = ""
@@ -761,18 +995,35 @@ object VaultStore {
         write(context, emptyList())
     }
 
+    /** 立即强制清空 `cache/vault_tmp/` 与 `cache/vault_thumbs/`（不再跳过 30 分钟内文件） */
+    fun clearTransientCaches(context: Context, includeHandoff: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (includeHandoff) {
+            clearActiveHandoff(context)
+        }
+        runCatching {
+            tmpDir(context).listFiles()?.forEach { f ->
+                if (!includeHandoff && isExemptHandoff(f, now)) return@forEach
+                f.deleteRecursively()
+            }
+        }
+        runCatching {
+            thumbDir(context).listFiles()?.forEach { it.deleteRecursively() }
+        }
+    }
+
     /** 连加密密钥一起销毁 */
     fun wipeEverything(context: Context) {
         clearAll(context)
         VaultCrypto.destroyKey()
         VaultAuth.reset(context)
-        cleanTmp(context, force = true)
+        clearTransientCaches(context, includeHandoff = true)
     }
 
     /**
      * 清理老格式解密产生的临时文件。
-     * 默认（force = false，供 onPause/lock 调用）保留 30 分钟内刚生成的临时文件，
-     * 防止跳转 SubNova 导字幕时被切后台锁屏竞态删掉。
+     * 默认（force = false，供启动预热等调用）保留 30 分钟内刚生成的临时文件，
+     * 防止跳转 SubNova 导字幕时被竞态删掉；锁屏及清空时统一走 [clearTransientCaches]。
      */
     fun cleanTmp(context: Context, force: Boolean = false) {
         val now = System.currentTimeMillis()

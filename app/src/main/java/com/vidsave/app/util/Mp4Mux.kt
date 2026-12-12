@@ -61,7 +61,8 @@ object Mp4Mux {
     internal class PtsNormalizer(
         trackCount: Int,
         private val isVideoTrack: BooleanArray,
-        initialBasePtsUs: Long = Long.MIN_VALUE
+        initialBasePtsUs: Long = Long.MIN_VALUE,
+        private val trackInitialBasePtsUs: LongArray? = null
     ) {
         companion object {
             private const val BACKWARD_DISCONTINUITY_US = 1_000_000L
@@ -70,11 +71,18 @@ object Mp4Mux {
             private const val DEFAULT_AUDIO_DELTA_US = 23_220L
         }
 
+        private val primaryTrackIndex: Int = isVideoTrack.indexOfFirst { it }.let { if (it >= 0) it else 0 }
         private var globalBasePtsUs: Long = if (initialBasePtsUs >= 0L) initialBasePtsUs else Long.MIN_VALUE
         private val lastRawPtsUs = LongArray(trackCount) { Long.MIN_VALUE }
         private val lastOutPtsUs = LongArray(trackCount) { Long.MIN_VALUE }
         private val trackShiftUs = LongArray(trackCount) { 0L }
         private val minOutFloorUs = LongArray(trackCount) { 0L }
+        private val discWindowEndUs = LongArray(trackCount) { Long.MIN_VALUE }
+        private val trackDiscEpoch = IntArray(trackCount) { 0 }
+        private var sharedDiscEpoch: Int = 0
+        private var sharedDiscShiftUs: Long = 0L
+        private var sharedDiscRawPtsUs: Long = Long.MIN_VALUE
+        private var sharedDiscFromPrimary: Boolean = false
 
         fun normalize(trackIndex: Int, rawPtsUs: Long): Long {
             val isVideo = trackIndex in isVideoTrack.indices && isVideoTrack[trackIndex]
@@ -90,6 +98,7 @@ object Mp4Mux {
             if (globalBasePtsUs == Long.MIN_VALUE) {
                 globalBasePtsUs = rawPtsUs
             }
+            val basePtsUs = trackInitialBasePtsUs?.getOrNull(trackIndex)?.takeIf { it >= 0L } ?: globalBasePtsUs
 
             val prevRaw = lastRawPtsUs[trackIndex]
             val prevOut = lastOutPtsUs[trackIndex]
@@ -103,23 +112,63 @@ object Mp4Mux {
                 }
                 if (isDiscontinuous) {
                     // 命中 #EXT-X-DISCONTINUITY（视频回退 > 1s / 前跳 > 10s；音频任意回退 / 前跳 > 10s）：
-                    // 从上一帧平滑续接，并锁定输出下界，防止紧随其后的 B 帧时间戳跌破前一段 prevOut
-                    val targetOut = prevOut + stepUs
-                    trackShiftUs[trackIndex] = targetOut - (rawPtsUs - globalBasePtsUs)
+                    // 多轨不连续时优先复用主参考轨（视频轨）或首个触发不连续轨的同步 shift，减少音画漂移累积；
+                    // 若同步后的时间戳不满足单调递增或跳变过大，则回退当前轨平滑续接，并锁定输出下界与 B 帧重排窗口。
+                    val canAdoptShared = trackDiscEpoch[trackIndex] < sharedDiscEpoch &&
+                        sharedDiscRawPtsUs != Long.MIN_VALUE &&
+                        abs(rawPtsUs - sharedDiscRawPtsUs) <= BACKWARD_DISCONTINUITY_US &&
+                        (sharedDiscFromPrimary || trackIndex != primaryTrackIndex || lastRawPtsUs.size > 1)
+                    var adopted = false
+                    var discAnchorOut = prevOut + stepUs
+                    if (canAdoptShared) {
+                        val syncedOut = rawPtsUs - basePtsUs + sharedDiscShiftUs
+                        if (syncedOut > prevOut && syncedOut - prevOut <= BACKWARD_DISCONTINUITY_US) {
+                            trackShiftUs[trackIndex] = sharedDiscShiftUs
+                            trackDiscEpoch[trackIndex] = sharedDiscEpoch
+                            discAnchorOut = syncedOut
+                            adopted = true
+                        }
+                    }
+                    if (!adopted) {
+                        val targetOut = prevOut + stepUs
+                        val newShift = targetOut - (rawPtsUs - basePtsUs)
+                        trackShiftUs[trackIndex] = newShift
+                        discAnchorOut = targetOut
+                        if (trackIndex == primaryTrackIndex || trackDiscEpoch[trackIndex] >= sharedDiscEpoch) {
+                            sharedDiscEpoch++
+                            sharedDiscShiftUs = newShift
+                            sharedDiscRawPtsUs = rawPtsUs
+                            sharedDiscFromPrimary = (trackIndex == primaryTrackIndex)
+                            trackDiscEpoch[trackIndex] = sharedDiscEpoch
+                        }
+                    }
                     minOutFloorUs[trackIndex] = maxOf(minOutFloorUs[trackIndex], prevOut + 1L)
+                    discWindowEndUs[trackIndex] = discAnchorOut - 1L
                 }
             } else if (prevRaw == Long.MIN_VALUE && prevOut != Long.MIN_VALUE) {
                 // 首帧（或前几帧）rawPtsUs < 0 已占用 [0..prevOut]，首个正常帧若 <= prevOut 会撞成重复 0L，平滑续接
-                val candidate = rawPtsUs - globalBasePtsUs + trackShiftUs[trackIndex]
+                val candidate = rawPtsUs - basePtsUs + trackShiftUs[trackIndex]
                 if (candidate <= prevOut) {
                     val targetOut = prevOut + stepUs
-                    trackShiftUs[trackIndex] = targetOut - (rawPtsUs - globalBasePtsUs)
+                    trackShiftUs[trackIndex] = targetOut - (rawPtsUs - basePtsUs)
                 }
                 minOutFloorUs[trackIndex] = maxOf(minOutFloorUs[trackIndex], prevOut + 1L)
             }
 
             val floorUs = minOutFloorUs[trackIndex]
-            var outPts = (rawPtsUs - globalBasePtsUs + trackShiftUs[trackIndex]).coerceAtLeast(floorUs)
+            val computedOut = rawPtsUs - basePtsUs + trackShiftUs[trackIndex]
+            var outPts = if (isVideo && computedOut < floorUs && discWindowEndUs[trackIndex] > floorUs) {
+                // 不连续切点后的 Open-GOP B 帧：按原始相对偏移线性映射到 (prevOut, newIFrame) 重排窗口内，
+                // 既绝不跌破前一段 prevOut，也避免多个 B 帧被硬压成重复的 prevOut + 1L
+                val windowSpan = discWindowEndUs[trackIndex] - floorUs
+                val mappedOffset = (
+                    (BACKWARD_DISCONTINUITY_US + (computedOut - floorUs))
+                        .coerceIn(0L, BACKWARD_DISCONTINUITY_US - 1L) * windowSpan
+                    ) / BACKWARD_DISCONTINUITY_US
+                floorUs + mappedOffset
+            } else {
+                computedOut.coerceAtLeast(floorUs)
+            }
 
             if (!isVideo && prevOut != Long.MIN_VALUE && outPts <= prevOut) {
                 // 音频没有 B 帧，必须严格单调递增，避免 MPEG4Writer 写出 0 增量或倒退导致时钟卡死
@@ -286,15 +335,11 @@ object Mp4Mux {
             started = true
 
             val info = MediaCodec.BufferInfo()
-            val vNormalizer = PtsNormalizer(
-                trackCount = 1,
-                isVideoTrack = booleanArrayOf(true),
-                initialBasePtsUs = vBasePtsUs
-            )
-            val aNormalizer = PtsNormalizer(
-                trackCount = 1,
-                isVideoTrack = booleanArrayOf(false),
-                initialBasePtsUs = aBasePtsUs
+            val normalizer = PtsNormalizer(
+                trackCount = 2,
+                isVideoTrack = booleanArrayOf(true, false),
+                initialBasePtsUs = if (sameTimeBase) vBasePtsUs else Long.MIN_VALUE,
+                trackInitialBasePtsUs = if (sameTimeBase) null else longArrayOf(vBasePtsUs, aBasePtsUs)
             )
 
             var vEof = false
@@ -307,15 +352,15 @@ object Mp4Mux {
             fun primeHead(isVideo: Boolean) {
                 val queue = if (isVideo) vQueue else aQueue
                 val ex = if (isVideo) vEx else aEx
-                val norm = if (isVideo) vNormalizer else aNormalizer
+                val trackIdx = if (isVideo) 0 else 1
                 val nextBuffered = queue.peekFirst()
                 if (nextBuffered != null) {
-                    val pts = norm.normalize(0, nextBuffered.ptsUs)
+                    val pts = normalizer.normalize(trackIdx, nextBuffered.ptsUs)
                     if (isVideo) vNormTime = pts else aNormTime = pts
                 } else if (ex.sampleTrackIndex < 0) {
                     if (isVideo) vEof = true else aEof = true
                 } else {
-                    val pts = norm.normalize(0, ex.sampleTime)
+                    val pts = normalizer.normalize(trackIdx, ex.sampleTime)
                     if (isVideo) vNormTime = pts else aNormTime = pts
                 }
             }

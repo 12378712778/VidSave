@@ -3,6 +3,7 @@ package com.vidsave.app
 import com.vidsave.app.util.EdgeToEdgeHelper
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -24,18 +25,20 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.button.MaterialButton
 import com.vidsave.app.databinding.ActivitySniffBinding
 import com.vidsave.app.util.CookieStore
-import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
 import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VideoJson
 import java.net.URI
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * 内置浏览器 + 双通道嗅探。
@@ -48,11 +51,22 @@ import java.util.concurrent.Executors
 class SniffActivity : AppCompatActivity() {
 
     companion object {
+        private const val BRIDGE_NAME = "VidSaveBridge"
         private const val MAX_ITEMS = 200
         private const val MAX_PAYLOAD = 3_000_000
+        private const val MAX_URL_LENGTH = 4096
         /** 主页输入框里已经粘了链接时，直接带过来打开，省得再输一遍 */
         const val EXTRA_START_URL = "start_url"
         private val HANDLE_RE = Regex("^[A-Za-z0-9_]{1,15}$")
+
+        internal fun isAllowedXHost(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            val uri = runCatching { URI(url) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+            return host == "x.com" || host == "twitter.com" ||
+                host.endsWith(".x.com") || host.endsWith(".twitter.com")
+        }
     }
 
     private lateinit var b: ActivitySniffBinding
@@ -63,17 +77,20 @@ class SniffActivity : AppCompatActivity() {
         val url: String,
         val priority: Int,
         val fromApi: Boolean,
-        val summary: String
+        val summary: String,
+        val referer: String?
     )
 
     private class RowBind(var url: String = "", var referer: String? = null)
 
     private val found = Collections.synchronizedMap(LinkedHashMap<String, Found>())
-    private val persisted = HashSet<String>()
     private var uiScheduled = false
     private var desktopUa = false
     private var autoScrolling = false
     private var cookiesSynced = false
+
+    @Volatile
+    private var currentPageUrl: String? = null
 
     private val mobileUa =
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
@@ -90,6 +107,17 @@ class SniffActivity : AppCompatActivity() {
         b = ActivitySniffBinding.inflate(layoutInflater)
         setContentView(b.root)
         EdgeToEdgeHelper.applySystemBarPadding(b.root)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (b.webView.canGoBack()) {
+                    b.webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
 
         b.btnGo.setOnClickListener { openInput() }
         b.etUrl.setOnEditorActionListener { _, _, _ ->
@@ -110,11 +138,31 @@ class SniffActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         parser.shutdownNow()
         runCatching {
-            b.webView.loadUrl("about:blank")
-            b.webView.stopLoading()
-            b.webView.destroy()
+            val wv = b.webView
+            wv.stopLoading()
+            wv.removeJavascriptInterface(BRIDGE_NAME)
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
         }
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ 校验
+
+    private fun isValidHttpUrl(url: String?): Boolean {
+        if (url.isNullOrBlank() || url.length > MAX_URL_LENGTH) return false
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+    }
+
+    private fun runOnParser(block: () -> Unit) {
+        if (parser.isShutdown) return
+        try {
+            parser.execute(block)
+        } catch (_: RejectedExecutionException) {
+            // Activity 销毁后忽略迟到任务
+        }
     }
 
     // ------------------------------------------------------------------ WebView
@@ -128,7 +176,7 @@ class SniffActivity : AppCompatActivity() {
         s.loadsImagesAutomatically = true
         s.useWideViewPort = true
         s.loadWithOverviewMode = true
-        s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         s.userAgentString = if (desktopUa) desktopUaString else mobileUa
 
         CookieManager.getInstance().apply {
@@ -136,7 +184,7 @@ class SniffActivity : AppCompatActivity() {
             setAcceptThirdPartyCookies(b.webView, true)
         }
 
-        b.webView.addJavascriptInterface(Bridge(), "VidSaveBridge")
+        b.webView.addJavascriptInterface(Bridge(), BRIDGE_NAME)
 
         b.webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -147,14 +195,33 @@ class SniffActivity : AppCompatActivity() {
                 if (!u.isNullOrBlank()) {
                     // 顺手学习 X 最新的 GraphQL queryId（TweetResultByRestId），供直连快通道使用
                     Prefs.captureXGraphqlQueryId(this@SniffActivity, u)
-                    consider(u, fromApi = false)
+                    val referer = request.requestHeaders?.get("Referer")
+                        ?: request.requestHeaders?.get("referer")
+                        ?: currentPageUrl
+                    consider(u, fromApi = false, referer = referer)
                 }
                 return null
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (!url.isNullOrBlank()) currentPageUrl = url
+                if (isAllowedXHost(url)) {
+                    runCatching { view?.evaluateJavascript(hookJs, null) }
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (!url.isNullOrBlank()) currentPageUrl = url
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                injectHook()
+                if (!url.isNullOrBlank()) currentPageUrl = url
+                if (isAllowedXHost(url)) {
+                    injectHook()
+                }
                 syncCookies(url)
             }
 
@@ -188,10 +255,13 @@ class SniffActivity : AppCompatActivity() {
 
     private fun openUrl(raw: String) {
         val url = when {
-            raw.startsWith("http://") || raw.startsWith("https://") -> raw
+            raw.startsWith("http://", ignoreCase = true) -> MainActivity.upgradeHttpToHttps(raw)
+            raw.startsWith("https://", ignoreCase = true) -> raw
             raw.contains(".") && !raw.contains(" ") -> "https://$raw"
             else -> "https://www.google.com/search?q=" + android.net.Uri.encode(raw)
         }
+        // 导航前先清空，避免 loadUrl 尚未跳转前旧页面或中间页借用新 URL 绕过白名单
+        currentPageUrl = null
         b.etUrl.setText(url)
         b.etUrl.clearFocus()
         b.webView.loadUrl(url)
@@ -214,11 +284,10 @@ class SniffActivity : AppCompatActivity() {
      * 于是报 "No video could be found in this tweet"。这里把 cookies 打通。
      */
     private fun syncCookies(url: String?) {
-        if (url.isNullOrBlank()) return
-        if (!url.contains("x.com") && !url.contains("twitter.com")) return
+        if (!isAllowedXHost(url)) return
 
         val appCtx = applicationContext
-        parser.execute {
+        runOnParser {
             runCatching {
                 val r = CookieStore.exportFromWebView(appCtx, CookieStore.X_URLS)
                 if (r.hasAuthToken && !cookiesSynced) {
@@ -282,8 +351,28 @@ class SniffActivity : AppCompatActivity() {
     private val scrollJs: String = """
         (function(){
           if (window.__vsScroll) clearInterval(window.__vsScroll);
+          var steps = 0;
+          var maxSteps = 80;
+          var lastHeight = 0;
+          var stuckCount = 0;
           window.__vsScroll = setInterval(function(){
-            window.scrollTo(0, document.documentElement.scrollHeight);
+            var doc = document.documentElement;
+            var h = doc ? doc.scrollHeight : 0;
+            var atBottom = (window.innerHeight + window.scrollY) >= (h - 4);
+            if (h === lastHeight && atBottom) {
+              stuckCount++;
+            } else {
+              stuckCount = 0;
+            }
+            lastHeight = h;
+            steps++;
+            if (steps >= maxSteps || stuckCount >= 5) {
+              clearInterval(window.__vsScroll);
+              window.__vsScroll = null;
+              try { window.VidSaveBridge.onScrollStopped(); } catch(e){}
+              return;
+            }
+            window.scrollTo(0, h);
           }, 1400);
         })();
     """.trimIndent()
@@ -297,28 +386,49 @@ class SniffActivity : AppCompatActivity() {
     private inner class Bridge {
         @JavascriptInterface
         fun onPayload(text: String?) {
+            val pageUrl = currentPageUrl
+            if (!isAllowedXHost(pageUrl)) return
             if (text.isNullOrBlank() || text.length > MAX_PAYLOAD) return
-            parser.execute {
+            runOnParser {
                 val hits = runCatching { VideoJson.extract(text) }.getOrDefault(emptyList())
-                if (hits.isEmpty()) return@execute
+                if (hits.isEmpty()) return@runOnParser
 
                 var added = 0
                 synchronized(found) {
                     for (h in hits) {
                         if (found.size >= MAX_ITEMS) break
+                        if (!isValidHttpUrl(h.url)) continue
                         if (found.containsKey(h.url)) continue
-                        found[h.url] = Found(h.url, 1000 + h.bitrate / 1000, fromApi = true, summary = describe(h.url, true))
+                        found[h.url] = Found(
+                            url = h.url,
+                            priority = 1000 + h.bitrate / 1000,
+                            fromApi = true,
+                            summary = describe(h.url, true),
+                            referer = pageUrl
+                        )
                         added++
                     }
                 }
                 if (added > 0) scheduleRefresh()
             }
         }
+
+        @JavascriptInterface
+        fun onScrollStopped() {
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (autoScrolling) {
+                    autoScrolling = false
+                    b.btnAutoScroll.text = "自动滚动"
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ 嗅探收集
 
-    private fun consider(url: String, fromApi: Boolean) {
+    private fun consider(url: String, fromApi: Boolean, referer: String?) {
+        if (!isValidHttpUrl(url)) return
         // 按扩展名过滤只对老式站有效：带签名的播放列表常常没有 .m3u8 后缀
         val l = url.lowercase()
         val base = LinkParser.sniffPriority(url)
@@ -335,7 +445,7 @@ class SniffActivity : AppCompatActivity() {
         synchronized(found) {
             if (found.containsKey(url)) return
             if (found.size >= MAX_ITEMS) return
-            found[url] = Found(url, p, fromApi, describe(url, fromApi))
+            found[url] = Found(url, p, fromApi, describe(url, fromApi), referer)
         }
         scheduleRefresh()
     }
@@ -362,9 +472,6 @@ class SniffActivity : AppCompatActivity() {
         }
         if (b.tvFound.text != header) b.tvFound.text = header
 
-        persistNew(items)
-
-        val referer = b.webView.url
         val existingCount = b.mediaList.childCount
         // 复用已创建的列表行 View 与点击绑定，避免每次刷新重复构造 URI 与 200 个闭包
         items.forEachIndexed { idx, item ->
@@ -411,36 +518,13 @@ class SniffActivity : AppCompatActivity() {
                 b.mediaList.addView(row)
             }
             bind.url = item.url
-            bind.referer = referer
+            bind.referer = item.referer
             val label = "${idx + 1}. ${item.summary}"
             if (title.text != label) title.text = label
         }
         if (existingCount > items.size) {
             b.mediaList.removeViews(items.size, existingCount - items.size)
         }
-    }
-
-    /** 抓到的地址落盘，X 官方不给观看记录，这里自己留一份 */
-    private fun persistNew(items: List<Found>) {
-        val fresh = ArrayList<HistoryStore.Item>(16)
-        for (it in items) {
-            if (!persisted.add(it.url)) continue
-            fresh += HistoryStore.Item(
-                url = it.url,
-                title = HistoryStore.tailOf(it.url),
-                pageUrl = b.webView.url.orEmpty(),
-                kind = HistoryStore.kindOfUrl(it.url),
-                host = HistoryStore.hostOf(it.url),
-                foundAt = System.currentTimeMillis(),
-                status = HistoryStore.STATUS_NEW,
-                fileName = "",
-                sizeBytes = 0L
-            )
-            if (fresh.size >= 40) break
-        }
-        if (fresh.isEmpty()) return
-        val appCtx = applicationContext
-        parser.execute { runCatching { HistoryStore.recordMany(appCtx, fresh) } }
     }
 
     private fun describe(url: String, fromApi: Boolean): String {
@@ -495,15 +579,20 @@ class SniffActivity : AppCompatActivity() {
         if (s.isEmpty()) return null
         if (s.startsWith("@")) s = s.substring(1)
 
-        if (s.startsWith("http")) {
-            val base = s.substringBefore('?').trimEnd('/')
-            if (base.contains("/media")) return base
-            return "$base/media"
-        }
         if (HANDLE_RE.matches(s)) {
             return "https://x.com/$s/media"
         }
-        return null
+
+        val withScheme = when {
+            s.startsWith("http://", ignoreCase = true) ||
+                s.startsWith("https://", ignoreCase = true) -> s
+            s.contains(".") && !s.contains(" ") -> "https://$s"
+            else -> return null
+        }
+        if (!isAllowedXHost(withScheme)) return null
+        val base = withScheme.substringBefore('?').substringBefore('#').trimEnd('/')
+        if (base.endsWith("/media") || base.contains("/media/")) return base
+        return "$base/media"
     }
 
     private fun startBulk(url: String) {
@@ -523,8 +612,11 @@ class SniffActivity : AppCompatActivity() {
         autoScrolling = !autoScrolling
         b.btnAutoScroll.text = if (autoScrolling) "停止滚动" else "自动滚动"
         if (autoScrolling) {
-            injectHook()
-            runCatching { b.webView.evaluateJavascript(scrollJs, null) }
+            if (isAllowedXHost(currentPageUrl)) {
+                injectHook()
+            } else {
+                runCatching { b.webView.evaluateJavascript(scrollJs, null) }
+            }
             toast("开始自动往下滚")
         } else {
             runCatching { b.webView.evaluateJavascript(stopScrollJs, null) }
@@ -551,13 +643,12 @@ class SniffActivity : AppCompatActivity() {
             toast("还没抓到东西。先滚一滚，或者点开视频播一下。")
             return
         }
-        val referer = b.webView.url
         DownloadService.startBatch(
             this,
             items.map { item ->
                 DownloadService.BatchItem(
                     url = item.url,
-                    referer = referer,
+                    referer = item.referer,
                     useCookies = false,
                     hint = item.url.take(90)
                 )

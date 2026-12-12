@@ -1,7 +1,10 @@
 package com.vidsave.app.util
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Base64
 import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
@@ -12,6 +15,7 @@ import javax.crypto.spec.PBEKeySpec
  *
  * 不存密码明文，只留 PBKDF2 的 salt 和派生值，校验用恒定时间比较。
  * 3.6.0 起支持可选「伪装密码（诱饵空间）」：输伪装密码进入完全空白的诱饵界面，不暴露真实视频。
+ * 4.4.7 起支持失败次数退避冷却：连续输错 5 次冷却 30 秒，10 次冷却 5 分钟，截止时间戳持久化。
  */
 object VaultAuth {
 
@@ -21,14 +25,38 @@ object VaultAuth {
     private const val K_DECOY_SALT = "decoy_salt"
     private const val K_DECOY_HASH = "decoy_hash"
     private const val K_FAILS = "fails"
+    private const val K_COOLDOWN_UNTIL = "cooldown_until"
+    private const val K_COOLDOWN_UNTIL_ELAPSED = "cooldown_until_elapsed"
+    private const val K_COOLDOWN_BOOT_COUNT = "cooldown_boot_count"
     private const val K_CONFIGURED = "configured"
     private const val ITERATIONS = 120_000
     private const val KEY_BITS = 256
     private const val SALT_LEN = 16
 
+    private const val COOLDOWN_TIER1_FAILS = 5
+    private const val COOLDOWN_TIER1_MS = 30_000L
+    private const val COOLDOWN_TIER2_FAILS = 10
+    private const val COOLDOWN_TIER2_MS = 5 * 60_000L
+
     const val RESULT_FAIL = 0
     const val RESULT_REAL = 1
     const val RESULT_DECOY = 2
+
+    /** 仅测试注入时钟用；生产环境恒为 System.currentTimeMillis() */
+    @Volatile
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+
+    /** 仅测试注入单调时钟用；生产环境恒为 SystemClock.elapsedRealtime() */
+    @Volatile
+    internal var elapsedMs: () -> Long = { SystemClock.elapsedRealtime() }
+
+    /** 仅测试注入重启计数用；生产环境读取 Settings.Global.BOOT_COUNT */
+    @Volatile
+    internal var bootCountProvider: (Context) -> Int = { ctx ->
+        runCatching {
+            Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        }.getOrDefault(-1)
+    }
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
@@ -60,6 +88,9 @@ object VaultAuth {
             .putString(K_HASH, b64(hash))
             .putBoolean(K_CONFIGURED, true)
             .putInt(K_FAILS, 0)
+            .remove(K_COOLDOWN_UNTIL)
+            .remove(K_COOLDOWN_UNTIL_ELAPSED)
+            .remove(K_COOLDOWN_BOOT_COUNT)
             .apply()
     }
 
@@ -79,7 +110,57 @@ object VaultAuth {
             .apply()
     }
 
+    /** 当前剩余冷却时间（毫秒）；未处于冷却期返回 0L（基于单调时钟 + 重启检测，并钳制上限 <= COOLDOWN_TIER2_MS） */
+    fun cooldownRemainingMs(context: Context): Long {
+        val p = prefs(context)
+        val untilElapsed = p.getLong(K_COOLDOWN_UNTIL_ELAPSED, 0L)
+        val untilWall = p.getLong(K_COOLDOWN_UNTIL, 0L)
+        if (untilElapsed > 0L) {
+            val savedBoot = p.getInt(K_COOLDOWN_BOOT_COUNT, -1)
+            val currentBoot = bootCountProvider(context)
+            val nowElapsed = elapsedMs()
+            val rebooted = (savedBoot >= 0 && currentBoot >= 0 && savedBoot != currentBoot) ||
+                (untilElapsed - nowElapsed > COOLDOWN_TIER2_MS)
+            if (!rebooted) {
+                val rem = untilElapsed - nowElapsed
+                return if (rem > 0L) rem.coerceAtMost(COOLDOWN_TIER2_MS) else 0L
+            }
+            if (untilWall <= 0L) return 0L
+            val wallRem = untilWall - clockMs()
+            return if (wallRem > 0L) wallRem.coerceAtMost(COOLDOWN_TIER2_MS) else 0L
+        }
+        if (untilWall <= 0L) return 0L
+        val rem = untilWall - clockMs()
+        return if (rem > 0L) rem.coerceAtMost(COOLDOWN_TIER2_MS) else 0L
+    }
+
+    private fun clearFailures(p: SharedPreferences) {
+        p.edit()
+            .putInt(K_FAILS, 0)
+            .remove(K_COOLDOWN_UNTIL)
+            .remove(K_COOLDOWN_UNTIL_ELAPSED)
+            .remove(K_COOLDOWN_BOOT_COUNT)
+            .apply()
+    }
+
+    private fun recordFailure(context: Context, p: SharedPreferences) {
+        val fails = p.getInt(K_FAILS, 0) + 1
+        val cooldownMs = when {
+            fails >= COOLDOWN_TIER2_FAILS -> COOLDOWN_TIER2_MS
+            fails >= COOLDOWN_TIER1_FAILS -> COOLDOWN_TIER1_MS
+            else -> 0L
+        }
+        val editor = p.edit().putInt(K_FAILS, fails)
+        if (cooldownMs > 0L) {
+            editor.putLong(K_COOLDOWN_UNTIL_ELAPSED, elapsedMs() + cooldownMs)
+            editor.putInt(K_COOLDOWN_BOOT_COUNT, bootCountProvider(context))
+            editor.putLong(K_COOLDOWN_UNTIL, clockMs() + cooldownMs)
+        }
+        editor.apply()
+    }
+
     fun verify(context: Context, password: String): Boolean {
+        if (cooldownRemainingMs(context) > 0L) return false
         val p = prefs(context)
         val salt = p.getString(K_SALT, null)?.let { decode(it) } ?: return false
         val stored = p.getString(K_HASH, null)?.let { decode(it) } ?: return false
@@ -87,7 +168,26 @@ object VaultAuth {
         val actual = derive(password, salt)
         val ok = constantTimeEquals(stored, actual)
 
-        p.edit().putInt(K_FAILS, if (ok) 0 else p.getInt(K_FAILS, 0) + 1).apply()
+        if (ok) {
+            clearFailures(p)
+        } else {
+            recordFailure(context, p)
+        }
+        return ok
+    }
+
+    /** 校验是否与真实密码相同（同样受失败计数与冷却期限制，防止通过查重接口绕过退避） */
+    fun isRealPassword(context: Context, password: String): Boolean {
+        if (cooldownRemainingMs(context) > 0L) return false
+        val p = prefs(context)
+        val salt = p.getString(K_SALT, null)?.let { decode(it) } ?: return false
+        val stored = p.getString(K_HASH, null)?.let { decode(it) } ?: return false
+        val ok = constantTimeEquals(stored, derive(password, salt))
+        if (ok) {
+            clearFailures(p)
+        } else {
+            recordFailure(context, p)
+        }
         return ok
     }
 
@@ -100,25 +200,26 @@ object VaultAuth {
     }
 
     /**
-     * 综合验证：先比对真实密码，不中再比对伪装密码；两者都不中才记一次错误计数。
+     * 综合验证：先检查退避冷却，再比对真实密码，不中再比对伪装密码；两者都不中才记一次错误计数。
      */
     fun verifyMode(context: Context, password: String): Int {
+        if (cooldownRemainingMs(context) > 0L) return RESULT_FAIL
         val p = prefs(context)
         val realSalt = p.getString(K_SALT, null)?.let { decode(it) }
         val realHash = p.getString(K_HASH, null)?.let { decode(it) }
         if (realSalt != null && realHash != null) {
             if (constantTimeEquals(realHash, derive(password, realSalt))) {
-                p.edit().putInt(K_FAILS, 0).apply()
+                clearFailures(p)
                 return RESULT_REAL
             }
         }
 
         if (verifyDecoy(context, password)) {
-            p.edit().putInt(K_FAILS, 0).apply()
+            clearFailures(p)
             return RESULT_DECOY
         }
 
-        p.edit().putInt(K_FAILS, p.getInt(K_FAILS, 0) + 1).apply()
+        recordFailure(context, p)
         return RESULT_FAIL
     }
 

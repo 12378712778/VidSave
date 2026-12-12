@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.widget.CompoundButton
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -32,6 +33,7 @@ import com.vidsave.app.util.WindowSniffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.URI
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -45,6 +47,19 @@ class MainActivity : AppCompatActivity() {
 
         @Volatile
         private var lastHandledClipHash: String? = null
+
+        /**
+         * 对外部传入的非本机 http:// 链接默认升级为 https://，
+         * 避免被 network_security_config.xml 静默阻断明文流量。
+         */
+        internal fun upgradeHttpToHttps(url: String): String {
+            if (!url.startsWith("http://", ignoreCase = true)) return url
+            val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return url
+            if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
+                return url
+            }
+            return "https://" + url.substring(7)
+        }
     }
 
     private lateinit var b: ActivityMainBinding
@@ -55,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var clipboardDialogShowing = false
     private var activeDialog: AlertDialog? = null
     private var isEnqueueing = false
+    private var userToggledVault = false
     private var lastRootHeight = 0
     private var lastQueueCount = 0
     private val queueHolders = HashMap<Int, QueueRowHolder>()
@@ -88,7 +104,7 @@ class MainActivity : AppCompatActivity() {
             val i = Intent(this, SniffActivity::class.java)
             // 输入框里已经有链接就直接带过去打开，手动点一下播放就能抓
             LinkParser.firstUrl(b.etUrl.text?.toString())?.let { u ->
-                i.putExtra(SniffActivity.EXTRA_START_URL, u)
+                i.putExtra(SniffActivity.EXTRA_START_URL, upgradeHttpToHttps(u))
             }
             MotionFx.launchFromView(this, b.btnSniff, i)
         }
@@ -127,10 +143,34 @@ class MainActivity : AppCompatActivity() {
 
         bindDownloadEvents()
         bindQueue()
-        handleIncoming(intent)
+        if (savedInstanceState == null) {
+            handleIncoming(intent)
+        }
         askPermissions()
 
         appendLog("就绪")
+
+        val vaultSwitchListener = CompoundButton.OnCheckedChangeListener { _, checked ->
+            userToggledVault = true
+            lifecycleScope.launch {
+                val configured = withContext(Dispatchers.IO) {
+                    Prefs.setSaveToVault(this@MainActivity, checked)
+                    if (checked) VaultAuth.isConfigured(this@MainActivity) else true
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (checked) {
+                    if (!configured) {
+                        appendLog("还没设私密空间密码 —— 先去设一个，否则仍然存到下载目录")
+                        startActivity(Intent(this@MainActivity, VaultActivity::class.java))
+                    } else {
+                        appendLog("下载完成后会加密收进私密空间")
+                    }
+                } else {
+                    appendLog("下载改回存到 下载/VidSave")
+                }
+            }
+        }
+        b.swVault.setOnCheckedChangeListener(vaultSwitchListener)
 
         // 冷启动主线程零阻塞：偏好迁移、并发数同步、门禁状态提示与崩溃日志全部放到 IO 协程
         lifecycleScope.launch {
@@ -144,26 +184,10 @@ class MainActivity : AppCompatActivity() {
             }
             if (isFinishing || isDestroyed) return@launch
 
-            b.swVault.setOnCheckedChangeListener(null)
-            b.swVault.isChecked = saveToVault
-            b.swVault.setOnCheckedChangeListener { _, checked ->
-                lifecycleScope.launch {
-                    val configured = withContext(Dispatchers.IO) {
-                        Prefs.setSaveToVault(this@MainActivity, checked)
-                        if (checked) VaultAuth.isConfigured(this@MainActivity) else true
-                    }
-                    if (isFinishing || isDestroyed) return@launch
-                    if (checked) {
-                        if (!configured) {
-                            appendLog("还没设私密空间密码 —— 先去设一个，否则仍然存到下载目录")
-                            startActivity(Intent(this@MainActivity, VaultActivity::class.java))
-                        } else {
-                            appendLog("下载完成后会加密收进私密空间")
-                        }
-                    } else {
-                        appendLog("下载改回存到 下载/VidSave")
-                    }
-                }
+            if (!userToggledVault) {
+                b.swVault.setOnCheckedChangeListener(null)
+                b.swVault.isChecked = saveToVault
+                b.swVault.setOnCheckedChangeListener(vaultSwitchListener)
             }
 
             // 上次要是崩过，把栈摆出来 —— 闪退不留痕迹是最难查的
@@ -175,7 +199,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             // 开关开着却还没设门禁 —— 能用，但没有身份验证，说清楚
-            if (saveToVault && !vaultConfigured) {
+            val effectiveSaveToVault = if (userToggledVault) b.swVault.isChecked else saveToVault
+            if (effectiveSaveToVault && !vaultConfigured) {
                 appendLog("私密空间已启用，但还没设密码 —— 进去不用验证。想加锁点「🔒 私密」右上角「设密码」。")
             }
         }
@@ -236,7 +261,7 @@ class MainActivity : AppCompatActivity() {
             lastHandledClipHash = fingerprint
             if (batch.isEmpty || clipboardDialogShowing || isFinishing || isDestroyed) return@launch
 
-            val urls = batch.all
+            val urls = batch.all.map { upgradeHttpToHttps(it) }.distinct()
             val preview = buildString {
                 append(
                     urls.take(3).joinToString("\n") { u ->
@@ -284,6 +309,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        WindowSniffer.onHostDestroy(this)
         b.root.removeOnLayoutChangeListener(rootLayoutChangeListener)
         b.tvLog.removeCallbacks(flushLogRunnable)
         activeDialog?.dismiss()
@@ -327,9 +353,14 @@ class MainActivity : AppCompatActivity() {
             else -> null
         } ?: return
 
-        val url = LinkParser.firstUrl(text) ?: return
+        val rawUrl = LinkParser.firstUrl(text) ?: return
+        val url = upgradeHttpToHttps(rawUrl)
         b.etUrl.setText(url)
-        appendLog("从外部收到链接：$url")
+        if (url != rawUrl) {
+            appendLog("从外部收到 HTTP 链接，已自动升级为 HTTPS（仅支持 HTTPS 传输）：$url")
+        } else {
+            appendLog("从外部收到链接：$url")
+        }
     }
 
     // ------------------------------------------------------------------ 主操作
@@ -344,11 +375,23 @@ class MainActivity : AppCompatActivity() {
         isEnqueueing = true
         lifecycleScope.launch {
             try {
-                val urls = withContext(Dispatchers.IO) { LinkParser.allUrls(raw) }
+                val (urls, upgradedCount) = withContext(Dispatchers.IO) {
+                    val parsed = LinkParser.allUrls(raw)
+                    var upgraded = 0
+                    val mapped = parsed.map { u ->
+                        val next = upgradeHttpToHttps(u)
+                        if (next != u) upgraded++
+                        next
+                    }.distinct()
+                    mapped to upgraded
+                }
                 if (isFinishing || isDestroyed) return@launch
                 if (urls.isEmpty()) {
                     toast("先粘一个或多个链接进来")
                     return@launch
+                }
+                if (upgradedCount > 0) {
+                    appendLog("已自动将 $upgradedCount 条 http:// 链接升级为 https://（仅支持 HTTPS 传输）")
                 }
                 if (urls.size == 1) {
                     handleSingleOrPromptDupSuspend(urls[0], clearInput = true)
@@ -368,8 +411,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private suspend fun handleSingleOrPromptDupSuspend(url: String, clearInput: Boolean) {
+        val safeUrl = upgradeHttpToHttps(url)
         val dup = withContext(Dispatchers.IO) {
-            HistoryStore.findByUrl(this@MainActivity, url)?.takeIf {
+            HistoryStore.findByUrl(this@MainActivity, safeUrl)?.takeIf {
                 it.status == HistoryStore.STATUS_DONE
             }
         }
@@ -378,9 +422,9 @@ class MainActivity : AppCompatActivity() {
             activeDialog?.dismiss()
             val dialog = AlertDialog.Builder(this@MainActivity)
                 .setTitle("这条链接已经下载过")
-                .setMessage("历史记录显示「${dup.title.ifBlank { url }}」已于 ${dup.timeText()} 下载完成。\n\n还要重新下载吗？")
+                .setMessage("历史记录显示「${dup.title.ifBlank { safeUrl }}」已于 ${dup.timeText()} 下载完成。\n\n还要重新下载吗？")
                 .setPositiveButton("继续重下") { _, _ ->
-                    enqueueUrl(url)
+                    enqueueUrl(safeUrl)
                     if (clearInput) b.etUrl.setText("")
                 }
                 .setNegativeButton("取消", null)
@@ -392,7 +436,7 @@ class MainActivity : AppCompatActivity() {
             dialog.show()
             return
         }
-        enqueueUrl(url)
+        enqueueUrl(safeUrl)
         if (clearInput) b.etUrl.setText("")
     }
 
@@ -404,14 +448,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private suspend fun enqueueBatchUrlsSuspend(urls: List<String>, clearInput: Boolean) {
+        val safeUrls = urls.map { upgradeHttpToHttps(it) }.distinct()
         val (fresh, skippedCount, needCookieHint) = withContext(Dispatchers.IO) {
-            val toDownload = ArrayList<String>(urls.size)
+            val toDownload = ArrayList<String>(safeUrls.size)
             var skipped = 0
-            for (u in urls) {
+            for (u in safeUrls) {
                 val done = HistoryStore.findByUrl(this@MainActivity, u)?.status == HistoryStore.STATUS_DONE
                 if (done) skipped++ else toDownload += u
             }
-            val hasX = (toDownload.ifEmpty { urls }).any { LinkParser.kindOf(it) == LinkParser.Kind.X }
+            val hasX = (toDownload.ifEmpty { safeUrls }).any { LinkParser.kindOf(it) == LinkParser.Kind.X }
             val cookieWarn = hasX && !CookieStore.exists(this@MainActivity)
             Triple(toDownload, skipped, cookieWarn)
         }
@@ -419,10 +464,10 @@ class MainActivity : AppCompatActivity() {
         if (fresh.isEmpty()) {
             activeDialog?.dismiss()
             val dialog = AlertDialog.Builder(this@MainActivity)
-                .setTitle("这 ${urls.size} 条链接都已下载过")
+                .setTitle("这 ${safeUrls.size} 条链接都已下载过")
                 .setMessage("历史记录显示所选链接全部已完成，还要全部重新下载吗？")
                 .setPositiveButton("全部重下") { _, _ ->
-                    dispatchBatchItems(urls, needCookieHint)
+                    dispatchBatchItems(safeUrls, needCookieHint)
                     if (clearInput) b.etUrl.setText("")
                 }
                 .setNegativeButton("取消", null)
@@ -449,7 +494,8 @@ class MainActivity : AppCompatActivity() {
         if (needCookieHint) {
             appendLog("提示：X 现在大多要登录态才给高清，建议先点下方 Cookies 导一次")
         }
-        val items = urls.map { u ->
+        val items = urls.map { raw ->
+            val u = upgradeHttpToHttps(raw)
             DownloadService.BatchItem(
                 url = u,
                 useCookies = LinkParser.kindOf(u) == LinkParser.Kind.X,
@@ -459,7 +505,8 @@ class MainActivity : AppCompatActivity() {
         DownloadService.startBatch(this, items)
     }
 
-    private fun enqueueUrl(url: String) {
+    private fun enqueueUrl(rawUrl: String) {
+        val url = upgradeHttpToHttps(rawUrl)
         val kind = LinkParser.kindOf(url)
         appendLog("识别为 ${LinkParser.label(kind)}")
 

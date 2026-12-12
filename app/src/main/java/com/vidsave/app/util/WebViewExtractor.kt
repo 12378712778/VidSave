@@ -6,7 +6,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import android.view.ContextThemeWrapper
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -191,7 +190,13 @@ object WebViewExtractor {
     }
 
     private fun jsQuote(s: String): String =
-        "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        "\"" + s
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029") + "\""
 
     /**
      * 无后缀的签名播放地址也要认。按扩展名过滤只对老式站有效，
@@ -614,17 +619,16 @@ object WebViewExtractor {
 
     @SuppressLint("SetJavaScriptEnabled")
     internal fun buildWebView(context: Context): WebView {
-        // Service 的 context 直接 new WebView() 在部分 ROM 上会抛 Resources$NotFoundException，
-        // 套一层带主题的 wrapper 更稳
-        val themed = ContextThemeWrapper(context, android.R.style.Theme_DeviceDefault)
-        val wv = WebView(themed)
+        // 统一使用 MutableContextWrapper 包裹带 App 主题的 applicationContext，
+        // 避免 Service/Activity Context 直接建 WebView 导致的主题异常或 Activity 强引用泄漏
+        val wv = WebView(WindowSniffer.wrapContext(context))
         val s = wv.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.mediaPlaybackRequiresUserGesture = false
         s.loadsImagesAutomatically = false
         s.blockNetworkImage = true
-        s.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         s.userAgentString = MOBILE_UA
         s.cacheMode = WebSettings.LOAD_NO_CACHE
 

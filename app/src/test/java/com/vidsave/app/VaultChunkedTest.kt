@@ -6,6 +6,7 @@ import com.vidsave.app.util.VaultChunked
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -47,7 +48,10 @@ class VaultChunkedTest {
         assertNotNull(header)
         assertEquals(7, header!!.chunkCount)
         assertEquals(plainBytes.size.toLong(), header.plainSize)
-        assertEquals("测试大视频.mp4", header.name)
+        assertEquals("", header.name)
+        val rawStr = String(enc.readBytes(), Charsets.ISO_8859_1)
+        val titleNeedle = String("测试大视频.mp4".toByteArray(Charsets.UTF_8), Charsets.ISO_8859_1)
+        assertFalse("VSE3 头部不应包含明文标题", rawStr.contains(titleNeedle))
         assertEquals(7, header.ivs.map { it.contentHashCode() }.toSet().size)
 
         assertTrue(VaultChunked.decryptAllWithKey(enc, dec, header, testKey, parallel = true))

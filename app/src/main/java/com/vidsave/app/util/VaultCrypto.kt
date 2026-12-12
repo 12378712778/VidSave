@@ -106,7 +106,12 @@ object VaultCrypto {
 
     private class DecryptCancelledException : RuntimeException()
 
-    /** 解密。GCM 校验失败（被改过 / 密钥不对）或被取消会返回 false 并清理半成品 */
+    /**
+     * 解密（VSE1 原子落盘）。
+     *
+     * 先解密到同目录 `.tmp` 临时文件，待 `cipher.doFinal()` GCM 验签完全通过后再原子
+     * `renameTo` 到目标文件；任何验签失败、异常或取消均删除临时文件，绝不留下未验签明文。
+     */
     fun decrypt(
         src: File,
         dst: File,
@@ -116,7 +121,9 @@ object VaultCrypto {
             runCatching { dst.delete() }
             return false
         }
-        dst.parentFile?.mkdirs()
+        val parent = dst.parentFile
+        parent?.mkdirs()
+        val tmp = File(parent, "${dst.name}.${System.nanoTime()}.tmp")
 
         return try {
             FileInputStream(src).use { fis ->
@@ -130,21 +137,29 @@ object VaultCrypto {
                 val cipher = Cipher.getInstance(TRANSFORM)
                 cipher.init(Cipher.DECRYPT_MODE, obtainKey(), GCMParameterSpec(TAG_BITS, iv))
 
-                FileOutputStream(dst).use { raw ->
+                FileOutputStream(tmp).use { raw ->
                     val out = raw.buffered(BUF)
                     pump(fis, out, cipher, isCancelled)
                 }
             }
             if (isCancelled()) throw DecryptCancelledException()
-            if (dst.length() == 0L) throw IllegalStateException("empty output")
+            if (tmp.length() == 0L) throw IllegalStateException("empty output")
+            if (dst.exists()) runCatching { dst.delete() }
+            if (!tmp.renameTo(dst)) {
+                throw IllegalStateException("atomic rename failed: ${tmp.name} -> ${dst.name}")
+            }
             true
         } catch (_: DecryptCancelledException) {
+            runCatching { tmp.delete() }
             runCatching { dst.delete() }
             false
         } catch (e: Throwable) {
             Log.e(TAG, "decrypt failed: ${src.name}", e)
+            runCatching { tmp.delete() }
             runCatching { dst.delete() }
             false
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 

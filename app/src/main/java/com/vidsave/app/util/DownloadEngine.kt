@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -57,6 +58,14 @@ class DownloadEngine(
         private const val TAG = "VidSave"
         private val DL_LINE_RE = Regex("""^\[download]\s*(.+)""")
         private val SANITIZE_RE = Regex("""[\\/:*?"<>|\n\r\t]""")
+
+        private data class PausedCleanupMeta(
+            val outDir: File?,
+            val hlsBase: String?,
+            val hlsSourceKey: String?
+        )
+
+        private val pausedCleanupMeta = ConcurrentHashMap<Int, PausedCleanupMeta>()
 
         fun procIdOf(taskId: Int): String = "vidsave_task_$taskId"
     }
@@ -101,7 +110,9 @@ class DownloadEngine(
 
         try {
             host.log("目标：${task.hint ?: url}")
-            HistoryStore.markStatus(context, url, HistoryStore.STATUS_DOWNLOADING)
+            if (vaultId == null) {
+                HistoryStore.markStatus(context, url, HistoryStore.STATUS_DOWNLOADING)
+            }
 
             // 每个阶段都写日志 + 刷新通知，避免卡住时只剩一句「准备中…」
             fun stage(text: String) {
@@ -228,9 +239,30 @@ class DownloadEngine(
                 val raw = lastError.get().orEmpty().trim()
                 val message = if (raw.isNotBlank()) runner.friendlyError(raw, useCookies)
                 else "这一条没产出文件（可能被拦了）"
+                pausedCleanupMeta.remove(task.id)
                 host.failed(message)
-                HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                if (vaultId == null) {
+                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                }
                 queue.markFailed(task.id, message)
+                return@withContext
+            }
+
+            // P0-3 二次校验：交付前若任务已被取消或暂停，立刻中止交付并按语义清理或保留残片
+            if (queue.isCancelled(task.id)) {
+                runCatching { finalFile.delete() }
+                cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get())
+                pausedCleanupMeta.remove(task.id)
+                if (vaultId == null) {
+                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                }
+                host.log("任务已取消，已中止交付并清理残片")
+                return@withContext
+            }
+            if (queue.entryOf(task.id)?.state == DownloadQueue.State.PAUSED) {
+                pausedCleanupMeta[task.id] = PausedCleanupMeta(outDir, activeHlsBase.get(), activeHlsSourceKey.get())
+                host.log("任务已暂停，已中止交付并保留断点文件")
+                host.updateNotification(-1f, "已暂停", "")
                 return@withContext
             }
 
@@ -254,17 +286,26 @@ class DownloadEngine(
                 if (outUri != null) {
                     host.log("已存到 下载/VidSave")
                 } else {
-                    host.log("落到下载目录失败，文件还在：${finalFile.absolutePath}")
+                    val failMsg = "导出到 下载/VidSave 失败，成品文件已保留，请重试"
+                    host.log("落到下载目录失败，已保留成品文件：${finalFile.absolutePath}")
+                    pausedCleanupMeta.remove(task.id)
+                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                    queue.markFailed(task.id, failMsg)
+                    host.failed(failMsg)
+                    return@withContext
                 }
             }
 
-            HistoryStore.markStatus(
-                context,
-                url,
-                HistoryStore.STATUS_DONE,
-                fileName = shownName,
-                sizeBytes = sizeBytes
-            )
+            pausedCleanupMeta.remove(task.id)
+            if (!vaulted) {
+                HistoryStore.markStatus(
+                    context,
+                    url,
+                    HistoryStore.STATUS_DONE,
+                    fileName = shownName,
+                    sizeBytes = sizeBytes
+                )
+            }
 
             queue.markDone(task.id)
             host.done(
@@ -285,16 +326,23 @@ class DownloadEngine(
             // 暂停：保留 .part / .part.meta，继续时直接续传；取消：连残片一起清掉
             if (queue.isCancelled(task.id)) {
                 cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get())
-                HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                pausedCleanupMeta.remove(task.id)
+                if (vaultId == null) {
+                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                }
                 host.log("已取消，未完成的残片已清理")
             } else {
+                pausedCleanupMeta[task.id] = PausedCleanupMeta(outDir, activeHlsBase.get(), activeHlsSourceKey.get())
                 host.log("已暂停，断点已保留（点「继续」从上次位置接着下）")
                 host.updateNotification(-1f, "已暂停", "")
             }
             throw e
         } catch (e: Throwable) {
             Log.e(TAG, "download failed", e)
-            HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+            pausedCleanupMeta.remove(task.id)
+            if (vaultId == null) {
+                HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+            }
             val message = runner.friendlyError(e.message ?: e.javaClass.simpleName, useCookies)
             queue.markFailed(task.id, message)
             host.failed(message)
@@ -314,6 +362,33 @@ class DownloadEngine(
             }
         }
         return ids
+    }
+
+    /** 暂停态任务被直接取消时（无活跃协程），主动清理对应残片、工作目录与 HLS 缓存 */
+    fun cleanupPausedCancelled(task: DownloadQueue.Task) {
+        val meta = pausedCleanupMeta.remove(task.id)
+        val vaultId = task.vaultId
+        val outDir = meta?.outDir ?: if (vaultId != null) {
+            VaultStore.dir(context)
+        } else {
+            File(workDir(), procIdOf(task.id))
+        }
+        val fallbackRouKey = if (CustomAdapter.isCustomSite(task.url)) {
+            CustomAdapter.videoId(task.url)?.let { id ->
+                if (vaultId != null) "$vaultId:rou:$id" else "rou:$id"
+            }
+        } else {
+            null
+        }
+        cleanupPartial(
+            vaultId = vaultId,
+            outDir = outDir,
+            hlsBase = meta?.hlsBase,
+            hlsSourceKey = meta?.hlsSourceKey
+        )
+        if (vaultId == null) {
+            HistoryStore.markStatus(context, task.url, HistoryStore.STATUS_FAILED)
+        }
     }
 
     /** 取消时清残片：先清理对应 HLS 分片缓存，再私密目录按 `$vaultId.` 前缀清，公开目录直接删整个任务临时目录 */
@@ -447,8 +522,11 @@ class DownloadEngine(
             }
         ) { host.log(it) }
 
+        val privateMode = Prefs.saveToVault(context)
         if (posts.isEmpty()) {
-            HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
+            if (!privateMode) {
+                HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
+            }
             host.failed("这个频道列不出帖子（私密频道、关了网页预览，或者没挂代理）")
             return
         }
@@ -456,12 +534,16 @@ class DownloadEngine(
         val totalVideos = streamedVideos.get()
         host.log("翻页完成：共 ${posts.size} 条帖子，已流式入队 $totalVideos 条视频")
         if (totalVideos == 0) {
-            HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
+            if (!privateMode) {
+                HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
+            }
             host.failed("这个频道最近的帖子里没有视频")
             return
         }
 
-        HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
+        if (!privateMode) {
+            HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
+        }
         host.launchWorkers()
     }
 
@@ -753,36 +835,6 @@ class DownloadEngine(
         val u = java.net.URI(referer)
         "${u.scheme}://${u.host}"
     }.getOrDefault(referer)
-
-    /**
-     * 补齐浏览器会发的头。
-     *
-     * Cloudflare 挡在 CDN 前面时，只带 UA/Referer 经常还是 401；
-     * `Sec-Fetch-*` 是 fetch 必带的，按真实关系算 same-origin / cross-site ——
-     * 值写错反而更可疑，所以只分这两种。
-     */
-    private fun java.net.HttpURLConnection.browserize(referer: String?, cookie: String?) {
-        setRequestProperty(
-            "User-Agent",
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-        )
-        setRequestProperty("Accept", "*/*")
-        setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        referer?.let {
-            setRequestProperty("Referer", it)
-            setRequestProperty("Origin", originOf(it))
-            val refHost = runCatching { java.net.URI(it).host ?: "" }.getOrDefault("")
-            val selfHost = runCatching { java.net.URI(url.toString()).host ?: "" }.getOrDefault("")
-            setRequestProperty(
-                "Sec-Fetch-Site",
-                if (refHost.isNotBlank() && refHost.equals(selfHost, true)) "same-origin" else "cross-site"
-            )
-            setRequestProperty("Sec-Fetch-Mode", "cors")
-            setRequestProperty("Sec-Fetch-Dest", "empty")
-        }
-        cookie?.let { setRequestProperty("Cookie", it) }
-    }
 
     private fun humanSize(bytes: Long): String = when {
         bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / 1024.0 / 1024 / 1024)

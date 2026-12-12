@@ -1,6 +1,10 @@
 package com.vidsave.app
 
+import android.app.Activity
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -11,6 +15,7 @@ import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.NetClient
 import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VaultAuth
+import com.vidsave.app.util.VaultSessionLock
 import com.vidsave.app.util.VaultStore
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -42,6 +47,7 @@ class App : Application() {
     val engineState = MutableStateFlow<String?>(null)
 
     private val enginesBooted = AtomicBoolean(false)
+    private var startedActivities = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -52,9 +58,62 @@ class App : Application() {
             System.setProperty("http.maxConnections", "24")
         }
         CrashLog.install(this)
+        registerVaultBackgroundLock()
+        registerNetworkCallback()
         // 冷启动优化：状态复位与本地索引预热全部移出主线程，首屏渲染零阻塞
         warmLocalStoresAsync()
         scheduleBootEngines()
+    }
+
+    private fun registerVaultBackgroundLock() {
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+
+            override fun onActivityStarted(activity: Activity) {
+                val wasBackground = startedActivities == 0
+                startedActivities++
+                if (wasBackground) {
+                    io.launch {
+                        runCatching { VaultStore.clearActiveHandoff(this@App) }
+                    }
+                }
+            }
+
+            override fun onActivityResumed(activity: Activity) = Unit
+
+            override fun onActivityPaused(activity: Activity) = Unit
+
+            override fun onActivityStopped(activity: Activity) {
+                startedActivities = (startedActivities - 1).coerceAtLeast(0)
+                if (startedActivities == 0 && !activity.isChangingConfigurations) {
+                    VaultSessionLock.onAppBackgrounded()
+                    io.launch {
+                        runCatching { VaultStore.clearTransientCaches(this@App) }
+                    }
+                }
+            }
+
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
+    }
+
+    private fun registerNetworkCallback() {
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    NetClient.clearDnsCache()
+                }
+
+                override fun onLost(network: Network) {
+                    NetClient.clearDnsCache()
+                }
+            })
+        }.onFailure {
+            Log.w(TAG, "registerDefaultNetworkCallback failed", it)
+        }
     }
 
     private fun warmLocalStoresAsync() {

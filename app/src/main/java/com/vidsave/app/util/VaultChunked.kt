@@ -7,74 +7,111 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.ArrayDeque
+import java.util.Arrays
 import java.util.concurrent.Callable
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
 
 /**
- * 分块加密格式（VSE2），专治大文件。
+ * 分块信封加密格式（VSE3，向后只读兼容 VSE2），专治大文件与高频 seek。
  *
- * ## 为什么不用 GCM 整块
- * GCM 是链式的：想解第 N 个字节，必须把前面全部算一遍。所以整文件加密的播放器
- * 每拖一次进度条就要从头解一遍 500MB —— 拖一下就卡十几秒。
+ * ## VSE3 信封加密（4.4.7+）
+ * - 每个文件随机生成 32 字节 256-bit DEK 与 16 字节随机 fileId；
+ * - 仅用 Android Keystore KEK（或测试注入的 SecretKey）通过 AES-GCM 包裹这 32 字节 DEK
+ *   （全片仅 1 次 Keystore IPC）；
+ * - 视频本体在用户态用 `SecretKeySpec(dek, "AES")` 按 512KB 分块跑 AES-256-GCM；
+ * - 每个分块强制绑定 AAD（魔数/版本 + fileId + chunkIndex + chunkCount + chunkSize + plainSize），
+ *   防止块重排、截断、跨文件替换。
  *
- * 分块之后每块有自己的 IV 和 tag，可以独立解密。播放器 seek 到任意位置，
- * 最多只解一块（4MB，几十毫秒）。
- *
- * ## v3.8.0 多核并行加解密
- * 大文件（>= 2 块）使用 4 线程并行 AES-GCM + 有界有序窗口顺序落盘：
- * - 峰值内存严格受控于 `workers * 2` 块（约 32MB），GB 级视频不 OOM；
- * - 产出的 VSE2 文件头、IV 表与密文布局 100% 向后兼容；
- * - 若个别设备的硬件 Keystore 限制并发会话，自动降级为单线程完成，绝不丢文件。
- *
- * ## 文件布局
+ * ## VSE3 文件布局
  * ```
- * "VSE2"            4   魔数
- * version           1   目前是 2
- * chunkSize         4   每块明文大小（默认 4MB）
- * plainSize         8   原始文件大小
- * nameLen           2   文件名长度
- * name              n   UTF-8 文件名
- * ivLen             1   每个 IV 的长度（12）
- * iv[0..N-1]        n*ivLen
- * chunk data        ... 每块 = 明文长度 + 16 字节 GCM tag
+ * "VSE3"                  4   魔数
+ * version                 1   3
+ * chunkSize               4   每块明文大小（默认 512KB）
+ * plainSize               8   原始文件大小
+ * nameLen                 2   文件名长度（<= 4096）
+ * name                    n   UTF-8 文件名
+ * wrappedDekIv           12   KEK 包裹 DEK 使用的 GCM IV
+ * wrappedDekCiphertext   48   32B DEK + 16B GCM tag
+ * fileId                 16   随机文件唯一标识
+ * ivLen                   1   每个分块 IV 的长度（12）
+ * iv[0..N-1]              N*ivLen
+ * chunk data              ... 每块 = 明文长度 + 16 字节 GCM tag
  * ```
- * 除最后一块外，每块的明文长度都等于 chunkSize，所以密文偏移可以直接算：
- * `dataStart + index * (chunkSize + 16)`，O(1)。
+ *
+ * ## 兼容 VSE2 文件布局（只读）
+ * ```
+ * "VSE2"                  4   魔数
+ * version                 1   2
+ * chunkSize               4
+ * plainSize               8
+ * nameLen                 2
+ * name                    n
+ * ivLen                   1
+ * iv[0..N-1]              N*ivLen
+ * chunk data              ...
+ * ```
  */
 object VaultChunked {
 
     private const val TAG = "VidSave"
 
-    const val MAGIC = "VSE2"
-    const val VERSION = 2
+    const val MAGIC_V2 = "VSE2"
+    const val VERSION_V2 = 2
+    const val MAGIC_V3 = "VSE3"
+    const val VERSION_V3 = 3
+
+    const val MAGIC = MAGIC_V3
+    const val VERSION = VERSION_V3
+
     const val CHUNK_SIZE = 512 * 1024
     const val TAG_LEN = 16
     private const val IV_LEN = 12
+    private const val DEK_LEN = 32
+    private const val WRAPPED_DEK_LEN = DEK_LEN + TAG_LEN
+    private const val FILE_ID_LEN = 16
+    private const val MAX_NAME_LEN = 4096
+    private const val MAX_CHUNK_SIZE = 64 * 1024 * 1024
+    private const val MAX_CHUNK_COUNT = 2_000_000
+
     private const val TRANSFORM = "AES/GCM/NoPadding"
     private const val TAG_BITS = 128
     private const val IO_BUF = 256 * 1024
     private const val MAX_PARALLEL_WORKERS = 4
 
-    // ---------------------------------------------------------------- 头部
+    private val THREAD_RNG = object : ThreadLocal<SecureRandom>() {
+        override fun initialValue(): SecureRandom = SecureRandom()
+    }
+
+    // ---------------------------------------------------------------- 头部与 AAD
 
     class Header(
         val chunkSize: Int,
         val plainSize: Long,
         val name: String,
         val ivs: List<ByteArray>,
-        val dataStart: Long
+        val dataStart: Long,
+        val version: Int = VERSION_V2,
+        val wrappedDekIv: ByteArray? = null,
+        val wrappedDekCiphertext: ByteArray? = null,
+        val fileId: ByteArray? = null
     ) {
-        val chunkCount: Int = ((plainSize + chunkSize - 1) / chunkSize).toInt()
+        val chunkCount: Int = ((plainSize - 1L) / chunkSize.toLong() + 1L).toInt()
+        val isVse3: Boolean get() = version == VERSION_V3
 
         fun plainLenOf(index: Int): Int =
             minOf(chunkSize.toLong(), plainSize - index.toLong() * chunkSize).toInt()
@@ -83,11 +120,91 @@ object VaultChunked {
             dataStart + index.toLong() * (chunkSize + TAG_LEN)
     }
 
+    private class Vse3Envelope(
+        val dataKey: SecretKey,
+        val wrappedDekIv: ByteArray,
+        val wrappedDekCiphertext: ByteArray,
+        val fileId: ByteArray
+    )
+
     private class EncryptedChunk(
         val index: Int,
         val iv: ByteArray,
         val cipherBytes: ByteArray
     )
+
+    internal fun buildChunkAad(
+        fileId: ByteArray,
+        chunkIndex: Int,
+        chunkCount: Int,
+        chunkSize: Int,
+        plainSize: Long
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(4 + 1 + FILE_ID_LEN + 4 + 4 + 4 + 8)
+        buf.put(MAGIC_V3.toByteArray(Charsets.US_ASCII))
+        buf.put(VERSION_V3.toByte())
+        buf.put(fileId, 0, FILE_ID_LEN)
+        buf.putInt(chunkIndex)
+        buf.putInt(chunkCount)
+        buf.putInt(chunkSize)
+        buf.putLong(plainSize)
+        return buf.array()
+    }
+
+    private fun buildDekWrapAad(fileId: ByteArray): ByteArray {
+        val buf = ByteBuffer.allocate(4 + 1 + FILE_ID_LEN)
+        buf.put(MAGIC_V3.toByteArray(Charsets.US_ASCII))
+        buf.put(VERSION_V3.toByte())
+        buf.put(fileId, 0, FILE_ID_LEN)
+        return buf.array()
+    }
+
+    private fun createVse3Envelope(kek: SecretKey): Vse3Envelope {
+        val rng = THREAD_RNG.get()!!
+        val fileId = ByteArray(FILE_ID_LEN).also { rng.nextBytes(it) }
+        val dekBytes = ByteArray(DEK_LEN).also { rng.nextBytes(it) }
+        return try {
+            val wrapCipher = Cipher.getInstance(TRANSFORM)
+            wrapCipher.init(Cipher.ENCRYPT_MODE, kek)
+            wrapCipher.updateAAD(buildDekWrapAad(fileId))
+            val wrappedDekIv = wrapCipher.iv
+            require(wrappedDekIv.size == IV_LEN) { "unexpected wrap iv size ${wrappedDekIv.size}" }
+            val wrappedDekCiphertext = wrapCipher.doFinal(dekBytes)
+            require(wrappedDekCiphertext.size == WRAPPED_DEK_LEN) {
+                "unexpected wrapped dek size ${wrappedDekCiphertext.size}"
+            }
+            val dataKey = SecretKeySpec(dekBytes, "AES")
+            Vse3Envelope(dataKey, wrappedDekIv, wrappedDekCiphertext, fileId)
+        } finally {
+            Arrays.fill(dekBytes, 0.toByte())
+        }
+    }
+
+    internal fun resolveDataKey(header: Header, kek: SecretKey): SecretKey {
+        if (!header.isVse3) return kek
+        val wrappedIv = header.wrappedDekIv
+            ?: throw IOException("Missing VSE3 wrappedDekIv")
+        val wrappedCt = header.wrappedDekCiphertext
+            ?: throw IOException("Missing VSE3 wrappedDekCiphertext")
+        val fileId = header.fileId
+            ?: throw IOException("Missing VSE3 fileId")
+        val dekBytes = try {
+            val unwrapCipher = Cipher.getInstance(TRANSFORM)
+            unwrapCipher.init(Cipher.DECRYPT_MODE, kek, GCMParameterSpec(TAG_BITS, wrappedIv))
+            unwrapCipher.updateAAD(buildDekWrapAad(fileId))
+            unwrapCipher.doFinal(wrappedCt)
+        } catch (e: Throwable) {
+            throw IOException("Failed to unwrap VSE3 DEK", e)
+        }
+        return try {
+            if (dekBytes.size != DEK_LEN) {
+                throw IOException("Unexpected unwrapped DEK size: ${dekBytes.size}")
+            }
+            SecretKeySpec(dekBytes, "AES")
+        } finally {
+            Arrays.fill(dekBytes, 0.toByte())
+        }
+    }
 
     internal fun parallelWorkersFor(chunkCount: Int): Int {
         if (chunkCount <= 1) return 1
@@ -95,19 +212,16 @@ object VaultChunked {
         return minOf(MAX_PARALLEL_WORKERS, cores, chunkCount)
     }
 
-    // ---------------------------------------------------------------- 加密
+    // ---------------------------------------------------------------- 加密（VSE3）
 
     /**
-     * 把 [src] 分块加密到 [dst]。成功后 [src] 不会被删，由调用方处理。
-     *
-     * 多块大文件默认走 4 线程并行 AES-GCM + 有界队列顺序落盘；
-     * 若硬件 Keystore 不支持并发 Cipher 会话，自动回退单线程加密。
+     * 把 [src] 按 VSE3 信封分块加密到 [dst]。成功后 [src] 不会被删，由调用方处理。
      */
     fun encrypt(src: File, dst: File, displayName: String): Boolean {
         if (!src.isFile || src.length() == 0L) return false
         return try {
-            val key = VaultCrypto.obtainKey()
-            encryptWithKey(src, dst, displayName, key, CHUNK_SIZE, parallel = true)
+            val kek = VaultCrypto.obtainKey()
+            encryptWithKey(src, dst, displayName, kek, CHUNK_SIZE, parallel = true)
         } catch (e: Throwable) {
             Log.e(TAG, "chunked encrypt failed: ${src.name}", e)
             runCatching { dst.delete() }
@@ -123,14 +237,24 @@ object VaultChunked {
         chunkSize: Int = CHUNK_SIZE,
         parallel: Boolean = true
     ): Boolean {
-        if (!src.isFile || src.length() == 0L || chunkSize <= 0) return false
+        if (!src.isFile || src.length() == 0L || chunkSize <= 0 || chunkSize > MAX_CHUNK_SIZE) return false
         dst.parentFile?.mkdirs()
 
         val plainSize = src.length()
-        val chunkCount = ((plainSize + chunkSize - 1) / chunkSize).toInt()
+        val chunkCountLong = (plainSize - 1L) / chunkSize.toLong() + 1L
+        if (chunkCountLong <= 0L || chunkCountLong > MAX_CHUNK_COUNT.toLong()) return false
+        val chunkCount = chunkCountLong.toInt()
+
+        val envelope = try {
+            createVse3Envelope(key)
+        } catch (e: Throwable) {
+            Log.e(TAG, "vse3 envelope init failed: ${src.name}", e)
+            return false
+        }
+
         if (parallel && chunkCount >= 2) {
             val parallelOk = try {
-                encryptParallel(src, dst, displayName, key, chunkSize, plainSize, chunkCount)
+                encryptParallelV3(src, dst, displayName, envelope, chunkSize, plainSize, chunkCount)
                 true
             } catch (e: Throwable) {
                 Log.w(TAG, "parallel encrypt fallback to sequential: ${src.name}", e)
@@ -141,7 +265,7 @@ object VaultChunked {
         }
 
         return try {
-            encryptSequential(src, dst, displayName, key, chunkSize, plainSize, chunkCount)
+            encryptSequentialV3(src, dst, displayName, envelope, chunkSize, plainSize, chunkCount)
             true
         } catch (e: Throwable) {
             Log.e(TAG, "chunked encrypt failed: ${src.name}", e)
@@ -150,11 +274,36 @@ object VaultChunked {
         }
     }
 
-    private fun encryptParallel(
+    private fun writeV3HeaderPrefix(
+        header: DataOutputStream,
+        chunkSize: Int,
+        plainSize: Long,
+        safeName: ByteArray,
+        envelope: Vse3Envelope,
+        ivTable: ByteArray
+    ) {
+        header.write(MAGIC_V3.toByteArray(Charsets.US_ASCII))
+        header.writeByte(VERSION_V3)
+        header.writeInt(chunkSize)
+        header.writeLong(plainSize)
+        header.writeShort(safeName.size)
+        header.write(safeName)
+        header.write(envelope.wrappedDekIv)
+        header.write(envelope.wrappedDekCiphertext)
+        header.write(envelope.fileId)
+        header.writeByte(IV_LEN)
+        header.write(ivTable)
+        header.flush()
+    }
+
+    private fun vse3IvTableOffset(safeNameLen: Int): Long =
+        (4 + 1 + 4 + 8 + 2 + safeNameLen + IV_LEN + WRAPPED_DEK_LEN + FILE_ID_LEN + 1).toLong()
+
+    private fun encryptParallelV3(
         src: File,
         dst: File,
         displayName: String,
-        key: SecretKey,
+        envelope: Vse3Envelope,
         chunkSize: Int,
         plainSize: Long,
         chunkCount: Int
@@ -162,9 +311,9 @@ object VaultChunked {
         val workers = parallelWorkersFor(chunkCount)
         val maxInFlight = workers * 2
 
-        val nameBytes = displayName.toByteArray(Charsets.UTF_8)
-        val safeName = if (nameBytes.size > 4096) nameBytes.copyOf(4096) else nameBytes
-        val ivTableOffset = (4 + 1 + 4 + 8 + 2 + safeName.size + 1).toLong()
+        // VSE3 不在文件头落盘明文标题，统一写入空名称（原始标题仅保存在内部元数据索引中）
+        val safeName = ByteArray(0)
+        val ivTableOffset = vse3IvTableOffset(safeName.size)
         val ivTable = ByteArray(chunkCount * IV_LEN)
 
         val threadId = AtomicInteger(1)
@@ -180,16 +329,7 @@ object VaultChunked {
             FileOutputStream(dst).use { fos ->
                 val out = fos.buffered(IO_BUF)
                 val header = DataOutputStream(out)
-
-                header.write(MAGIC.toByteArray(Charsets.US_ASCII))
-                header.writeByte(VERSION)
-                header.writeInt(chunkSize)
-                header.writeLong(plainSize)
-                header.writeShort(safeName.size)
-                header.write(safeName)
-                header.writeByte(IV_LEN)
-                header.write(ivTable)
-                header.flush()
+                writeV3HeaderPrefix(header, chunkSize, plainSize, safeName, envelope, ivTable)
 
                 fun drainOne() {
                     val res = inFlight.removeFirst().get()
@@ -210,16 +350,20 @@ object VaultChunked {
                             if (n < 0) break
                             read += n
                         }
-                        if (read <= 0) break
+                        if (read != want) {
+                            throw IOException("unexpected EOF while reading chunk $index ($read != $want)")
+                        }
 
                         val chunkLen = read
                         inFlight.addLast(
                             pool.submit(
                                 Callable {
                                     val c = localCipher.get()!!
-                                    c.init(Cipher.ENCRYPT_MODE, key)
-                                    val iv = c.iv
-                                    require(iv.size == IV_LEN) { "unexpected iv size ${iv.size}" }
+                                    val iv = ByteArray(IV_LEN).also { THREAD_RNG.get()!!.nextBytes(it) }
+                                    c.init(Cipher.ENCRYPT_MODE, envelope.dataKey, GCMParameterSpec(TAG_BITS, iv))
+                                    c.updateAAD(
+                                        buildChunkAad(envelope.fileId, index, chunkCount, chunkSize, plainSize)
+                                    )
                                     val enc = c.doFinal(plain, 0, chunkLen)
                                     EncryptedChunk(index, iv, enc)
                                 }
@@ -245,41 +389,37 @@ object VaultChunked {
             while (inFlight.isNotEmpty()) {
                 runCatching { inFlight.removeFirst().cancel(true) }
             }
-            runCatching { pool.shutdownNow() }
+            runCatching {
+                pool.shutdownNow()
+                pool.awaitTermination(2, TimeUnit.SECONDS)
+            }
         }
     }
 
-    private fun encryptSequential(
+    private fun encryptSequentialV3(
         src: File,
         dst: File,
         displayName: String,
-        key: SecretKey,
+        envelope: Vse3Envelope,
         chunkSize: Int,
         plainSize: Long,
         chunkCount: Int
     ) {
-        val nameBytes = displayName.toByteArray(Charsets.UTF_8)
-        val safeName = if (nameBytes.size > 4096) nameBytes.copyOf(4096) else nameBytes
-        val ivTableOffset = (4 + 1 + 4 + 8 + 2 + safeName.size + 1).toLong()
+        // VSE3 不在文件头落盘明文标题，统一写入空名称（原始标题仅保存在内部元数据索引中）
+        val safeName = ByteArray(0)
+        val ivTableOffset = vse3IvTableOffset(safeName.size)
         val ivTable = ByteArray(chunkCount * IV_LEN)
 
         val cipher = Cipher.getInstance(TRANSFORM)
+        val rng = THREAD_RNG.get()!!
         val plainBuf = ByteArray(chunkSize)
         val encBuf = ByteArray(chunkSize + TAG_LEN + 32)
+        val iv = ByteArray(IV_LEN)
 
         FileOutputStream(dst).use { fos ->
             val out = fos.buffered(IO_BUF)
             val header = DataOutputStream(out)
-
-            header.write(MAGIC.toByteArray(Charsets.US_ASCII))
-            header.writeByte(VERSION)
-            header.writeInt(chunkSize)
-            header.writeLong(plainSize)
-            header.writeShort(safeName.size)
-            header.write(safeName)
-            header.writeByte(IV_LEN)
-            header.write(ivTable)
-            header.flush()
+            writeV3HeaderPrefix(header, chunkSize, plainSize, safeName, envelope, ivTable)
 
             FileInputStream(src).use { fis ->
                 for (index in 0 until chunkCount) {
@@ -294,13 +434,17 @@ object VaultChunked {
                         if (n < 0) break
                         read += n
                     }
-                    if (read <= 0) break
+                    if (read != want) {
+                        throw IOException("unexpected EOF while reading chunk $index ($read != $want)")
+                    }
 
-                    cipher.init(Cipher.ENCRYPT_MODE, key)
-                    val iv = cipher.iv
-                    require(iv.size == IV_LEN) { "unexpected iv size ${iv.size}" }
+                    rng.nextBytes(iv)
                     System.arraycopy(iv, 0, ivTable, index * IV_LEN, IV_LEN)
 
+                    cipher.init(Cipher.ENCRYPT_MODE, envelope.dataKey, GCMParameterSpec(TAG_BITS, iv))
+                    cipher.updateAAD(
+                        buildChunkAad(envelope.fileId, index, chunkCount, chunkSize, plainSize)
+                    )
                     val encLen = cipher.doFinal(plainBuf, 0, read, encBuf, 0)
                     out.write(encBuf, 0, encLen)
                 }
@@ -314,51 +458,94 @@ object VaultChunked {
         }
     }
 
-    // ---------------------------------------------------------------- 解析
+    // ---------------------------------------------------------------- 解析（兼容 VSE2 + VSE3）
 
-    /** 是不是 VSE2 分块格式 */
+    /** 是不是 VSE2 或 VSE3 分块格式 */
     fun isChunked(file: File): Boolean {
         if (!file.isFile || file.length() < 32) return false
         return try {
             RandomAccessFile(file, "r").use { raf ->
                 val magic = ByteArray(4)
                 raf.readFully(magic)
-                String(magic, Charsets.US_ASCII) == MAGIC
+                val m = String(magic, Charsets.US_ASCII)
+                m == MAGIC_V3 || m == MAGIC_V2
             }
-        } catch (e: Throwable) {
+        } catch (_: Throwable) {
             false
         }
     }
 
-    /** 读头部；不是 VSE2 或损坏则返回 null */
+    /**
+     * 读头部（兼容 VSE3 与 VSE2）；畸形头或长度不匹配返回 null。
+     *
+     * 使用无溢出算术计算 `chunkCount`，并在分配 `ivs` 数组前严格校验：
+     * `file.length() == expectedHeaderLen + plainSize + chunkCount * TAG_LEN`
+     * 防止畸形 `plainSize` 触发 OOM 或越界读。
+     */
     fun openHeader(file: File): Header? {
-        if (!file.isFile || file.length() < 32) return null
+        val fileLen = if (file.isFile) file.length() else return null
+        if (fileLen < 32L) return null
 
         return try {
             DataInputStream(FileInputStream(file).buffered(IO_BUF)).use { dis ->
-                val magic = ByteArray(4)
-                dis.readFully(magic)
-                if (String(magic, Charsets.US_ASCII) != MAGIC) return null
+                val magicBytes = ByteArray(4)
+                dis.readFully(magicBytes)
+                val magic = String(magicBytes, Charsets.US_ASCII)
 
                 val version = dis.readByte().toInt()
-                if (version != VERSION) return null
+                val isV3 = when {
+                    magic == MAGIC_V3 && version == VERSION_V3 -> true
+                    magic == MAGIC_V2 && version == VERSION_V2 -> false
+                    else -> return null
+                }
 
                 val chunkSize = dis.readInt()
-                if (chunkSize <= 0 || chunkSize > 64 * 1024 * 1024) return null
+                if (chunkSize <= 0 || chunkSize > MAX_CHUNK_SIZE) return null
 
                 val plainSize = dis.readLong()
-                if (plainSize <= 0) return null
+                if (plainSize <= 0L || plainSize > fileLen) return null
 
                 val nameLen = dis.readUnsignedShort()
+                if (nameLen > MAX_NAME_LEN) return null
                 val nameBytes = ByteArray(nameLen)
                 if (nameLen > 0) dis.readFully(nameBytes)
                 val name = runCatching { String(nameBytes, Charsets.UTF_8) }.getOrDefault("")
 
-                val ivLen = dis.readUnsignedByte()
-                if (ivLen !in 1..32) return null
+                var wrappedDekIv: ByteArray? = null
+                var wrappedDekCiphertext: ByteArray? = null
+                var fileId: ByteArray? = null
+                val fixedHeaderBeforeIvs: Long
+                if (isV3) {
+                    wrappedDekIv = ByteArray(IV_LEN).also { dis.readFully(it) }
+                    wrappedDekCiphertext = ByteArray(WRAPPED_DEK_LEN).also { dis.readFully(it) }
+                    fileId = ByteArray(FILE_ID_LEN).also { dis.readFully(it) }
+                    fixedHeaderBeforeIvs =
+                        (4 + 1 + 4 + 8 + 2 + nameLen + IV_LEN + WRAPPED_DEK_LEN + FILE_ID_LEN + 1).toLong()
+                } else {
+                    fixedHeaderBeforeIvs = (4 + 1 + 4 + 8 + 2 + nameLen + 1).toLong()
+                }
 
-                val chunkCount = ((plainSize + chunkSize - 1) / chunkSize).toInt()
-                if (chunkCount <= 0 || chunkCount > 2_000_000) return null
+                val ivLen = dis.readUnsignedByte()
+                if (isV3) {
+                    if (ivLen != IV_LEN) return null
+                } else {
+                    if (ivLen !in 1..32) return null
+                }
+
+                // 无溢出计算 chunkCount
+                val chunkCountLong = (plainSize - 1L) / chunkSize.toLong() + 1L
+                if (chunkCountLong <= 0L || chunkCountLong > MAX_CHUNK_COUNT.toLong()) return null
+                val chunkCount = chunkCountLong.toInt()
+
+                // 分配 ivs 数组前，严格无溢出校验文件总长
+                val ivTableBytes = chunkCountLong * ivLen.toLong()
+                val expectedHeaderLen = fixedHeaderBeforeIvs + ivTableBytes
+                if (expectedHeaderLen <= 0L || expectedHeaderLen > fileLen) return null
+
+                val remainingAfterHeader = fileLen - expectedHeaderLen
+                val totalTagBytes = chunkCountLong * TAG_LEN.toLong()
+                if (totalTagBytes > remainingAfterHeader) return null
+                if (remainingAfterHeader - totalTagBytes != plainSize) return null
 
                 val ivs = ArrayList<ByteArray>(chunkCount)
                 repeat(chunkCount) {
@@ -367,11 +554,17 @@ object VaultChunked {
                     ivs += iv
                 }
 
-                // 用文件总长反推数据区起点，比手算 header 长度可靠
-                val dataStart = file.length() - (plainSize + chunkCount.toLong() * TAG_LEN)
-                if (dataStart <= 0) return null
-
-                Header(chunkSize, plainSize, name, ivs, dataStart)
+                Header(
+                    chunkSize = chunkSize,
+                    plainSize = plainSize,
+                    name = name,
+                    ivs = ivs,
+                    dataStart = expectedHeaderLen,
+                    version = version,
+                    wrappedDekIv = wrappedDekIv,
+                    wrappedDekCiphertext = wrappedDekCiphertext,
+                    fileId = fileId
+                )
             }
         } catch (e: Throwable) {
             Log.e(TAG, "openHeader failed: ${file.name}", e)
@@ -379,21 +572,29 @@ object VaultChunked {
         }
     }
 
-    // ---------------------------------------------------------------- 解密
+    // ---------------------------------------------------------------- 解密（兼容 VSE2 + VSE3）
 
     /** 单独解一块。失败返回 null */
     fun decryptChunk(raf: RandomAccessFile, header: Header, index: Int): ByteArray? =
-        decryptChunkReusable(raf, header, index, VaultCrypto.obtainKey(), Cipher.getInstance(TRANSFORM), null)
+        runCatching {
+            val dataKey = resolveDataKey(header, VaultCrypto.obtainKey())
+            decryptChunkOrThrow(raf, header, index, dataKey, Cipher.getInstance(TRANSFORM), null)
+        }.onFailure {
+            Log.e(TAG, "decryptChunk $index failed", it)
+        }.getOrNull()
 
-    private fun decryptChunkReusable(
+    @Throws(IOException::class)
+    private fun decryptChunkOrThrow(
         raf: RandomAccessFile,
         header: Header,
         index: Int,
-        key: SecretKey,
+        dataKey: SecretKey,
         cipher: Cipher,
         reusableEncBuf: ByteArray?
-    ): ByteArray? {
-        if (index < 0 || index >= header.chunkCount) return null
+    ): ByteArray {
+        if (index < 0 || index >= header.chunkCount) {
+            throw IOException("Chunk index out of bounds: $index (count=${header.chunkCount})")
+        }
 
         return try {
             val plainLen = header.plainLenOf(index)
@@ -409,21 +610,42 @@ object VaultChunked {
 
             cipher.init(
                 Cipher.DECRYPT_MODE,
-                key,
+                dataKey,
                 GCMParameterSpec(TAG_BITS, header.ivs[index])
             )
+            if (header.isVse3) {
+                val fid = header.fileId ?: throw IOException("Missing VSE3 fileId")
+                cipher.updateAAD(
+                    buildChunkAad(fid, index, header.chunkCount, header.chunkSize, header.plainSize)
+                )
+            }
             cipher.doFinal(encrypted, 0, cipherLen)
+        } catch (e: IOException) {
+            throw e
         } catch (e: Throwable) {
-            Log.e(TAG, "decryptChunk $index failed", e)
-            null
+            throw IOException("GCM verification or decrypt failed at chunk $index", e)
         }
+    }
+
+    private fun decryptChunkReusable(
+        raf: RandomAccessFile,
+        header: Header,
+        index: Int,
+        dataKey: SecretKey,
+        cipher: Cipher,
+        reusableEncBuf: ByteArray?
+    ): ByteArray? = try {
+        decryptChunkOrThrow(raf, header, index, dataKey, cipher, reusableEncBuf)
+    } catch (e: Throwable) {
+        Log.e(TAG, "decryptChunk $index failed", e)
+        null
     }
 
     private class DecryptCancelledException : RuntimeException()
 
     /**
-     * 整体解密到 [dst]。自动识别 VSE1（整块）和 VSE2（分块）。
-     * 导出到下载目录时用这个。多块 VSE2 走 4 线程并行解密 + 有界有序落盘。
+     * 整体解密到 [dst]。自动识别 VSE1（整块）、VSE2 与 VSE3（分块）。
+     * 导出到下载目录时用这个。多块走 4 线程并行解密 + 有界有序落盘。
      */
     fun decryptAll(
         src: File,
@@ -436,7 +658,7 @@ object VaultChunked {
         }
         val header = openHeader(src)
         if (header == null) {
-            // 老格式（VSE1）或压根不是我们的文件
+            // 老格式（VSE1）或压根不是分块文件
             return VaultCrypto.decrypt(src, dst, isCancelled)
         }
         return try {
@@ -469,9 +691,17 @@ object VaultChunked {
         }
         dst.parentFile?.mkdirs()
 
+        val dataKey = try {
+            resolveDataKey(header, key)
+        } catch (e: Throwable) {
+            Log.e(TAG, "decryptAll unwrap key failed: ${src.name}", e)
+            runCatching { dst.delete() }
+            return false
+        }
+
         if (parallel && header.chunkCount >= 2) {
             val parallelOk = try {
-                decryptAllParallel(src, dst, header, key, isCancelled)
+                decryptAllParallel(src, dst, header, dataKey, isCancelled)
                 true
             } catch (_: DecryptCancelledException) {
                 runCatching { dst.delete() }
@@ -494,7 +724,7 @@ object VaultChunked {
         }
 
         return try {
-            decryptAllSequential(src, dst, header, key, isCancelled)
+            decryptAllSequential(src, dst, header, dataKey, isCancelled)
             true
         } catch (_: DecryptCancelledException) {
             runCatching { dst.delete() }
@@ -510,7 +740,7 @@ object VaultChunked {
         src: File,
         dst: File,
         header: Header,
-        key: SecretKey,
+        dataKey: SecretKey,
         isCancelled: () -> Boolean = { false }
     ) {
         val workers = parallelWorkersFor(header.chunkCount)
@@ -536,13 +766,26 @@ object VaultChunked {
                         val encBytes = ByteArray(cipherLen)
                         raf.readFully(encBytes, 0, cipherLen)
                         val iv = header.ivs[i]
+                        val chunkIndex = i
 
                         inFlight.addLast(
                             pool.submit(
                                 Callable {
                                     if (isCancelled()) throw DecryptCancelledException()
                                     val c = localCipher.get()!!
-                                    c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+                                    c.init(Cipher.DECRYPT_MODE, dataKey, GCMParameterSpec(TAG_BITS, iv))
+                                    if (header.isVse3) {
+                                        val fid = header.fileId ?: throw IOException("Missing VSE3 fileId")
+                                        c.updateAAD(
+                                            buildChunkAad(
+                                                fid,
+                                                chunkIndex,
+                                                header.chunkCount,
+                                                header.chunkSize,
+                                                header.plainSize
+                                            )
+                                        )
+                                    }
                                     c.doFinal(encBytes, 0, cipherLen)
                                 }
                             )
@@ -568,7 +811,10 @@ object VaultChunked {
             while (inFlight.isNotEmpty()) {
                 runCatching { inFlight.removeFirst().cancel(true) }
             }
-            runCatching { pool.shutdownNow() }
+            runCatching {
+                pool.shutdownNow()
+                pool.awaitTermination(2, TimeUnit.SECONDS)
+            }
         }
     }
 
@@ -576,7 +822,7 @@ object VaultChunked {
         src: File,
         dst: File,
         header: Header,
-        key: SecretKey,
+        dataKey: SecretKey,
         isCancelled: () -> Boolean = { false }
     ) {
         val cipher = Cipher.getInstance(TRANSFORM)
@@ -594,9 +840,15 @@ object VaultChunked {
                     raf.readFully(encBuf, 0, cipherLen)
                     cipher.init(
                         Cipher.DECRYPT_MODE,
-                        key,
+                        dataKey,
                         GCMParameterSpec(TAG_BITS, header.ivs[i])
                     )
+                    if (header.isVse3) {
+                        val fid = header.fileId ?: throw IOException("Missing VSE3 fileId")
+                        cipher.updateAAD(
+                            buildChunkAad(fid, i, header.chunkCount, header.chunkSize, header.plainSize)
+                        )
+                    }
                     val decLen = cipher.doFinal(encBuf, 0, cipherLen, plainBuf, 0)
                     out.write(plainBuf, 0, decLen)
                 }
@@ -612,17 +864,18 @@ object VaultChunked {
     // ---------------------------------------------------------------- 流式播放
 
     /**
-     * 给 MediaPlayer 用的数据源。
+     * 给 MediaPlayer / ExoPlayer 用的流式解密数据源（支持 VSE3 与 VSE2）。
      *
-     * 播放器读哪一段就解哪一块，全程不落临时文件。
-     * - 真 4 块 LRU 缓存（约 16MB），避免 moov 尾块被顺序播放顶出
-     * - 后台单线程预取下一块（index + 1），跨 4MB 块边界时零卡顿
-     * - 复用 Keystore SecretKey、Cipher 与密文缓冲，降低 GC 抖动
+     * 播放器读哪一段就解哪一块，全程不落临时文件：
+     * - VSE3 仅在构造时调用 1 次 Keystore 解包 32B DEK，后续所有分块均在用户态 AES-256-GCM 解密；
+     * - 6 块 LRU 缓存 + 双路后台预取；
+     * - 任何 GCM 验签失败均向上抛出 [IOException]，绝不伪装成正常 EOF。
      */
-    class MediaSource(
+    class MediaSource @JvmOverloads constructor(
         private val file: File,
         private val header: Header,
-        private val cacheSlots: Int = 6
+        private val cacheSlots: Int = 6,
+        kek: SecretKey = VaultCrypto.obtainKey()
     ) : MediaDataSource() {
 
         private val mainLock = Any()
@@ -631,7 +884,8 @@ object VaultChunked {
         private var raf: RandomAccessFile? = RandomAccessFile(file, "r")
         private val openedPrefetchRafs = CopyOnWriteArrayList<RandomAccessFile>()
 
-        private val key: SecretKey = VaultCrypto.obtainKey()
+        @Volatile
+        private var dataKey: SecretKey? = resolveDataKey(header, kek)
         private val mainCipher: Cipher = Cipher.getInstance(TRANSFORM)
         private val mainEncBuf: ByteArray = ByteArray(header.chunkSize + TAG_LEN)
 
@@ -661,8 +915,14 @@ object VaultChunked {
 
         override fun getSize(): Long = header.plainSize
 
-        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (closed || position < 0 || position >= header.plainSize) return -1
+        @Throws(IOException::class)
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
+            readAtStrict(position, buffer, offset, size)
+
+        @Throws(IOException::class)
+        fun readAtStrict(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (closed) throw IOException("VaultChunked.MediaSource is closed")
+            if (position < 0L || position >= header.plainSize) return -1
             if (size <= 0) return 0
 
             var pos = position
@@ -673,8 +933,7 @@ object VaultChunked {
                 val chunkIndex = (pos / header.chunkSize).toInt()
                 val inChunk = (pos % header.chunkSize).toInt()
 
-                val plain = chunkOf(chunkIndex)
-                    ?: return if (written > 0) written else -1
+                val plain = chunkOfStrict(chunkIndex)
 
                 val avail = minOf(remain, plain.size - inChunk)
                 if (avail <= 0) break
@@ -688,12 +947,13 @@ object VaultChunked {
             return if (written > 0) written else -1
         }
 
-        private fun chunkOf(index: Int): ByteArray? {
-            if (closed) return null
+        @Throws(IOException::class)
+        private fun chunkOfStrict(index: Int): ByteArray {
+            if (closed) throw IOException("VaultChunked.MediaSource is closed")
 
             val inFlight: Future<ByteArray?>?
             synchronized(cacheLock) {
-                if (closed) return null
+                if (closed) throw IOException("VaultChunked.MediaSource is closed")
                 if (lastRequestedIndex >= 0 && (index < lastRequestedIndex || index > lastRequestedIndex + 1)) {
                     cancelStalePrefetchLocked(index)
                 }
@@ -708,16 +968,16 @@ object VaultChunked {
             }
 
             if (inFlight != null) {
-                if (closed) return null
+                if (closed) throw IOException("VaultChunked.MediaSource is closed")
                 val waited = try {
                     inFlight.get()
-                } catch (_: InterruptedException) {
+                } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
-                    return null
+                    throw IOException("Interrupted while waiting for prefetched chunk $index", e)
                 } catch (_: Throwable) {
                     null
                 }
-                if (closed) return null
+                if (closed) throw IOException("VaultChunked.MediaSource is closed")
                 if (waited != null) {
                     synchronized(cacheLock) {
                         if (!closed) {
@@ -730,12 +990,13 @@ object VaultChunked {
                 }
             }
 
-            if (closed) return null
+            if (closed) throw IOException("VaultChunked.MediaSource is closed")
             val bytes = synchronized(mainLock) {
-                if (closed) return null
-                val f = raf ?: return null
-                decryptChunkReusable(f, header, index, key, mainCipher, mainEncBuf)
-            } ?: return null
+                if (closed) throw IOException("VaultChunked.MediaSource is closed")
+                val f = raf ?: throw IOException("VaultChunked.MediaSource file handle is closed")
+                val key = dataKey ?: throw IOException("VaultChunked.MediaSource key is cleared")
+                decryptChunkOrThrow(f, header, index, key, mainCipher, mainEncBuf)
+            }
 
             synchronized(cacheLock) {
                 if (!closed) {
@@ -771,44 +1032,47 @@ object VaultChunked {
             if (failedChunks.contains(nextIndex)) return
             if (lruCache.containsKey(nextIndex) || prefetchInFlight.containsKey(nextIndex)) return
 
-            runCatching {
-                val futRef = AtomicReference<Future<ByteArray?>?>(null)
-                val fut = prefetchExecutor.submit(Callable<ByteArray?> {
-                    try {
-                        if (closed) return@Callable null
-                        val st = prefetchState.get() ?: PrefetchWorkerState(
-                            raf = RandomAccessFile(file, "r").also {
-                                openedPrefetchRafs.add(it)
-                                if (closed) runCatching { it.close() }
-                            },
-                            cipher = Cipher.getInstance(TRANSFORM),
-                            encBuf = ByteArray(header.chunkSize + TAG_LEN)
-                        ).also { prefetchState.set(it) }
-                        if (closed) return@Callable null
-                        val data = decryptChunkReusable(st.raf, header, nextIndex, key, st.cipher, st.encBuf)
-                        if (data != null) {
-                            synchronized(cacheLock) {
-                                if (!closed) putCacheLocked(nextIndex, data)
-                            }
-                        } else if (!closed && !Thread.currentThread().isInterrupted && futRef.get()?.isCancelled != true) {
-                            synchronized(cacheLock) {
-                                if (!closed) failedChunks.add(nextIndex)
-                            }
-                        }
-                        data
-                    } finally {
+            lateinit var task: FutureTask<ByteArray?>
+            task = FutureTask(Callable<ByteArray?> {
+                try {
+                    if (closed || task.isCancelled) return@Callable null
+                    val st = prefetchState.get() ?: PrefetchWorkerState(
+                        raf = RandomAccessFile(file, "r").also {
+                            openedPrefetchRafs.add(it)
+                            if (closed) runCatching { it.close() }
+                        },
+                        cipher = Cipher.getInstance(TRANSFORM),
+                        encBuf = ByteArray(header.chunkSize + TAG_LEN)
+                    ).also { prefetchState.set(it) }
+                    if (closed || task.isCancelled) return@Callable null
+                    val key = dataKey ?: return@Callable null
+                    val data = decryptChunkReusable(st.raf, header, nextIndex, key, st.cipher, st.encBuf)
+                    if (data != null) {
                         synchronized(cacheLock) {
-                            val current = futRef.get()
-                            if (current == null || prefetchInFlight[nextIndex] === current) {
-                                prefetchInFlight.remove(nextIndex)
-                            }
+                            if (!closed) putCacheLocked(nextIndex, data)
+                        }
+                    } else if (!closed && !Thread.currentThread().isInterrupted && !task.isCancelled) {
+                        synchronized(cacheLock) {
+                            if (!closed) failedChunks.add(nextIndex)
                         }
                     }
-                })
-                futRef.set(fut)
-                prefetchInFlight[nextIndex] = fut
+                    data
+                } finally {
+                    synchronized(cacheLock) {
+                        if (prefetchInFlight[nextIndex] === task) {
+                            prefetchInFlight.remove(nextIndex)
+                        }
+                    }
+                }
+            })
+
+            prefetchInFlight[nextIndex] = task
+            runCatching {
+                prefetchExecutor.execute(task)
             }.onFailure {
-                prefetchInFlight.remove(nextIndex)
+                if (prefetchInFlight[nextIndex] === task) {
+                    prefetchInFlight.remove(nextIndex)
+                }
             }
         }
 
@@ -817,12 +1081,16 @@ object VaultChunked {
                 closed = true
                 runCatching { raf?.close() }
                 raf = null
+                runCatching { (dataKey as? javax.security.auth.Destroyable)?.destroy() }
+                dataKey = null
+                Arrays.fill(mainEncBuf, 0.toByte())
             }
             runCatching { prefetchExecutor.shutdownNow() }
             openedPrefetchRafs.forEach { runCatching { it.close() } }
             openedPrefetchRafs.clear()
             synchronized(cacheLock) {
                 prefetchInFlight.values.forEach { runCatching { it.cancel(true) } }
+                lruCache.values.forEach { Arrays.fill(it, 0.toByte()) }
                 lruCache.clear()
                 prefetchInFlight.clear()
                 failedChunks.clear()

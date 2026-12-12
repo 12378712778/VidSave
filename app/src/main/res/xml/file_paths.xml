@@ -9,4 +9,7 @@
     <cache-path
         name="vidsave_tmp"
         path="vault_tmp/" />
+    <external-path
+        name="downloads"
+        path="Download/" />
 </paths>

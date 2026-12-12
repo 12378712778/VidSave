@@ -38,6 +38,7 @@ import com.vidsave.app.util.CrashLog
 import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VaultChunked
 import com.vidsave.app.util.VaultChunkedDataSource
+import com.vidsave.app.util.VaultSessionLock
 import com.vidsave.app.util.VaultStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,6 +103,7 @@ class VaultPlayerActivity : AppCompatActivity() {
     private var currentPath: String? = null
 
     /** 当前私密视频 ID 与播放列表 */
+    private var fromVault: Boolean = false
     private var currentMediaId: String? = null
     private var playlistIds: List<String> = emptyList()
     private var currentIndex: Int = -1
@@ -112,6 +114,7 @@ class VaultPlayerActivity : AppCompatActivity() {
     @Volatile private var prewarmedInfo: MediaInfo? = null
 
     private var playbackStarted = false
+    private var releasedOnStop = false
     private var tickCount = 0
     private var lastRenderedSec = -1L
     private var lastDurationSec = -1L
@@ -203,6 +206,8 @@ class VaultPlayerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         try {
             super.onCreate(savedInstanceState)
+            fromVault = !intent.getStringExtra(EXTRA_MEDIA_ID).isNullOrBlank()
+            if (enforceSessionLock()) return
             setup()
         } catch (e: Throwable) {
             CrashLog.forceWrite(this, "VaultPlayerActivity.onCreate", e)
@@ -322,6 +327,50 @@ class VaultPlayerActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (enforceSessionLock()) return
+        if (releasedOnStop && ::b.isInitialized) {
+            releasedOnStop = false
+            val id = currentMediaId
+            if (fromVault && !id.isNullOrBlank()) {
+                startFromVault(id)
+            } else {
+                val path = intent.getStringExtra(EXTRA_PATH)
+                if (!path.isNullOrBlank() && File(path).isFile) {
+                    tempPath = path
+                    b.pbLoading.visibility = View.VISIBLE
+                    loadJob = lifecycleScope.launch {
+                        val info = withContext(previewContext) { inspectAndWarmPreview(path) }
+                        startPlayer(info, path)
+                    }
+                } else if (!path.isNullOrBlank()) {
+                    finish()
+                }
+            }
+        }
+    }
+
+    private fun enforceSessionLock(): Boolean {
+        if (fromVault && VaultSessionLock.isLocked()) {
+            loadJob?.cancel()
+            loadJob = null
+            prewarmJob?.cancel()
+            prewarmJob = null
+            handler.removeCallbacksAndMessages(null)
+            runCatching { player?.release() }
+            player = null
+            chunkedFactory?.release()
+            chunkedFactory = null
+            playlistIds = emptyList()
+            currentIndex = -1
+            currentMediaId = null
+            finish()
+            return true
+        }
+        return false
+    }
+
     override fun onPause() {
         saveCurrentPosition()
         runCatching { player?.pause() }
@@ -330,6 +379,40 @@ class VaultPlayerActivity : AppCompatActivity() {
         }
         handler.removeCallbacks(tickRunnable)
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            saveCurrentPosition()
+            handler.removeCallbacksAndMessages(null)
+            loadJob?.cancel()
+            loadJob = null
+            prewarmJob?.cancel()
+            prewarmJob = null
+            pendingKey.set(-1L)
+            previewWorker?.cancel()
+            previewWorker = null
+            frameCache.evictAll()
+            runCatching {
+                previewExecutor.execute {
+                    runCatching { previewRetriever?.release() }
+                    previewRetriever = null
+                    previewRetrieverPath = null
+                }
+            }
+            runCatching {
+                player?.stop()
+                player?.clearMediaItems()
+            }
+            chunkedFactory?.release()
+            chunkedFactory = null
+            deleteTempAsync(tempPath)
+            tempPath = null
+            currentPath = null
+            playbackStarted = false
+            releasedOnStop = true
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

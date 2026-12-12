@@ -162,6 +162,23 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         true
     }
 
+    /** 将所有 RUNNING 任务统一重置为 PAUSED，释放并发槽位并保留断点，杜绝 Service 重启后死锁 */
+    fun pauseAllRunning(): List<Task> = synchronized(lock) {
+        val paused = ArrayList<Task>()
+        var changed = false
+        for ((id, e) in entries) {
+            if (e.state == State.RUNNING) {
+                entries[id] = e.copy(state = State.PAUSED, detail = "已暂停")
+                paused.add(e.task)
+                changed = true
+            }
+        }
+        if (changed) {
+            updates.tryEmit(snapshotLocked())
+        }
+        paused
+    }
+
     fun resume(id: Int): Boolean = synchronized(lock) {
         val e = entries[id] ?: return false
         if (e.state != State.PAUSED) return false
@@ -192,6 +209,13 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         running
     }
 
+    /** 协程彻底退出后精准清理该任务的取消 tombstone */
+    fun clearCancelled(id: Int) {
+        synchronized(lock) {
+            cancelledIds.remove(id)
+        }
+    }
+
     fun isCancelled(id: Int): Boolean = synchronized(lock) { id in cancelledIds }
 
     fun stateOf(id: Int): State? = synchronized(lock) { entries[id]?.state }
@@ -214,9 +238,6 @@ class DownloadQueue(maxConcurrent: Int = 3) {
     fun removeFinished() {
         synchronized(lock) {
             val removed = entries.entries.removeAll { it.value.state == State.DONE || it.value.state == State.FAILED }
-            if (cancelledIds.isNotEmpty()) {
-                cancelledIds.retainAll(entries.keys)
-            }
             if (!removed) return
             updates.tryEmit(snapshotLocked())
         }

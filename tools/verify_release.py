@@ -27,8 +27,8 @@ GRADLE_FILE = os.path.join(ROOT, "app", "build.gradle.kts")
 APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-release.apk")
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 
-DEFAULT_VERSION_NAME = "4.4.6"
-DEFAULT_VERSION_CODE = 77
+DEFAULT_VERSION_NAME = "4.4.9"
+DEFAULT_VERSION_CODE = 80
 ALLOWED_ABI = {"arm64-v8a", "armeabi-v7a"}
 
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
@@ -43,6 +43,8 @@ PROBES = [
     "vse2://vault/",                # 3.2.0：Media3 VaultChunkedDataSource
     "导字幕（发送到 SubNova）",       # 4.4.4：私密空间一键发往 SubNova 导字幕
     "com.subnova.app",              # 4.4.4：SubNova 目标包名
+    "VSE3",                         # 4.4.7/4.4.8：私密空间 VSE3 加密格式
+    "前台下载已达系统时长上限",       # 4.4.8：Android 14+ 前台服务超时处理
 ]
 
 fails: list[str] = []

@@ -262,6 +262,7 @@ class DownloadService : Service(), DownloadEngine.Host {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val taskJobs = ConcurrentHashMap<Int, Job>()
+    private val cancelledTaskSnapshots = ConcurrentHashMap<Int, DownloadQueue.Task>()
     private val activeWorkers = AtomicInteger(0)
     private val workerLock = Any()
 
@@ -301,11 +302,40 @@ class DownloadService : Service(), DownloadEngine.Host {
             ACTION_CANCEL -> {
                 synchronized(workerLock) {
                     lastStartId = startId
+                    val snapshotBefore = queue.snapshot()
+                    // 与 ACTION_CANCEL_TASK 对齐：凡仍有活跃协程（无论队列处于 RUNNING 还是 PAUSED 退场中），
+                    // 统一交给 cancelledTaskSnapshots + invokeOnCompletion 等协程完全退出后再清残片与 tombstone，
+                    // 避免提前删 .part 与 finally 刷盘互相踩踏。
+                    val entriesWithJob = snapshotBefore.filter { taskJobs.containsKey(it.id) }
+                    val pausedWithoutJob = snapshotBefore.filter {
+                        !taskJobs.containsKey(it.id) && it.state == DownloadQueue.State.PAUSED
+                    }
+                    val nonActiveIds = snapshotBefore
+                        .filter { !taskJobs.containsKey(it.id) && it.state != DownloadQueue.State.PAUSED }
+                        .map { it.id }
+                    entriesWithJob.forEach { entry ->
+                        cancelledTaskSnapshots[entry.id] = entry.task
+                    }
                     queue.cancelAll()
+                    nonActiveIds.forEach {
+                        queue.clearCancelled(it)
+                        runner.clearCancelled(DownloadEngine.procIdOf(it))
+                    }
                     runner.killAll()
                     val jobs = taskJobs.values.toList()
                     taskJobs.clear()
                     jobs.forEach { it.cancel() }
+                    if (pausedWithoutJob.isNotEmpty()) {
+                        val cleanupScope = runCatching { App.instance.io }.getOrElse { CoroutineScope(Dispatchers.IO) }
+                        cleanupScope.launch(Dispatchers.IO) {
+                            pausedWithoutJob.forEach { entry ->
+                                runCatching { engine.cleanupPausedCancelled(entry.task) }
+                                    .onFailure { Log.w(TAG, "cleanupPausedCancelled failed", it) }
+                                queue.clearCancelled(entry.id)
+                                runner.clearCancelled(DownloadEngine.procIdOf(entry.id))
+                            }
+                        }
+                    }
                     emit(Event.Log("已请求中断，队列也清空了"))
                     stopForegroundCompat()
                     stopSelfSafely(startId)
@@ -338,6 +368,7 @@ class DownloadService : Service(), DownloadEngine.Host {
                 synchronized(workerLock) {
                     lastStartId = startId
                     if (id > 0 && queue.resume(id)) {
+                        runner.clearCancelled(DownloadEngine.procIdOf(id))
                         startForegroundCompat("继续下载…")
                         emit(Event.Log("已继续这一条"))
                         launchWorkersIfNeeded()
@@ -358,9 +389,27 @@ class DownloadService : Service(), DownloadEngine.Host {
                 val id = intent.getIntExtra(EXTRA_TASK_ID, -1)
                 synchronized(workerLock) {
                     lastStartId = startId
+                    val entryBefore = if (id > 0) queue.entryOf(id) else null
                     if (id > 0 && queue.cancel(id)) {
                         runner.kill(DownloadEngine.procIdOf(id))
-                        taskJobs[id]?.cancel()
+                        val runningJob = taskJobs[id]
+                        if (runningJob != null) {
+                            if (entryBefore != null) {
+                                cancelledTaskSnapshots[id] = entryBefore.task
+                            }
+                            runningJob.cancel()
+                        } else if (entryBefore?.state == DownloadQueue.State.PAUSED) {
+                            val cleanupScope = runCatching { App.instance.io }.getOrElse { CoroutineScope(Dispatchers.IO) }
+                            cleanupScope.launch(Dispatchers.IO) {
+                                runCatching { engine.cleanupPausedCancelled(entryBefore.task) }
+                                    .onFailure { Log.w(TAG, "cleanupPausedCancelled failed", it) }
+                                queue.clearCancelled(id)
+                                runner.clearCancelled(DownloadEngine.procIdOf(id))
+                            }
+                        } else {
+                            queue.clearCancelled(id)
+                            runner.clearCancelled(DownloadEngine.procIdOf(id))
+                        }
                         emit(Event.Log("已取消这一条"))
                     }
                     if (activeWorkers.get() == 0 && !queue.hasWork()) {
@@ -482,8 +531,32 @@ class DownloadService : Service(), DownloadEngine.Host {
         }
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        synchronized(workerLock) {
+            destroyed = true
+            queue.pauseAllRunning()
+            if (::runner.isInitialized) {
+                runCatching { runner.killAll() }
+            }
+            val jobs = taskJobs.values.toList()
+            taskJobs.clear()
+            jobs.forEach { it.cancel() }
+            emit(Event.Log("前台下载已达系统时长上限，运行中任务已自动暂停（断点保留）"))
+            synchronized(notifLock) { lastNotifAtMs = 0L }
+            updateNotification(-1f, "后台下载超时已暂停，打开应用继续", "")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+            }
+            stopSelfSafely()
+        }
+    }
+
     override fun onDestroy() {
         destroyed = true
+        if (::runner.isInitialized) {
+            runCatching { runner.killAll() }
+        }
+        queue.pauseAllRunning()
         val jobs = taskJobs.values.toList()
         taskJobs.clear()
         jobs.forEach { it.cancel() }
@@ -515,6 +588,20 @@ class DownloadService : Service(), DownloadEngine.Host {
                 job.invokeOnCompletion {
                     if (released.compareAndSet(false, true)) {
                         taskJobs.remove(task.id)
+                        val cleanupTask = cancelledTaskSnapshots.remove(task.id) ?: task
+                        if (queue.isCancelled(task.id)) {
+                            // 关闭「暂停退场窗口内点取消导致残片漏清」竞态：
+                            // 在清掉 cancelled tombstone 之前，先在 IO 协程补清一次残片
+                            val cleanupScope = runCatching { App.instance.io }.getOrElse { CoroutineScope(Dispatchers.IO) }
+                            cleanupScope.launch(Dispatchers.IO) {
+                                runCatching { engine.cleanupPausedCancelled(cleanupTask) }
+                                    .onFailure { Log.w(TAG, "cleanupPausedCancelled failed", it) }
+                                queue.clearCancelled(task.id)
+                            }
+                        } else {
+                            queue.clearCancelled(task.id)
+                        }
+                        runner.clearCancelled(DownloadEngine.procIdOf(task.id))
                         activeWorkers.decrementAndGet()
                         onWorkerIdle()
                     }

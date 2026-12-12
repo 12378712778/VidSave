@@ -14,10 +14,13 @@ import java.util.Locale
 object CookieStore {
 
     private const val FILE_NAME = "cookies.txt"
+    private val lock = Any()
 
     fun file(context: Context): File = File(context.filesDir, FILE_NAME)
 
-    fun exists(context: Context): Boolean = file(context).let { it.isFile && it.length() > 0L }
+    fun exists(context: Context): Boolean = synchronized(lock) {
+        file(context).let { it.isFile && it.length() > 0L }
+    }
 
     data class ExportResult(
         val count: Int,
@@ -26,22 +29,31 @@ object CookieStore {
     )
 
     private fun writeAtomically(context: Context, content: String) {
-        val target = file(context)
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, "$FILE_NAME.tmp.${System.nanoTime()}")
-        try {
-            tmp.writeText(content)
-            if (!tmp.renameTo(target)) {
-                target.writeText(content)
+        synchronized(lock) {
+            val target = file(context)
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "$FILE_NAME.tmp.${System.nanoTime()}")
+            try {
+                tmp.writeText(content)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(content)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
                 tmp.delete()
+                throw t
+            } finally {
+                cachedSummary = null
+                cachedXAuth = null
             }
-        } catch (t: Throwable) {
-            tmp.delete()
-            throw t
-        } finally {
-            cachedSummary = null
-            cachedXAuth = null
         }
+    }
+
+    private fun isXOrTwitterHost(host: String): Boolean {
+        val h = host.trim().trimStart('.').lowercase(Locale.ROOT)
+        if (h.isEmpty()) return false
+        return h == "x.com" || h.endsWith(".x.com") ||
+            h == "twitter.com" || h.endsWith(".twitter.com")
     }
 
     /**
@@ -156,9 +168,11 @@ object CookieStore {
     }
 
     fun clear(context: Context) {
-        cachedSummary = null
-        cachedXAuth = null
-        runCatching { file(context).delete() }
+        synchronized(lock) {
+            cachedSummary = null
+            cachedXAuth = null
+            runCatching { file(context).delete() }
+        }
         runCatching {
             val cm = CookieManager.getInstance()
             cm.removeAllCookies(null)
@@ -169,7 +183,7 @@ object CookieStore {
     @Volatile
     private var cachedSummary: Pair<String, String>? = null
 
-    fun summary(context: Context): String {
+    fun summary(context: Context): String = synchronized(lock) {
         val f = file(context)
         if (!f.isFile) {
             cachedSummary = null
@@ -201,7 +215,7 @@ object CookieStore {
             else -> "$n 条 · 无登录"
         }
         cachedSummary = key to result
-        return result
+        result
     }
 
     data class XAuth(
@@ -214,7 +228,7 @@ object CookieStore {
     private var cachedXAuth: Pair<String, XAuth?>? = null
 
     /** 从 cookies.txt 读取 X 登录态（auth_token + ct0），按文件时间戳缓存 */
-    fun readXAuth(context: Context): XAuth? {
+    fun readXAuth(context: Context): XAuth? = synchronized(lock) {
         val f = file(context)
         if (!f.isFile) {
             cachedXAuth = null
@@ -236,8 +250,13 @@ object CookieStore {
             if (line.isBlank() || line.startsWith("#")) continue
             val cols = line.split('\t')
             if (cols.size < 7) continue
-            val domain = cols[0].lowercase(Locale.ROOT)
-            if (!domain.contains("x.com") && !domain.contains("twitter.com")) continue
+            val rawDomain = cols[0].trim()
+            val parsedHost = if (rawDomain.contains("://")) {
+                runCatching { URI(rawDomain).host }.getOrNull().orEmpty()
+            } else {
+                rawDomain
+            }
+            if (!isXOrTwitterHost(parsedHost)) continue
             val name = cols[5].trim()
             val value = cols[6].trim()
             if (name.isEmpty() || value.isEmpty()) continue
@@ -251,7 +270,7 @@ object CookieStore {
             null
         }
         cachedXAuth = key to res
-        return res
+        res
     }
 
     /** 给 WebView 用的：X 相关的 cookie 导出地址 */
