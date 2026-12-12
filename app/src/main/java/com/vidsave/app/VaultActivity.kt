@@ -90,6 +90,7 @@ class VaultActivity : AppCompatActivity() {
     private var durationProbeJob: Job? = null
     private var refreshJob: Job? = null
     private var filterJob: Job? = null
+    private var subNovaJob: Job? = null
     private var hasPlayedCascade = false
 
     private val thumbCache = object : LruCache<String, Bitmap>(96) {
@@ -205,13 +206,22 @@ class VaultActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         // 切后台自动上锁；跳去播放页不算，否则每看一个都要重新验一次
-        if (unlocked && !isChangingConfigurations && !leavingForPlayer) lock()
+        if (unlocked && !isChangingConfigurations && !leavingForPlayer) {
+            if (VaultAuth.isConfigured(this)) {
+                lock()
+            } else {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    VaultStore.cleanTmp(this@VaultActivity, force = false)
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
         refreshJob?.cancel()
         filterJob?.cancel()
         durationProbeJob?.cancel()
+        subNovaJob?.cancel()
         thumbCache.evictAll()
         super.onDestroy()
     }
@@ -243,6 +253,7 @@ class VaultActivity : AppCompatActivity() {
         val thumbOn = Prefs.vaultShowThumbnails(this)
         val opts = arrayOf(
             "导入本地视频",
+            "导字幕（发送到 SubNova）",
             "列表缩略图：${if (thumbOn) "已开启" else "已关闭"}"
         )
         AlertDialog.Builder(this)
@@ -250,9 +261,34 @@ class VaultActivity : AppCompatActivity() {
             .setItems(opts) { _, which ->
                 when (which) {
                     0 -> startImportVideos()
-                    1 -> toggleThumbnails()
+                    1 -> showSendToSubNovaPicker()
+                    2 -> toggleThumbnails()
                 }
             }
+            .show()
+    }
+
+    private fun showSendToSubNovaPicker() {
+        if (decoyMode || allItems.isEmpty()) {
+            toast("当前没有可导字幕的视频")
+            return
+        }
+        val list = displayedItems.ifEmpty { allItems }.filter {
+            it.mime.startsWith("video/", ignoreCase = true) ||
+                MediaExport.isVideo(File("x.${it.ext}"))
+        }
+        if (list.isEmpty()) {
+            toast("当前没有可导字幕的视频")
+            return
+        }
+        val labels = list.map { it.name }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("选择要导字幕的视频")
+            .setItems(labels) { _, which ->
+                val target = list.getOrNull(which) ?: return@setItems
+                sendItemToSubNova(target)
+            }
+            .setNegativeButton("取消", null)
             .show()
     }
 
@@ -550,6 +586,7 @@ class VaultActivity : AppCompatActivity() {
         refreshJob?.cancel()
         filterJob?.cancel()
         durationProbeJob?.cancel()
+        subNovaJob?.cancel()
         unlocked = false
         decoyMode = false
         autoPrompted = false
@@ -825,6 +862,52 @@ class VaultActivity : AppCompatActivity() {
             }
             refresh()
             toast(if (targetStar) "已收藏置顶" else "已取消收藏")
+        }
+    }
+
+    private fun sendItemToSubNova(target: VaultStore.Item) {
+        if (!unlocked || decoyMode) return
+        if (subNovaJob?.isActive == true) {
+            toast("正在准备视频…")
+            return
+        }
+        if (selectMode) setSelectMode(false)
+        subNovaJob = lifecycleScope.launch {
+            val directPath = withContext(Dispatchers.IO) {
+                VaultStore.playablePath(this@VaultActivity, target)
+            }
+            if (!unlocked || decoyMode) return@launch
+            if (directPath != null) {
+                val ok = MediaExport.sendToSubNovaOrShare(
+                    this@VaultActivity,
+                    File(directPath),
+                    target.name,
+                    target.mime
+                )
+                if (!ok) toast("无法发送该视频")
+                return@launch
+            }
+            toast("正在准备视频…")
+            val tmpFile = VaultStore.openTemp(this@VaultActivity, target)
+            if (tmpFile == null || !tmpFile.isFile) {
+                if (unlocked && !decoyMode) toast("准备视频失败")
+                return@launch
+            }
+            if (!unlocked || decoyMode) {
+                runCatching { tmpFile.delete() }
+                return@launch
+            }
+            runCatching { tmpFile.setLastModified(System.currentTimeMillis()) }
+            val ok = MediaExport.sendToSubNovaOrShare(
+                this@VaultActivity,
+                tmpFile,
+                target.name,
+                target.mime
+            )
+            if (!ok) {
+                runCatching { tmpFile.delete() }
+                toast("无法发送该视频")
+            }
         }
     }
 

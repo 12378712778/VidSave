@@ -37,6 +37,8 @@ PROBES = [
     "已暂停，断点已保留",           # 3.2.0：单任务暂停/继续（DownloadEngine）
     "TweetResultByRestId",          # 3.2.0：X 登录态 GraphQL 直连
     "vse2://vault/",                # 3.2.0：Media3 VaultChunkedDataSource
+    "导字幕（发送到 SubNova）",       # 4.4.4：私密空间一键发往 SubNova 导字幕
+    "com.subnova.app",              # 4.4.4：SubNova 目标包名
 ]
 
 fails: list[str] = []
@@ -49,7 +51,7 @@ def ok(cond: bool, msg: str, detail: str = ""):
 
 
 def main() -> int:
-    want = sys.argv[1] if len(sys.argv) > 1 else "4.4.3"
+    want = sys.argv[1] if len(sys.argv) > 1 else "4.4.4"
     print("=" * 72)
     print(f"VidSave L4 · 正式包二进制核验（期望 {want}）")
     print("=" * 72)
@@ -65,7 +67,7 @@ def main() -> int:
     code = int(el["versionCode"])
     name = str(el["versionName"])
     print(f"  output-metadata: versionCode={code} versionName={name}")
-    ok(code == 74, "versionCode == 74", str(code))
+    ok(code == 75, "versionCode == 75", str(code))
     ok(name == want, f"versionName == {want}", name)
 
     # ---------- 2. ABI

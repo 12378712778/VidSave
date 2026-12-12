@@ -104,13 +104,23 @@ object VaultCrypto {
         }
     }
 
-    /** 解密。GCM 校验失败（被改过 / 密钥不对）会返回 false */
-    fun decrypt(src: File, dst: File): Boolean {
-        if (!src.isFile || src.length() < 3) return false
+    private class DecryptCancelledException : RuntimeException()
+
+    /** 解密。GCM 校验失败（被改过 / 密钥不对）或被取消会返回 false 并清理半成品 */
+    fun decrypt(
+        src: File,
+        dst: File,
+        isCancelled: () -> Boolean = { false }
+    ): Boolean {
+        if (!src.isFile || src.length() < 3 || isCancelled()) {
+            runCatching { dst.delete() }
+            return false
+        }
         dst.parentFile?.mkdirs()
 
         return try {
             FileInputStream(src).use { fis ->
+                if (isCancelled()) throw DecryptCancelledException()
                 val lenByte = fis.read()
                 require(lenByte in 1..32) { "bad iv length byte: $lenByte" }
 
@@ -122,11 +132,15 @@ object VaultCrypto {
 
                 FileOutputStream(dst).use { raw ->
                     val out = raw.buffered(BUF)
-                    pump(fis, out, cipher)
+                    pump(fis, out, cipher, isCancelled)
                 }
             }
+            if (isCancelled()) throw DecryptCancelledException()
             if (dst.length() == 0L) throw IllegalStateException("empty output")
             true
+        } catch (_: DecryptCancelledException) {
+            runCatching { dst.delete() }
+            false
         } catch (e: Throwable) {
             Log.e(TAG, "decrypt failed: ${src.name}", e)
             runCatching { dst.delete() }
@@ -135,19 +149,26 @@ object VaultCrypto {
     }
 
     /** 大块循环 + ThreadLocal 复用输入输出缓冲，最后 doFinal 把 GCM tag 收尾 */
-    private fun pump(input: InputStream, out: OutputStream, cipher: Cipher) {
+    private fun pump(
+        input: InputStream,
+        out: OutputStream,
+        cipher: Cipher,
+        isCancelled: () -> Boolean = { false }
+    ) {
         val bufs = THREAD_BUFFERS.get()!!
         val buf = bufs.inBuf
         val need = maxOf(BUF + 32, cipher.getOutputSize(BUF) + 32)
         if (bufs.outBuf.size < need) bufs.outBuf = ByteArray(need)
         val outBuf = bufs.outBuf
         while (true) {
+            if (isCancelled()) throw DecryptCancelledException()
             val n = input.read(buf)
             if (n < 0) break
             if (n == 0) continue
             val produced = cipher.update(buf, 0, n, outBuf, 0)
             if (produced > 0) out.write(outBuf, 0, produced)
         }
+        if (isCancelled()) throw DecryptCancelledException()
         val tailLen = cipher.doFinal(outBuf, 0)
         if (tailLen > 0) out.write(outBuf, 0, tailLen)
         out.flush()

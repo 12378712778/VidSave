@@ -57,6 +57,7 @@ class App : Application() {
             runCatching { VaultAuth.isConfigured(this@App) }
             runCatching { HistoryStore.resetStaleDownloading(this@App) }
             runCatching { VaultStore.all(this@App) }
+            runCatching { VaultStore.cleanTmp(this@App, force = false) }
             runCatching { NetClient.client }
         }
     }

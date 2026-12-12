@@ -1,6 +1,7 @@
 package com.vidsave.app.util
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.os.Environment
 import android.os.FileUtils
 import android.provider.MediaStore
 import android.util.Log
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -27,6 +29,8 @@ import java.io.FileOutputStream
 object MediaExport {
 
     private const val TAG = "VidSave"
+
+    const val SUBNOVA_PACKAGE = "com.subnova.app"
 
     /** QQ 浏览器的包名（含国际版兜底） */
     private val QQ_BROWSER_PACKAGES = listOf(
@@ -157,6 +161,87 @@ object MediaExport {
             }
         }
         return false
+    }
+
+    // ------------------------------------------------------------ SubNova 导字幕
+
+    fun isSubNovaInstalled(context: Context): Boolean =
+        runCatching {
+            context.packageManager.getPackageInfo(SUBNOVA_PACKAGE, 0)
+            true
+        }.getOrDefault(false)
+
+    /**
+     * 一键把本地视频发往 SubNova 导字幕；未安装时自动退回系统分享面板。
+     * 经由 FileProvider 授予只读 URI 权限，零拷贝、不落公共相册。
+     */
+    fun sendToSubNovaOrShare(
+        context: Context,
+        file: File,
+        displayName: String,
+        mime: String = "video/mp4"
+    ): Boolean {
+        if (!file.isFile || file.length() == 0L) return false
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.onFailure {
+            Log.e(TAG, "FileProvider.getUriForFile failed for ${file.absolutePath}", it)
+        }.getOrNull() ?: return false
+
+        val safeMime = mime.ifBlank { "video/mp4" }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = safeMime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, displayName)
+            putExtra(Intent.EXTRA_SUBJECT, displayName)
+            clipData = ClipData.newRawUri(displayName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is android.app.Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+
+        return try {
+            if (isSubNovaInstalled(context)) {
+                val subNovaIntent = Intent(intent).apply {
+                    setPackage(SUBNOVA_PACKAGE)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                }
+                runCatching {
+                    context.grantUriPermission(
+                        SUBNOVA_PACKAGE,
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                try {
+                    context.startActivity(subNovaIntent)
+                    return true
+                } catch (_: ActivityNotFoundException) {
+                    runCatching {
+                        context.revokeUriPermission(
+                            SUBNOVA_PACKAGE,
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                }
+            }
+            val chooser = Intent.createChooser(intent, "发送到").apply {
+                if (context !is android.app.Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(chooser)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "sendToSubNovaOrShare failed", e)
+            false
+        }
     }
 
     /** 没有 QQ 浏览器时退回到系统分享面板 */

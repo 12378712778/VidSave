@@ -525,4 +525,51 @@ class StoresTest {
         assertEquals(8, DirectDownloader.computeWorkers(12L * 1024 * 1024, 10))
         assertEquals(6, DirectDownloader.computeWorkers(6L * 1024 * 1024, 8))
     }
+
+    @Test
+    fun vaultStore_cleanTmpRespectsWindowAndForce() {
+        val tmpDir = VaultStore.tmpDir(context)
+        VaultStore.cleanTmp(context, force = true)
+
+        val now = System.currentTimeMillis()
+        val recentFile = File(tmpDir, "recent.mp4").apply {
+            writeBytes(ByteArray(32))
+            setLastModified(now - 5L * 60L * 1000L)
+        }
+        val expiredFile = File(tmpDir, "expired.mp4").apply {
+            writeBytes(ByteArray(32))
+            setLastModified(now - 31L * 60L * 1000L)
+        }
+        val futureFile = File(tmpDir, "future.mp4").apply {
+            writeBytes(ByteArray(32))
+            setLastModified(now + 10L * 60L * 1000L)
+        }
+        val expiredSubDir = File(tmpDir, "expired_sub").apply { mkdirs() }
+        val expiredNested = File(expiredSubDir, "nested.tmp").apply {
+            writeBytes(ByteArray(16))
+            setLastModified(now - 31L * 60L * 1000L)
+        }
+        expiredSubDir.setLastModified(now - 31L * 60L * 1000L)
+
+        VaultStore.cleanTmp(context, force = false)
+
+        assertTrue("30 分钟内的临时文件应保留", recentFile.exists())
+        assertFalse("超过 30 分钟的临时文件应删除", expiredFile.exists())
+        assertFalse("未来时间戳的临时文件应删除", futureFile.exists())
+        assertFalse("过期子目录应递归删除", expiredSubDir.exists())
+        assertFalse("过期子目录内文件应一并删除", expiredNested.exists())
+
+        val recentSubDir = File(tmpDir, "recent_sub").apply { mkdirs() }
+        val recentNested = File(recentSubDir, "nested.tmp").apply {
+            writeBytes(ByteArray(16))
+            setLastModified(now - 2L * 60L * 1000L)
+        }
+        recentSubDir.setLastModified(now - 2L * 60L * 1000L)
+
+        VaultStore.cleanTmp(context, force = true)
+
+        assertFalse("force=true 应删除 30 分钟内的临时文件", recentFile.exists())
+        assertFalse("force=true 应递归删除子目录", recentSubDir.exists())
+        assertFalse("force=true 应递归删除子目录内文件", recentNested.exists())
+    }
 }

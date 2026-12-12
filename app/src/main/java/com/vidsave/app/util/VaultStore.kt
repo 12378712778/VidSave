@@ -4,7 +4,9 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -522,8 +524,25 @@ object VaultStore {
 
     /** 需要解密才能播放时的兜底：解到缓存目录 */
     suspend fun openTemp(context: Context, item: Item): File? = withContext(Dispatchers.IO) {
-        val tmp = File(tmpDir(context), item.id + "_" + sanitize(item.name))
-        if (VaultChunked.decryptAll(dataFile(context, item), tmp)) tmp else null
+        val tmp = File(tmpDir(context), "${item.id}_${System.nanoTime()}_${sanitize(item.name)}")
+        try {
+            val ok = VaultChunked.decryptAll(
+                dataFile(context, item),
+                tmp,
+                isCancelled = { !coroutineContext.isActive }
+            )
+            if (!ok || !coroutineContext.isActive) {
+                runCatching { tmp.delete() }
+                return@withContext null
+            }
+            tmp
+        } catch (e: CancellationException) {
+            runCatching { tmp.delete() }
+            throw e
+        } catch (e: Throwable) {
+            runCatching { tmp.delete() }
+            return@withContext null
+        }
     }
 
     /** 导出到 下载/VidSave。明文直接复制，加密的才解密 */
@@ -592,11 +611,26 @@ object VaultStore {
         clearAll(context)
         VaultCrypto.destroyKey()
         VaultAuth.reset(context)
-        cleanTmp(context)
+        cleanTmp(context, force = true)
     }
 
-    fun cleanTmp(context: Context) {
-        runCatching { tmpDir(context).listFiles()?.forEach { it.delete() } }
+    /**
+     * 清理老格式解密产生的临时文件。
+     * 默认（force = false，供 onPause/lock 调用）保留 30 分钟内刚生成的临时文件，
+     * 防止跳转 SubNova 导字幕时被切后台锁屏竞态删掉。
+     */
+    fun cleanTmp(context: Context, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val keepWindowMs = 30L * 60L * 1000L
+        runCatching {
+            tmpDir(context).listFiles()?.forEach { f ->
+                val age = now - f.lastModified()
+                if (!force && age in 0L until keepWindowMs) {
+                    return@forEach
+                }
+                f.deleteRecursively()
+            }
+        }
     }
 
     private fun sanitize(name: String): String =

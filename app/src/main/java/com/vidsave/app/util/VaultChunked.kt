@@ -419,18 +419,35 @@ object VaultChunked {
         }
     }
 
+    private class DecryptCancelledException : RuntimeException()
+
     /**
      * 整体解密到 [dst]。自动识别 VSE1（整块）和 VSE2（分块）。
      * 导出到下载目录时用这个。多块 VSE2 走 4 线程并行解密 + 有界有序落盘。
      */
-    fun decryptAll(src: File, dst: File): Boolean {
+    fun decryptAll(
+        src: File,
+        dst: File,
+        isCancelled: () -> Boolean = { false }
+    ): Boolean {
+        if (isCancelled()) {
+            runCatching { dst.delete() }
+            return false
+        }
         val header = openHeader(src)
         if (header == null) {
             // 老格式（VSE1）或压根不是我们的文件
-            return VaultCrypto.decrypt(src, dst)
+            return VaultCrypto.decrypt(src, dst, isCancelled)
         }
         return try {
-            decryptAllWithKey(src, dst, header, VaultCrypto.obtainKey(), parallel = true)
+            decryptAllWithKey(
+                src,
+                dst,
+                header,
+                VaultCrypto.obtainKey(),
+                parallel = true,
+                isCancelled = isCancelled
+            )
         } catch (e: Throwable) {
             Log.e(TAG, "decryptAll failed: ${src.name}", e)
             runCatching { dst.delete() }
@@ -443,15 +460,27 @@ object VaultChunked {
         dst: File,
         header: Header,
         key: SecretKey,
-        parallel: Boolean = true
+        parallel: Boolean = true,
+        isCancelled: () -> Boolean = { false }
     ): Boolean {
+        if (isCancelled()) {
+            runCatching { dst.delete() }
+            return false
+        }
         dst.parentFile?.mkdirs()
 
         if (parallel && header.chunkCount >= 2) {
             val parallelOk = try {
-                decryptAllParallel(src, dst, header, key)
+                decryptAllParallel(src, dst, header, key, isCancelled)
                 true
+            } catch (_: DecryptCancelledException) {
+                runCatching { dst.delete() }
+                return false
             } catch (e: Throwable) {
+                if (isCancelled()) {
+                    runCatching { dst.delete() }
+                    return false
+                }
                 Log.w(TAG, "parallel decrypt fallback to sequential: ${src.name}", e)
                 runCatching { dst.delete() }
                 false
@@ -459,9 +488,17 @@ object VaultChunked {
             if (parallelOk) return true
         }
 
+        if (isCancelled()) {
+            runCatching { dst.delete() }
+            return false
+        }
+
         return try {
-            decryptAllSequential(src, dst, header, key)
+            decryptAllSequential(src, dst, header, key, isCancelled)
             true
+        } catch (_: DecryptCancelledException) {
+            runCatching { dst.delete() }
+            false
         } catch (e: Throwable) {
             Log.e(TAG, "decryptAll failed: ${src.name}", e)
             runCatching { dst.delete() }
@@ -473,7 +510,8 @@ object VaultChunked {
         src: File,
         dst: File,
         header: Header,
-        key: SecretKey
+        key: SecretKey,
+        isCancelled: () -> Boolean = { false }
     ) {
         val workers = parallelWorkersFor(header.chunkCount)
         val maxInFlight = workers * 2
@@ -493,6 +531,7 @@ object VaultChunked {
                     raf.seek(header.dataStart)
 
                     for (i in 0 until header.chunkCount) {
+                        if (isCancelled()) throw DecryptCancelledException()
                         val cipherLen = header.plainLenOf(i) + TAG_LEN
                         val encBytes = ByteArray(cipherLen)
                         raf.readFully(encBytes, 0, cipherLen)
@@ -501,6 +540,7 @@ object VaultChunked {
                         inFlight.addLast(
                             pool.submit(
                                 Callable {
+                                    if (isCancelled()) throw DecryptCancelledException()
                                     val c = localCipher.get()!!
                                     c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
                                     c.doFinal(encBytes, 0, cipherLen)
@@ -508,16 +548,19 @@ object VaultChunked {
                             )
                         )
                         if (inFlight.size >= maxInFlight) {
+                            if (isCancelled()) throw DecryptCancelledException()
                             out.write(inFlight.removeFirst().get())
                         }
                     }
 
                     while (inFlight.isNotEmpty()) {
+                        if (isCancelled()) throw DecryptCancelledException()
                         out.write(inFlight.removeFirst().get())
                     }
                     out.flush()
                 }
             }
+            if (isCancelled()) throw DecryptCancelledException()
             if (dst.length() != header.plainSize) {
                 throw IllegalStateException("size mismatch: ${dst.length()} != ${header.plainSize}")
             }
@@ -533,7 +576,8 @@ object VaultChunked {
         src: File,
         dst: File,
         header: Header,
-        key: SecretKey
+        key: SecretKey,
+        isCancelled: () -> Boolean = { false }
     ) {
         val cipher = Cipher.getInstance(TRANSFORM)
         val encBuf = ByteArray(header.chunkSize + TAG_LEN)
@@ -543,6 +587,7 @@ object VaultChunked {
             FileOutputStream(dst).use { raw ->
                 val out = raw.buffered(IO_BUF)
                 for (i in 0 until header.chunkCount) {
+                    if (isCancelled()) throw DecryptCancelledException()
                     val plainLen = header.plainLenOf(i)
                     val cipherLen = plainLen + TAG_LEN
                     raf.seek(header.cipherOffsetOf(i))
@@ -558,6 +603,7 @@ object VaultChunked {
                 out.flush()
             }
         }
+        if (isCancelled()) throw DecryptCancelledException()
         if (dst.length() != header.plainSize) {
             throw IllegalStateException("size mismatch: ${dst.length()} != ${header.plainSize}")
         }

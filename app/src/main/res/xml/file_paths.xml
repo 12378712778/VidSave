@@ -2,8 +2,11 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-files-path
         name="vidsave_work"
-        path="." />
+        path="vault/" />
     <files-path
         name="vidsave_files"
-        path="." />
+        path="vault/" />
+    <cache-path
+        name="vidsave_tmp"
+        path="vault_tmp/" />
 </paths>

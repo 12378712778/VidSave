@@ -76,7 +76,7 @@
             android:textColor="#FFFFFF"
             android:textSize="12.5sp" />
 
-        <TextView
+<TextView
             android:id="@+id/tvRotate"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
