@@ -204,14 +204,22 @@ class YtDlpRunner(private val context: Context) {
         parallelWorkers: Int,
         log: (String) -> Unit,
         stage: (String) -> Unit,
-        onLine: (Float, Long, String?) -> Unit
+        onLine: (Float, Long, String?) -> Unit,
+        keepVaultIds: Set<String> = emptySet()
     ): Outcome {
         var lastError = ""
 
         fun freshFiles(): List<File> = (outDir.listFiles() ?: emptyArray())
             .filter { it.isFile && it.length() > 0 && it.name !in before }
             .filter { vaultId == null || it.name.startsWith("$vaultId.") }
-            .filter { !it.name.endsWith(".part") && !it.name.endsWith(".meta") && !it.name.endsWith(".ytdl") }
+            .filter {
+                !it.name.endsWith(".part") &&
+                    !it.name.contains(".part-Frag") &&
+                    !it.name.endsWith(".meta") &&
+                    !it.name.endsWith(".ytdl") &&
+                    !it.name.endsWith(".temp") &&
+                    !it.name.endsWith(".hls_tmp.ts")
+            }
 
         stage("探测 ffmpeg")
         val ffmpeg = withTimeoutOrNull(12_000) {
@@ -232,7 +240,7 @@ class YtDlpRunner(private val context: Context) {
             if (run.exitCode != 0 && needsMp4Fallback(lastError.ifBlank { run.error })) {
                 log("最高画质走的是 HLS 分片，断流了。改用单文件 mp4 重试…")
                 if (vaultId != null) {
-                    if (parallelWorkers <= 1) VaultStore.cleanPartials(context)
+                    if (parallelWorkers <= 1) VaultStore.cleanPartials(context, keepVaultIds)
                 } else {
                     MediaExport.cleanWorkDir(outDir)
                 }
@@ -293,6 +301,9 @@ class YtDlpRunner(private val context: Context) {
                 dst
             } else {
                 log("本机合并失败：${r.message}。退回带声音的单文件…")
+                runCatching { dst.delete() }
+                runCatching { vPart.delete() }
+                runCatching { aPart.delete() }
                 run(buildSimpleRequest(url, outDir, stem, referer, useCookies), procId) { p, eta, line ->
                     onLine(p, eta, line)
                 }
@@ -315,7 +326,8 @@ class YtDlpRunner(private val context: Context) {
         before: Set<String>,
         procId: String,
         log: (String) -> Unit,
-        onLine: (Float, Long, String?) -> Unit
+        onLine: (Float, Long, String?) -> Unit,
+        vaultId: String? = null
     ): File? {
         log("走 HLS：交给 yt-dlp 拼分片…")
         val res = run(buildHlsRequest(found, outDir, base), procId) { p, eta, line ->
@@ -326,7 +338,7 @@ class YtDlpRunner(private val context: Context) {
             log("HLS 报错：${extractErrorLine(res.error)}")
         }
 
-        val got = pickNew(outDir, before)
+        val got = pickNew(outDir, before, vaultId)
         // yt-dlp 失败时会把已经收到的分片留在磁盘上。以前不管退出码直接 pickNew，
         // 于是 6KB 的残片被当成成品写进私密空间。现在残片一律丢弃。
         val g = got ?: run {
@@ -426,10 +438,18 @@ class YtDlpRunner(private val context: Context) {
         }
     }
 
-    private fun pickNew(outDir: File, before: Set<String>): File? =
+    private fun pickNew(outDir: File, before: Set<String>, vaultId: String? = null): File? =
         (outDir.listFiles() ?: emptyArray())
             .filter { it.isFile && it.length() > 0 && it.name !in before }
-            .filter { !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+            .filter { vaultId == null || it.name.startsWith("$vaultId.") }
+            .filter {
+                !it.name.endsWith(".part") &&
+                    !it.name.contains(".part-Frag") &&
+                    !it.name.endsWith(".ytdl") &&
+                    !it.name.endsWith(".meta") &&
+                    !it.name.endsWith(".temp") &&
+                    !it.name.endsWith(".hls_tmp.ts")
+            }
             .maxByOrNull { it.length() }
 
     private fun extractErrorLine(raw: String): String =

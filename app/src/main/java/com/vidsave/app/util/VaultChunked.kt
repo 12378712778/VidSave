@@ -57,7 +57,7 @@ object VaultChunked {
 
     const val MAGIC = "VSE2"
     const val VERSION = 2
-    const val CHUNK_SIZE = 4 * 1024 * 1024
+    const val CHUNK_SIZE = 512 * 1024
     const val TAG_LEN = 16
     private const val IV_LEN = 12
     private const val TRANSFORM = "AES/GCM/NoPadding"
@@ -752,7 +752,7 @@ object VaultChunked {
             while (it.hasNext()) {
                 val (chunkIdx, future) = it.next()
                 if (abs(chunkIdx - currentIndex) > 2) {
-                    runCatching { future.cancel(false) }
+                    runCatching { future.cancel(true) }
                     it.remove()
                 }
             }

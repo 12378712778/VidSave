@@ -35,6 +35,9 @@ class SegmentedMediaDataSource(
     private var bufStart: Long = -1L
     private var bufEnd: Long = -1L
 
+    @Volatile
+    private var closed = false
+
     init {
         prefixEnds = LongArray(segments.size)
         var acc = initLen
@@ -49,6 +52,7 @@ class SegmentedMediaDataSource(
 
     @Synchronized
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (closed) return -1
         if (size <= 0) return 0
         if (position < 0L || position >= totalSize) return -1
 
@@ -58,9 +62,10 @@ class SegmentedMediaDataSource(
         var totalRead = 0
 
         while (remaining > 0 && pos < totalSize) {
+            if (closed) return -1
             // 1. 优先命中 initBytes
             if (pos < initLen && initBytes != null) {
-                val avail = (initLen - pos).toInt()
+                val avail = (initLen - pos).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 val take = minOf(remaining, avail)
                 System.arraycopy(initBytes, pos.toInt(), buffer, dstOff, take)
                 pos += take
@@ -103,11 +108,13 @@ class SegmentedMediaDataSource(
     }
 
     private fun fillReadAhead(startPos: Long): Int {
+        if (closed) return -1
         val want = minOf(READ_AHEAD_BYTES.toLong(), totalSize - startPos).toInt()
         if (want <= 0) return 0
         var filled = 0
         var pos = startPos
         while (filled < want && pos < totalSize) {
+            if (closed) return -1
             val n = readDirect(pos, readAheadBuf, filled, want - filled)
             if (n <= 0) break
             filled += n
@@ -124,11 +131,12 @@ class SegmentedMediaDataSource(
     }
 
     private fun readDirect(pos: Long, dst: ByteArray, dstOff: Int, maxLen: Int): Int {
+        if (closed) return -1
         val idx = findSegmentIndex(pos)
         if (idx < 0 || idx >= segments.size) return -1
         val segStart = if (idx == 0) initLen else prefixEnds[idx - 1]
         val segOffset = pos - segStart
-        val segAvail = (prefixEnds[idx] - pos).toInt()
+        val segAvail = (prefixEnds[idx] - pos).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         if (segAvail <= 0) return -1
 
         val want = minOf(maxLen, segAvail)
@@ -179,6 +187,7 @@ class SegmentedMediaDataSource(
 
     @Synchronized
     override fun close() {
+        closed = true
         rafPool.values.forEach { runCatching { it.close() } }
         rafPool.clear()
         bufStart = -1L

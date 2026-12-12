@@ -97,6 +97,7 @@ object PagePuller {
         var maxSegBytes = 0
             private set
 
+        private val ioLock = Any()
         private var started = false
         private var hasInitSegment = false
         private var fos: FileOutputStream? = null
@@ -111,7 +112,8 @@ object PagePuller {
 
         @JavascriptInterface
         fun start(infoJson: String) {
-            if (started) return
+            synchronized(ioLock) {
+            if (started || finished) return
             try {
                 val o = JSONObject(infoJson)
                 count = o.optInt("count", 0)
@@ -163,6 +165,7 @@ object PagePuller {
             } catch (t: Throwable) {
                 fail("初始化失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
             }
+            }
         }
 
         /** 页面里想说什么就直接说（滑动窗口轮次、选中的变体等） */
@@ -179,6 +182,8 @@ object PagePuller {
 
         @JavascriptInterface
         fun seg(index: Int, b64: String, seq: Int, status: Int) {
+            synchronized(ioLock) {
+            if (finished) return
             try {
                 val expect = nextSeq
                 if (expect != null && seq != expect) {
@@ -207,22 +212,31 @@ object PagePuller {
             } catch (t: Throwable) {
                 fail("分片 $index 处理失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
             }
+            }
         }
 
         @JavascriptInterface
         fun done(n: Int) {
-            closeQuietly()
-            finished = true
-            onStateChanged?.invoke()
+            val notify = synchronized(ioLock) {
+                if (finished) return
+                closeQuietly()
+                finished = true
+                true
+            }
+            if (notify) onStateChanged?.invoke()
         }
 
         @JavascriptInterface
         fun fail(msg: String) {
-            error = msg
-            closeQuietly()
-            dropPartial()
-            finished = true
-            onStateChanged?.invoke()
+            val notify = synchronized(ioLock) {
+                if (finished) return
+                error = msg
+                closeQuietly()
+                dropPartialLocked()
+                finished = true
+                true
+            }
+            if (notify) onStateChanged?.invoke()
         }
 
         /**
@@ -230,6 +244,12 @@ object PagePuller {
          * 否则私密目录里会留下一堆残片。
          */
         fun dropPartial() {
+            synchronized(ioLock) {
+                dropPartialLocked()
+            }
+        }
+
+        private fun dropPartialLocked() {
             closeQuietly()
             val len = out.length()
             if (out.exists()) {
@@ -509,8 +529,13 @@ object PagePuller {
 
             cont.invokeOnCancellation { handler.post { finish(null) } }
 
-            runCatching { wv.loadUrl(pageUrl) }
-                .onFailure { onLog("页面打不开：${it.javaClass.simpleName}: ${it.message ?: ""}") }
+            val loaded = runCatching { wv.loadUrl(pageUrl) }
+            if (loaded.isFailure) {
+                val err = loaded.exceptionOrNull()
+                onLog("页面打不开：${err?.javaClass?.simpleName}: ${err?.message ?: ""}")
+                finish(null)
+                return@suspendCancellableCoroutine
+            }
 
             wakeTick = { handler.post { tick.run() } }
             handler.postDelayed(tick, 250)

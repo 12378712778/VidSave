@@ -32,6 +32,7 @@ import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -41,6 +42,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * yt-dlp 封装在 [YtDlpRunner]。UI 通过 [events] 订阅日志/进度，通过 [queue] 操作单任务。
  */
 class DownloadService : Service(), DownloadEngine.Host {
+
+
+    data class BatchItem(
+        val url: String,
+        val referer: String? = null,
+        val useCookies: Boolean = false,
+        val hint: String? = null
+    )
 
     companion object {
         private const val TAG = "VidSave"
@@ -65,12 +74,6 @@ class DownloadService : Service(), DownloadEngine.Host {
         private const val EXTRA_TITLES = "extra_titles"
         private const val EXTRA_BATCH_ADDED = "extra_batch_added"
 
-        data class BatchItem(
-            val url: String,
-            val referer: String? = null,
-            val useCookies: Boolean = false,
-            val hint: String? = null
-        )
 
         const val MAX_CONCURRENT_TASKS = 3
 
@@ -106,7 +109,17 @@ class DownloadService : Service(), DownloadEngine.Host {
         }
 
         fun logsAfter(lastSeq: Long): List<LogRecord> = synchronized(logLock) {
-            logHistory.filter { it.seq > lastSeq }
+            val last = logHistory.peekLast() ?: return emptyList()
+            if (last.seq <= lastSeq) return emptyList()
+            val rev = ArrayList<LogRecord>()
+            val it = logHistory.descendingIterator()
+            while (it.hasNext()) {
+                val rec = it.next()
+                if (rec.seq <= lastSeq) break
+                rev.add(rec)
+            }
+            rev.reverse()
+            rev
         }
 
         fun clearLogs() = synchronized(logLock) {
@@ -149,25 +162,21 @@ class DownloadService : Service(), DownloadEngine.Host {
                 start(context, it.url, it.referer, it.useCookies, it.hint)
                 return
             }
-            val activeKeys = HashSet<Pair<String, String?>>()
-            queue.snapshot().forEach { entry ->
-                if (entry.state == DownloadQueue.State.QUEUED || entry.state == DownloadQueue.State.RUNNING) {
-                    activeKeys.add(entry.task.url to entry.task.directUrl)
-                }
-            }
-            var added = 0
+            val activeKeys = activeDedupKeys()
+            val toEnqueue = ArrayList<DownloadQueue.Task>(items.size)
             items.forEach { item ->
                 val normalized = LinkParser.normalize(item.url)
-                if (normalized.isNotBlank() && activeKeys.add(normalized to null)) {
-                    queue.enqueue(
+                if (normalized.isNotBlank() && activeKeys.add(LinkParser.dedupKey(normalized) to null)) {
+                    toEnqueue += DownloadQueue.Task(
+                        id = 0,
                         url = normalized,
                         referer = item.referer?.takeIf { it.isNotBlank() },
                         useCookies = item.useCookies,
                         hint = item.hint?.takeIf { it.isNotBlank() }
                     )
-                    added++
                 }
             }
+            val added = queue.enqueueBatch(toEnqueue).size
             if (added == 0 && !queue.hasWork()) return
             val i = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_START_BATCH
@@ -205,6 +214,16 @@ class DownloadService : Service(), DownloadEngine.Host {
             } else {
                 context.startService(i)
             }
+        }
+
+        private fun activeDedupKeys(): HashSet<Pair<String, String?>> {
+            val keys = HashSet<Pair<String, String?>>()
+            queue.snapshot().forEach { entry ->
+                if (entry.state == DownloadQueue.State.QUEUED || entry.state == DownloadQueue.State.RUNNING) {
+                    keys.add(LinkParser.dedupKey(entry.task.url) to entry.task.directUrl)
+                }
+            }
+            return keys
         }
 
         fun cancelTask(context: Context, taskId: Int) {
@@ -247,6 +266,8 @@ class DownloadService : Service(), DownloadEngine.Host {
     private val workerLock = Any()
 
     @Volatile
+    private var destroyed = false
+
     private var lastStartId = -1
 
     private lateinit var runner: YtDlpRunner
@@ -262,6 +283,7 @@ class DownloadService : Service(), DownloadEngine.Host {
 
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
         notifManager = getSystemService(NotificationManager::class.java)
         openPendingIntent = PendingIntent.getActivity(
             this,
@@ -275,43 +297,58 @@ class DownloadService : Service(), DownloadEngine.Host {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStartId = startId
         when (intent?.action) {
             ACTION_CANCEL -> {
-                queue.cancelAll()
-                runner.killAll()
-                taskJobs.values.forEach { it.cancel() }
-                taskJobs.clear()
-                emit(Event.Log("已请求中断，队列也清空了"))
-                stopForegroundCompat()
-                stopSelfSafely(startId)
+                synchronized(workerLock) {
+                    lastStartId = startId
+                    queue.cancelAll()
+                    runner.killAll()
+                    val jobs = taskJobs.values.toList()
+                    taskJobs.clear()
+                    jobs.forEach { it.cancel() }
+                    emit(Event.Log("已请求中断，队列也清空了"))
+                    stopForegroundCompat()
+                    stopSelfSafely(startId)
+                }
                 return START_NOT_STICKY
             }
 
             ACTION_PAUSE -> {
                 val id = intent.getIntExtra(EXTRA_TASK_ID, -1)
-                if (id > 0 && queue.pause(id)) {
-                    runner.kill(DownloadEngine.procIdOf(id))
-                    taskJobs[id]?.cancel()
-                    emit(Event.Log("已暂停这一条（断点保留）"))
-                    updateNotification(-1f, "已暂停", "")
+                synchronized(workerLock) {
+                    lastStartId = startId
+                    if (id > 0 && queue.pause(id)) {
+                        runner.kill(DownloadEngine.procIdOf(id))
+                        taskJobs[id]?.cancel()
+                        emit(Event.Log("已暂停这一条（断点保留）"))
+                        if (queue.runningCount() == 0) {
+                            updateNotification(-1f, "已暂停", "")
+                        }
+                    }
+                    if (activeWorkers.get() == 0 && !queue.hasWork()) {
+                        stopForegroundCompat()
+                        stopSelfSafely(lastStartId)
+                    }
                 }
                 return START_NOT_STICKY
             }
 
             ACTION_RESUME -> {
                 val id = intent.getIntExtra(EXTRA_TASK_ID, -1)
-                if (id > 0 && queue.resume(id)) {
-                    startForegroundCompat("继续下载…")
-                    emit(Event.Log("已继续这一条"))
-                    launchWorkersIfNeeded()
-                } else {
-                    if (activeWorkers.get() == 0 && !queue.hasWork()) {
-                        startForegroundCompat("准备中…")
-                        stopForegroundCompat()
-                        stopSelfSafely(startId)
+                synchronized(workerLock) {
+                    lastStartId = startId
+                    if (id > 0 && queue.resume(id)) {
+                        startForegroundCompat("继续下载…")
+                        emit(Event.Log("已继续这一条"))
+                        launchWorkersIfNeeded()
                     } else {
-                        startForegroundCompat("并发下载中（队列 ${queue.queuedCount()}）")
+                        if (activeWorkers.get() == 0 && !queue.hasWork()) {
+                            startForegroundCompat("准备中…")
+                            stopForegroundCompat()
+                            stopSelfSafely(startId)
+                        } else {
+                            startForegroundCompat("并发下载中（队列 ${queue.queuedCount()}）")
+                        }
                     }
                 }
                 return START_NOT_STICKY
@@ -319,103 +356,137 @@ class DownloadService : Service(), DownloadEngine.Host {
 
             ACTION_CANCEL_TASK -> {
                 val id = intent.getIntExtra(EXTRA_TASK_ID, -1)
-                if (id > 0 && queue.cancel(id)) {
-                    runner.kill(DownloadEngine.procIdOf(id))
-                    taskJobs[id]?.cancel()
-                    emit(Event.Log("已取消这一条"))
+                synchronized(workerLock) {
+                    lastStartId = startId
+                    if (id > 0 && queue.cancel(id)) {
+                        runner.kill(DownloadEngine.procIdOf(id))
+                        taskJobs[id]?.cancel()
+                        emit(Event.Log("已取消这一条"))
+                    }
+                    if (activeWorkers.get() == 0 && !queue.hasWork()) {
+                        stopForegroundCompat()
+                        stopSelfSafely(lastStartId)
+                    }
                 }
                 return START_NOT_STICKY
             }
 
             ACTION_START_BATCH -> {
                 val urls = intent.getStringArrayListExtra(EXTRA_URLS).orEmpty()
+                val referers = if (urls.isNotEmpty()) intent.getStringArrayListExtra(EXTRA_REFERERS).orEmpty() else emptyList()
+                val cookiesArr = if (urls.isNotEmpty()) intent.getBooleanArrayExtra(EXTRA_COOKIES_ARR) else null
+                val titles = if (urls.isNotEmpty()) intent.getStringArrayListExtra(EXTRA_TITLES).orEmpty() else emptyList()
                 var added = intent.getIntExtra(EXTRA_BATCH_ADDED, 0)
-                if (urls.isNotEmpty()) {
-                    val referers = intent.getStringArrayListExtra(EXTRA_REFERERS).orEmpty()
-                    val cookiesArr = intent.getBooleanArrayExtra(EXTRA_COOKIES_ARR)
-                    val titles = intent.getStringArrayListExtra(EXTRA_TITLES).orEmpty()
-                    val activeKeys = HashSet<Pair<String, String?>>()
-                    queue.snapshot().forEach { entry ->
-                        if (entry.state == DownloadQueue.State.QUEUED || entry.state == DownloadQueue.State.RUNNING) {
-                            activeKeys.add(entry.task.url to entry.task.directUrl)
+
+                synchronized(workerLock) {
+                    lastStartId = startId
+                    if (urls.isNotEmpty()) {
+                        val activeKeys = activeDedupKeys()
+                        val toEnqueue = ArrayList<DownloadQueue.Task>(urls.size)
+                        urls.forEachIndexed { idx, rawUrl ->
+                            val normalized = LinkParser.normalize(rawUrl)
+                            if (normalized.isNotBlank() && activeKeys.add(LinkParser.dedupKey(normalized) to null)) {
+                                val ref = referers.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                                val ck = cookiesArr?.getOrNull(idx) ?: false
+                                val title = titles.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                                toEnqueue += DownloadQueue.Task(
+                                    id = 0,
+                                    url = normalized,
+                                    referer = ref,
+                                    useCookies = ck,
+                                    hint = title
+                                )
+                            }
                         }
+                        added += queue.enqueueBatch(toEnqueue).size
                     }
-                    urls.forEachIndexed { idx, rawUrl ->
-                        val normalized = LinkParser.normalize(rawUrl)
-                        if (normalized.isNotBlank() && activeKeys.add(normalized to null)) {
-                            val ref = referers.getOrNull(idx)?.takeIf { it.isNotBlank() }
-                            val ck = cookiesArr?.getOrNull(idx) ?: false
-                            val title = titles.getOrNull(idx)?.takeIf { it.isNotBlank() }
-                            queue.enqueue(url = normalized, referer = ref, useCookies = ck, hint = title)
-                            added++
+                    if (added == 0 && !queue.hasWork()) {
+                        if (activeWorkers.get() == 0) {
+                            startForegroundCompat("准备中…")
+                            stopForegroundCompat()
+                            stopSelfSafely(startId)
+                        } else {
+                            startForegroundCompat("并发下载中（队列 ${queue.queuedCount()}）")
                         }
+                        return START_NOT_STICKY
                     }
-                }
-                if (added == 0 && !queue.hasWork()) {
-                    if (activeWorkers.get() == 0) {
-                        startForegroundCompat("准备中…")
-                        stopForegroundCompat()
-                        stopSelfSafely(startId)
-                    } else {
-                        startForegroundCompat("并发下载中（队列 ${queue.queuedCount()}）")
+                    val firstStart = activeWorkers.get() == 0 && queue.runningCount() == 0
+                    val countForNotif = if (added > 0) added else queue.queuedCount()
+                    startForegroundCompat(
+                        if (firstStart) "准备批量下载（$countForNotif 个）…" else "并发下载中（队列 ${queue.queuedCount()}）"
+                    )
+                    if (added > 0) {
+                        emit(Event.Queued(queue.queuedCount()))
+                        emit(Event.Log("已批量入队 $added 个任务（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
                     }
-                    return START_NOT_STICKY
+                    launchWorkersIfNeeded()
                 }
-                val firstStart = activeWorkers.get() == 0 && queue.runningCount() == 0
-                val countForNotif = if (added > 0) added else queue.queuedCount()
-                startForegroundCompat(
-                    if (firstStart) "准备批量下载（$countForNotif 个）…" else "并发下载中（队列 ${queue.queuedCount()}）"
-                )
-                if (added > 0) {
-                    emit(Event.Queued(queue.queuedCount()))
-                    emit(Event.Log("已批量入队 $added 个任务（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
-                }
-                launchWorkersIfNeeded()
                 return START_NOT_STICKY
             }
 
             ACTION_START -> {
                 val url = LinkParser.normalize(intent.getStringExtra(EXTRA_URL).orEmpty())
-                if (url.isNullOrBlank()) {
-                    if (activeWorkers.get() == 0 && !queue.hasWork()) {
-                        startForegroundCompat("准备中…")
-                        stopForegroundCompat()
-                        stopSelfSafely(startId)
-                    } else {
-                        startForegroundCompat("并发下载中（队列 ${queue.queuedCount()}）")
+                synchronized(workerLock) {
+                    lastStartId = startId
+                    if (url.isBlank()) {
+                        if (activeWorkers.get() == 0 && !queue.hasWork()) {
+                            startForegroundCompat("准备中…")
+                            stopForegroundCompat()
+                            stopSelfSafely(startId)
+                        } else {
+                            startForegroundCompat("并发下载中（队列 ${queue.queuedCount()}）")
+                        }
+                        return START_NOT_STICKY
                     }
-                    return START_NOT_STICKY
-                }
 
-                queue.enqueue(
-                    url = url,
-                    referer = intent.getStringExtra(EXTRA_REFERER),
-                    useCookies = intent.getBooleanExtra(EXTRA_COOKIES, false),
-                    hint = intent.getStringExtra(EXTRA_TITLE)
-                )
+                    if ((LinkParser.dedupKey(url) to null) in activeDedupKeys()) {
+                        startForegroundCompat("并发下载中（队列 ${queue.queuedCount()}）")
+                        emit(Event.Log("该链接已在队列或下载中，已跳过重复入队"))
+                        launchWorkersIfNeeded()
+                        if (activeWorkers.get() == 0 && !queue.hasWork()) {
+                            stopForegroundCompat()
+                            stopSelfSafely(startId)
+                        }
+                        return START_NOT_STICKY
+                    }
 
-                val firstStart = activeWorkers.get() == 0 && queue.runningCount() == 0
-                startForegroundCompat(
-                    if (firstStart) "准备中…" else "并发下载中（队列 ${queue.queuedCount()}）"
-                )
-                if (!firstStart) {
-                    emit(Event.Queued(queue.queuedCount()))
-                    emit(Event.Log("已入队（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
+                    queue.enqueue(
+                        url = url,
+                        referer = intent.getStringExtra(EXTRA_REFERER),
+                        useCookies = intent.getBooleanExtra(EXTRA_COOKIES, false),
+                        hint = intent.getStringExtra(EXTRA_TITLE)
+                    )
+
+                    val firstStart = activeWorkers.get() == 0 && queue.runningCount() == 0
+                    startForegroundCompat(
+                        if (firstStart) "准备中…" else "并发下载中（队列 ${queue.queuedCount()}）"
+                    )
+                    if (!firstStart) {
+                        emit(Event.Queued(queue.queuedCount()))
+                        emit(Event.Log("已入队（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
+                    }
+                    launchWorkersIfNeeded()
                 }
-                launchWorkersIfNeeded()
                 return START_NOT_STICKY
             }
 
             else -> {
-                stopSelfSafely(startId)
+                synchronized(workerLock) {
+                    lastStartId = startId
+                    if (activeWorkers.get() == 0 && !queue.hasWork()) {
+                        stopSelfSafely(startId)
+                    }
+                }
                 return START_NOT_STICKY
             }
         }
     }
 
     override fun onDestroy() {
-        taskJobs.values.forEach { it.cancel() }
+        destroyed = true
+        val jobs = taskJobs.values.toList()
         taskJobs.clear()
+        jobs.forEach { it.cancel() }
         activeWorkers.set(0)
         scope.cancel()
         super.onDestroy()
@@ -425,10 +496,12 @@ class DownloadService : Service(), DownloadEngine.Host {
 
     private fun launchWorkersIfNeeded() {
         synchronized(workerLock) {
+            if (destroyed) return
             queue.maxConcurrent = Prefs.maxConcurrentTasks(this)
             while (activeWorkers.get() < queue.maxConcurrent) {
                 val task = queue.takeNext() ?: break
                 activeWorkers.incrementAndGet()
+                val released = AtomicBoolean(false)
                 lateinit var job: Job
                 job = scope.launch(start = CoroutineStart.LAZY) {
                     try {
@@ -437,7 +510,10 @@ class DownloadService : Service(), DownloadEngine.Host {
                         // 暂停/取消：DownloadEngine 已经写好日志并区分是否清残片
                     } catch (t: Throwable) {
                         Log.e(TAG, "task failed", t)
-                    } finally {
+                    }
+                }
+                job.invokeOnCompletion {
+                    if (released.compareAndSet(false, true)) {
                         taskJobs.remove(task.id)
                         activeWorkers.decrementAndGet()
                         onWorkerIdle()
@@ -451,6 +527,7 @@ class DownloadService : Service(), DownloadEngine.Host {
 
     private fun onWorkerIdle() {
         synchronized(workerLock) {
+            if (destroyed) return
             if (queue.hasWork()) {
                 launchWorkersIfNeeded()
                 return
@@ -513,8 +590,8 @@ class DownloadService : Service(), DownloadEngine.Host {
         val now = SystemClock.elapsedRealtime()
         synchronized(notifLock) {
             if (text == lastNotifText && pct == lastNotifPct) return
-            // 中间进度节流 500ms，减少 AMS/NMS Binder IPC 与 SystemUI 重绘；状态切换与完成立即放行
-            if (pct in 1..99 && now - lastNotifAtMs < 500L) return
+            // 对所有 pct < 100 统一 500ms 节流，减少 AMS/NMS Binder IPC 与 SystemUI 重绘；完成立即放行
+            if (lastNotifAtMs > 0L && pct < 100 && now - lastNotifAtMs < 500L) return
             lastNotifAtMs = now
             lastNotifText = text
             lastNotifPct = pct

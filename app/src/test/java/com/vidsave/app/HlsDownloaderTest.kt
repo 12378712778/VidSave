@@ -11,6 +11,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -278,9 +279,11 @@ class HlsDownloaderTest {
             }
         }
 
+        val resumeUrl = server.url("/resume.m3u8").toString()
+
         // 第 1 次：s0、s1 下完，s2 失败 -> 应保留断点分片
         val first = HlsDownloader.download(
-            playlistUrl = server.url("/resume.m3u8").toString(),
+            playlistUrl = resumeUrl,
             referer = null,
             cookie = null,
             outDir = outDir,
@@ -289,15 +292,19 @@ class HlsDownloaderTest {
             onProgress = { _, _, _ -> }
         )
         assertNull(first)
-        assertTrue("应保留已下分片断点", HlsDownloader.hasSavedProgress(outDir, "vault2.resume_video"))
+        assertTrue("同任务应保留已下分片断点", HlsDownloader.hasSavedProgress(outDir, "vault1.resume_video"))
+        assertTrue(
+            "按相同 sourceKey 应命中断点",
+            HlsDownloader.hasSavedProgress(outDir, "vault2.resume_video", sourceKey = resumeUrl)
+        )
         val s0HitsBefore = hits["/s0.ts"]?.get() ?: 0
         val s1HitsBefore = hits["/s1.ts"]?.get() ?: 0
 
-        // 第 2 次（模拟新建任务 / 换了新 vaultId 重下同一视频）：只补 s2，绝不重下 s0、s1
+        // 第 2 次（模拟新建任务 / 换了新 vaultId 重下同一视频）：按归一化 URL 复用断点，只补 s2
         failSeg2 = false
         val logs = ArrayList<String>()
         val second = HlsDownloader.download(
-            playlistUrl = server.url("/resume.m3u8").toString(),
+            playlistUrl = resumeUrl,
             referer = null,
             cookie = null,
             outDir = outDir,
@@ -309,7 +316,99 @@ class HlsDownloaderTest {
         assertArrayEquals(seg0 + seg1 + seg2, second!!.readBytes())
         assertEquals("s0 不应重复下载", s0HitsBefore, hits["/s0.ts"]?.get() ?: 0)
         assertEquals("s1 不应重复下载", s1HitsBefore, hits["/s1.ts"]?.get() ?: 0)
-        assertTrue("完成后应自动清理断点目录", !HlsDownloader.hasSavedProgress(outDir, "vault2.resume_video"))
+        assertTrue(
+            "完成后应自动清理断点目录",
+            !HlsDownloader.hasSavedProgress(outDir, "vault2.resume_video", sourceKey = resumeUrl)
+        )
+    }
+
+    @Test
+    fun findFakeHeaderOffset_detectsFakeGif89aHeaderBeforeTsPackets() {
+        // GIF89a 首字节 'G' == 0x47，绝不能被误判为合法 TS 包而返回 0
+        val fakeGifHeader = ByteArray(43) { 0x20 }.apply {
+            this[0] = 'G'.code.toByte() // 0x47
+            this[1] = 'I'.code.toByte()
+            this[2] = 'F'.code.toByte()
+            this[3] = '8'.code.toByte()
+            this[4] = '9'.code.toByte()
+            this[5] = 'a'.code.toByte()
+            this[42] = 0x3B
+        }
+        val cleanTs = ByteArray(188 * 3) { 0x1A }.apply {
+            this[0] = 0x47
+            this[188] = 0x47
+            this[376] = 0x47
+        }
+        val disguised = fakeGifHeader + cleanTs
+
+        assertEquals(
+            "假 GIF89a 头后接合法 TS 包必须返回真实偏移量而非 0",
+            fakeGifHeader.size,
+            HlsDownloader.findFakeHeaderOffset(disguised)
+        )
+        assertArrayEquals(cleanTs, HlsDownloader.stripFakeHeaderIfTs(disguised))
+    }
+
+    @Test
+    fun cacheDirFor_isolatesDifferentVaultIdsWithSameTitle() {
+        val dirA = HlsDownloader.cacheDirFor(outDir, "vaultA.same_series_title_prefix")
+        val dirB = HlsDownloader.cacheDirFor(outDir, "vaultB.same_series_title_prefix")
+        assertNotEquals("不同 vaultId 即使标题相同也必须产出不同缓存目录", dirA.absolutePath, dirB.absolutePath)
+
+        val sharedKey = "https://cdn.example.com/hls/vid999/index.m3u8"
+        val keyedA = HlsDownloader.cacheDirFor(outDir, "vaultA.same", sourceKey = sharedKey)
+        val keyedB = HlsDownloader.cacheDirFor(outDir, "vaultB.same", sourceKey = sharedKey)
+        assertEquals("显式传入相同 sourceKey 时应复用同一缓存目录", keyedA.absolutePath, keyedB.absolutePath)
+    }
+
+    @Test
+    fun normalizeCacheKey_stripsVolatileParamsAndIsolatesGenericUrl() {
+        val k1 = HlsDownloader.normalizeCacheKey(
+            "https://cdn.example.com/hls/vid42/index.m3u8?token=aaa&exp=111&sign=xxx",
+            "vault1.title"
+        )
+        val k2 = HlsDownloader.normalizeCacheKey(
+            "https://cdn.example.com/hls/vid42/index.m3u8?token=bbb&exp=222&sig=yyy",
+            "vault2.title"
+        )
+        assertEquals("剥离动态签名参数后同视频 URL 缓存键应一致", k1, k2)
+
+        val g1 = HlsDownloader.normalizeCacheKey(
+            "https://cdn.example.com/hls/index.m3u8?token=aaa",
+            "vault1.ep1"
+        )
+        val g2 = HlsDownloader.normalizeCacheKey(
+            "https://cdn.example.com/hls/index.m3u8?token=bbb",
+            "vault2.ep2"
+        )
+        assertNotEquals("通用路径 URL 必须拼接完整 baseName 防止撞车", g1, g2)
+    }
+
+    @Test
+    fun decryptAes128WithImageHeaderFallback_stripsOuterPngHeader() {
+        val key = ByteArray(16) { (it + 3).toByte() }
+        val iv = ByteArray(16) { 0x01 }
+        val spec = SecretKeySpec(key, "AES")
+        val plainTs = ByteArray(188 * 2) { 0x22 }.apply {
+            this[0] = 0x47
+            this[188] = 0x47
+        }
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, spec, IvParameterSpec(iv))
+        val encrypted = cipher.doFinal(plainTs)
+
+        // 构造带 PNG 魔数与 IEND + 4 字节 CRC 的伪装外包头
+        val fakePng = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x00,
+            0x49, 0x45, 0x4E, 0x44, // IEND
+            0xAE.toByte(), 0x42, 0x60, 0x82.toByte() // CRC
+        )
+        val wrapped = fakePng + encrypted
+
+        val (decrypted, stripped) = HlsDownloader.decryptAes128WithImageHeaderFallback(wrapped, spec, iv)
+        assertEquals(fakePng.size, stripped)
+        assertArrayEquals(plainTs, decrypted)
     }
 
     @Test

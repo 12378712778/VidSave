@@ -1,17 +1,22 @@
 package com.vidsave.app.util
 
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 /**
  * 全局共享的 OkHttp 4.12 网络基座（HTTP/2 多路复用 + 连接池复用 + TTL DNS 缓存 + 自动 GZIP）。
@@ -131,21 +136,24 @@ object NetClient {
         cachingDns.evict(hostname)
     }
 
-    private val lastEvictMs = AtomicLong(0L)
-    private const val EVICT_COOLDOWN_MS = 5_000L
-
-    /** 断流/SSL 异常时带 5s 冷却窗口清理空闲半开连接，防止单路抖动误杀其余并发健康长连接 */
+    /**
+     * 保留签名兼容；OkHttp 连接池自身会自动回收失效/半开连接，
+     * 不再无差别 evictAll() 误杀其余并发健康长连接。
+     */
     fun evictIdleConnections() {
-        val now = System.currentTimeMillis()
-        val prev = lastEvictMs.get()
-        if (now - prev < EVICT_COOLDOWN_MS) return
-        if (!lastEvictMs.compareAndSet(prev, now)) return
-        runCatching { client.connectionPool.evictAll() }
+        // no-op: avoid destroying healthy multiplexed connections in the shared pool
     }
 
     fun originOf(url: String): String = runCatching {
         val u = URI(url)
-        "${u.scheme}://${u.host}"
+        val scheme = u.scheme
+        val host = u.host
+        if (scheme == null || host == null) return@runCatching url
+        val port = u.port
+        val isDefaultPort = port == -1 ||
+            (scheme.equals("http", ignoreCase = true) && port == 80) ||
+            (scheme.equals("https", ignoreCase = true) && port == 443)
+        if (isDefaultPort) "$scheme://$host" else "$scheme://$host:$port"
     }.getOrDefault(url)
 
     fun browserRequest(
@@ -160,8 +168,18 @@ object NetClient {
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .apply {
             if (!referer.isNullOrBlank()) {
+                val refOrigin = originOf(referer)
+                val targetOrigin = originOf(url)
+                val sameOrigin = refOrigin.equals(targetOrigin, ignoreCase = true)
                 header("Referer", referer)
-                header("Origin", originOf(referer))
+                header("Origin", refOrigin)
+                header("Sec-Fetch-Site", if (sameOrigin) "same-origin" else "cross-site")
+                header("Sec-Fetch-Mode", "cors")
+                header("Sec-Fetch-Dest", "empty")
+            } else {
+                header("Sec-Fetch-Site", "none")
+                header("Sec-Fetch-Mode", "navigate")
+                header("Sec-Fetch-Dest", "document")
             }
             if (!cookie.isNullOrBlank()) {
                 header("Cookie", cookie)
@@ -222,7 +240,7 @@ object NetClient {
         return if (res.code in 200..299) res.body else null
     }
 
-    /** 只读前 maxBytes 字节（用于判断 #EXTM3U / 拦截页） */
+    /** 只读前 maxBytes 字节（用于判断 #EXTM3U / 拦截页；带 Range 避免截断流销毁连接池，循环读满缓冲防拆包误判） */
     fun peekAscii(
         url: String,
         referer: String? = null,
@@ -232,16 +250,74 @@ object NetClient {
         maxBytes: Int = 4096
     ): String? {
         return try {
-            val req = browserRequest(url, referer = referer, cookie = cookie, accept = "*/*").build()
+            val rangeEnd = (maxBytes - 1).coerceAtLeast(0)
+            val req = browserRequest(url, referer = referer, cookie = cookie, accept = "*/*")
+                .header("Range", "bytes=0-$rangeEnd")
+                .build()
             withTimeouts(connectMs, readMs).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body ?: return null
                 val buf = ByteArray(maxBytes)
-                val n = body.byteStream().use { it.read(buf) }
-                if (n <= 0) null else String(buf, 0, n, Charsets.ISO_8859_1)
+                var total = 0
+                body.byteStream().use { ins ->
+                    while (total < maxBytes) {
+                        val n = ins.read(buf, total, maxBytes - total)
+                        if (n <= 0) break
+                        total += n
+                    }
+                }
+                if (total <= 0) null else String(buf, 0, total, Charsets.ISO_8859_1)
             }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    /** 可立即取消的异步前缀探测（用于多路并发 probePlaylist，任一命中即可 cancel 其余在途请求） */
+    suspend fun peekAsciiCancellable(
+        url: String,
+        referer: String? = null,
+        cookie: String? = null,
+        timeoutMs: Long = 8000L
+    ): String? {
+        val maxBytes = 4096
+        val req = try {
+            browserRequest(url, referer = referer, cookie = cookie, accept = "*/*")
+                .header("Range", "bytes=0-4095")
+                .build()
+        } catch (_: Throwable) {
+            return null
+        }
+        val call = withTimeouts(timeoutMs, timeoutMs).newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val body = resp.body ?: return@use null
+                            val buf = ByteArray(maxBytes)
+                            var total = 0
+                            body.byteStream().use { ins ->
+                                while (total < maxBytes) {
+                                    val n = ins.read(buf, total, maxBytes - total)
+                                    if (n <= 0) break
+                                    total += n
+                                }
+                            }
+                            if (total <= 0) null else String(buf, 0, total, Charsets.ISO_8859_1)
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            })
         }
     }
 }

@@ -4,7 +4,7 @@
 L4：正式发布包的二进制核验。
 
 不改包、不猜，全部按字节查：
-  1. output-metadata.json 的 versionCode / versionName
+  1. output-metadata.json 的 versionCode / versionName（与 app/build.gradle.kts 对齐）
   2. `lib/` 下只允许 arm64-v8a 与 armeabi-v7a（出现 x86_64 直接判死）
   3. `classes*.dex` 里能搜到本轮/上轮的关键中文字符串（说明新代码真的打进去了）
   4. 算 SHA-256，并把包复制成工作区根目录的 `VidSave-<version>-arm64.apk`
@@ -17,14 +17,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GRADLE_FILE = os.path.join(ROOT, "app", "build.gradle.kts")
 APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-release.apk")
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 
+DEFAULT_VERSION_NAME = "4.4.6"
+DEFAULT_VERSION_CODE = 77
 ALLOWED_ABI = {"arm64-v8a", "armeabi-v7a"}
 
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
@@ -50,10 +54,21 @@ def ok(cond: bool, msg: str, detail: str = ""):
         fails.append(msg)
 
 
+def read_expected_version_code() -> int:
+    if os.path.isfile(GRADLE_FILE):
+        with open(GRADLE_FILE, "r", encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"\bversionCode\s*=\s*(\d+)", text)
+        if m:
+            return int(m.group(1))
+    return DEFAULT_VERSION_CODE
+
+
 def main() -> int:
-    want = sys.argv[1] if len(sys.argv) > 1 else "4.4.4"
+    want = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_VERSION_NAME
+    want_code = read_expected_version_code()
     print("=" * 72)
-    print(f"VidSave L4 · 正式包二进制核验（期望 {want}）")
+    print(f"VidSave L4 · 正式包二进制核验（期望 {want} / versionCode {want_code}）")
     print("=" * 72)
 
     ok(os.path.isfile(APK), "release APK 存在", APK)
@@ -67,7 +82,7 @@ def main() -> int:
     code = int(el["versionCode"])
     name = str(el["versionName"])
     print(f"  output-metadata: versionCode={code} versionName={name}")
-    ok(code == 75, "versionCode == 75", str(code))
+    ok(code == want_code, f"versionCode == {want_code}", str(code))
     ok(name == want, f"versionName == {want}", name)
 
     # ---------- 2. ABI

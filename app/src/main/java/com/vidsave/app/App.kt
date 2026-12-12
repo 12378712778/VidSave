@@ -1,8 +1,11 @@
 package com.vidsave.app
 
 import android.app.Application
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.vidsave.app.util.CrashLog
+import com.vidsave.app.util.DownloadQueue
 import com.vidsave.app.util.FfmpegCheck
 import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.NetClient
@@ -18,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class App : Application() {
 
@@ -37,6 +41,8 @@ class App : Application() {
      */
     val engineState = MutableStateFlow<String?>(null)
 
+    private val enginesBooted = AtomicBoolean(false)
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -48,17 +54,47 @@ class App : Application() {
         CrashLog.install(this)
         // 冷启动优化：状态复位与本地索引预热全部移出主线程，首屏渲染零阻塞
         warmLocalStoresAsync()
-        bootEngines()
+        scheduleBootEngines()
     }
 
     private fun warmLocalStoresAsync() {
         io.launch {
             runCatching { Prefs.saveToVault(this@App) }
             runCatching { VaultAuth.isConfigured(this@App) }
-            runCatching { HistoryStore.resetStaleDownloading(this@App) }
+            runCatching {
+                val activeUrls = DownloadService.queue.snapshot()
+                    .asSequence()
+                    .filter { it.state == DownloadQueue.State.QUEUED || it.state == DownloadQueue.State.RUNNING }
+                    .flatMap { entry ->
+                        sequenceOf(entry.task.url, entry.task.directUrl).filterNotNull()
+                    }
+                    .toSet()
+                HistoryStore.resetStaleDownloading(this@App, activeUrls)
+            }
             runCatching { VaultStore.all(this@App) }
             runCatching { VaultStore.cleanTmp(this@App, force = false) }
             runCatching { NetClient.client }
+        }
+    }
+
+    private fun scheduleBootEngines() {
+        val scheduled = runCatching {
+            Looper.myQueue().addIdleHandler {
+                bootEnginesOnce()
+                false
+            }
+            // 兜底：若主线程持续忙碌，1.5s 后仍确保后台引擎启动
+            Handler(Looper.getMainLooper()).postDelayed({ bootEnginesOnce() }, 1500L)
+            true
+        }.getOrDefault(false)
+        if (!scheduled) {
+            bootEnginesOnce()
+        }
+    }
+
+    private fun bootEnginesOnce() {
+        if (enginesBooted.compareAndSet(false, true)) {
+            bootEngines()
         }
     }
 

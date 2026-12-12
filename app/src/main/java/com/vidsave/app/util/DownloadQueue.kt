@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
  * 职责：
  * - 维护 `QUEUED / RUNNING / PAUSED / DONE / FAILED` 五态与并发槽位（由 [maxConcurrent] 控制）
  * - 单任务暂停 / 继续 / 取消；取消后留下 tombstone，runner 靠 [isCancelled] 决定要不要清残片
- * - 每次状态变化都发射一份不可变快照，UI 直接订阅 [updates]
+ * - 每次状态变化都在锁内原子发射一份不可变快照，消除并发乱序覆盖 UI
  *
  * 这里**不碰** Android API，也不负责真正下载；调度与执行分别由 Service / DownloadEngine 承担。
  */
@@ -63,140 +63,133 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         useCookies: Boolean = false,
         hint: String? = null,
         directUrl: String? = null
-    ): Task {
-        val task: Task
-        val snap: List<Entry>
-        synchronized(lock) {
-            task = Task(nextId++, url, referer, useCookies, hint, directUrl)
-            entries[task.id] = Entry(task, State.QUEUED)
-            cancelledIds.remove(task.id)
-            snap = snapshotLocked()
+    ): Task = synchronized(lock) {
+        val task = Task(nextId++, url, referer, useCookies, hint, directUrl)
+        entries[task.id] = Entry(task, State.QUEUED)
+        cancelledIds.remove(task.id)
+        updates.tryEmit(snapshotLocked())
+        task
+    }
+
+    /** 批量入队：单次加锁、单次快照发射，避免批量导入时触发 N 次 UI 全量重绘 */
+    fun enqueueBatch(tasks: List<Task>): List<Entry> {
+        if (tasks.isEmpty()) return emptyList()
+        return synchronized(lock) {
+            val added = ArrayList<Entry>(tasks.size)
+            for (raw in tasks) {
+                val task = raw.copy(id = nextId++)
+                val entry = Entry(task, State.QUEUED)
+                entries[task.id] = entry
+                cancelledIds.remove(task.id)
+                added += entry
+            }
+            if (added.isNotEmpty()) {
+                updates.tryEmit(snapshotLocked())
+            }
+            added
         }
-        updates.tryEmit(snap)
-        return task
     }
 
     /**
      * 取下一个可执行任务并原子地标成 `RUNNING`。
      * 已满并发槽位或没有排队任务时返回 null —— 并发控制就在这里，不散落到调用方。
      */
-    fun takeNext(): Task? {
-        val task: Task
-        val snap: List<Entry>
-        synchronized(lock) {
-            if (runningCountLocked() >= maxConcurrent) return null
-            val e = entries.values.firstOrNull { it.state == State.QUEUED } ?: return null
-            entries[e.id] = e.copy(state = State.RUNNING, detail = "开始下载")
-            task = e.task
-            snap = snapshotLocked()
-        }
-        updates.tryEmit(snap)
-        return task
+    fun takeNext(): Task? = synchronized(lock) {
+        if (runningCountLocked() >= maxConcurrent) return null
+        val e = entries.values.firstOrNull { it.state == State.QUEUED } ?: return null
+        entries[e.id] = e.copy(state = State.RUNNING, detail = "开始下载")
+        updates.tryEmit(snapshotLocked())
+        e.task
     }
 
     fun markProgress(id: Int, percent: Float, detail: String = "") {
-        val snap = synchronized(lock) {
+        synchronized(lock) {
             val e = entries[id] ?: return
             if (e.state != State.RUNNING) return
             // 进度与文案完全未变时跳过拷贝与推送，避免高频进度节拍触发无意义 UI 重绘
             if (e.progress == percent && e.detail == detail) return
             entries[id] = e.copy(progress = percent, detail = detail)
-            snapshotLocked()
+            updates.tryEmit(snapshotLocked())
         }
-        updates.tryEmit(snap)
     }
 
     /** 私密下载第一次真正开工时分配 id；暂停后继续要复用它，才能接到原来的 .part */
     fun setVaultId(id: Int, vaultId: String) {
-        val snap = synchronized(lock) {
+        synchronized(lock) {
             val e = entries[id] ?: return
             if (e.task.vaultId != null) return
             entries[id] = e.copy(task = e.task.copy(vaultId = vaultId))
-            snapshotLocked()
+            updates.tryEmit(snapshotLocked())
         }
-        updates.tryEmit(snap)
     }
 
     /** 嗅探到真实页面标题后刷新队列卡片显示，避免一直显示乱码 ID */
     fun updateTitle(id: Int, title: String) {
         val clean = title.trim()
         if (clean.isBlank()) return
-        val snap = synchronized(lock) {
+        synchronized(lock) {
             val e = entries[id] ?: return
             if (e.task.hint == clean) return
             entries[id] = e.copy(task = e.task.copy(hint = clean))
-            snapshotLocked()
+            updates.tryEmit(snapshotLocked())
         }
-        updates.tryEmit(snap)
     }
 
     fun markDone(id: Int) {
-        val snap = synchronized(lock) {
+        synchronized(lock) {
             val e = entries[id] ?: return
+            if (e.state != State.RUNNING) return
             entries[id] = e.copy(state = State.DONE, progress = 100f, detail = "已完成")
-            snapshotLocked()
+            updates.tryEmit(snapshotLocked())
         }
-        updates.tryEmit(snap)
     }
 
     fun markFailed(id: Int, message: String) {
-        val snap = synchronized(lock) {
+        synchronized(lock) {
             val e = entries[id] ?: return
+            if (e.state != State.RUNNING) return
             entries[id] = e.copy(state = State.FAILED, detail = message, error = message)
-            snapshotLocked()
+            updates.tryEmit(snapshotLocked())
         }
-        updates.tryEmit(snap)
     }
 
     /** 排队中或下载中的任务都能暂停；下载中的任务由 Service 断掉协程与 yt-dlp 进程 */
-    fun pause(id: Int): Boolean {
-        val snap = synchronized(lock) {
-            val e = entries[id] ?: return false
-            if (e.state != State.QUEUED && e.state != State.RUNNING) return false
-            entries[id] = e.copy(state = State.PAUSED, detail = "已暂停")
-            snapshotLocked()
-        }
-        updates.tryEmit(snap)
-        return true
+    fun pause(id: Int): Boolean = synchronized(lock) {
+        val e = entries[id] ?: return false
+        if (e.state != State.QUEUED && e.state != State.RUNNING) return false
+        entries[id] = e.copy(state = State.PAUSED, detail = "已暂停")
+        updates.tryEmit(snapshotLocked())
+        true
     }
 
-    fun resume(id: Int): Boolean {
-        val snap = synchronized(lock) {
-            val e = entries[id] ?: return false
-            if (e.state != State.PAUSED) return false
-            entries[id] = e.copy(state = State.QUEUED, detail = "等待继续")
-            snapshotLocked()
-        }
-        updates.tryEmit(snap)
-        return true
+    fun resume(id: Int): Boolean = synchronized(lock) {
+        val e = entries[id] ?: return false
+        if (e.state != State.PAUSED) return false
+        entries[id] = e.copy(state = State.QUEUED, detail = "等待继续")
+        updates.tryEmit(snapshotLocked())
+        true
     }
 
     /** 取消后从队列移除，并记下 tombstone，供 runner 区分「暂停」与「彻底取消」 */
-    fun cancel(id: Int): Boolean {
-        val snap = synchronized(lock) {
-            val e = entries[id] ?: return false
-            if (e.state == State.DONE || e.state == State.FAILED) return false
-            entries.remove(id)
-            cancelledIds.add(id)
-            snapshotLocked()
-        }
-        updates.tryEmit(snap)
-        return true
+    fun cancel(id: Int): Boolean = synchronized(lock) {
+        val e = entries[id] ?: return false
+        if (e.state == State.DONE || e.state == State.FAILED) return false
+        entries.remove(id)
+        cancelledIds.add(id)
+        updates.tryEmit(snapshotLocked())
+        true
     }
 
     /** 清空整个队列；返回当时正在跑的任务，方便 Service 逐个杀进程 */
-    fun cancelAll(): List<Task> {
+    fun cancelAll(): List<Task> = synchronized(lock) {
         val running = ArrayList<Task>()
-        val snap = synchronized(lock) {
-            entries.values.forEach {
-                cancelledIds.add(it.id)
-                if (it.state == State.RUNNING) running.add(it.task)
-            }
-            entries.clear()
-            snapshotLocked()
+        entries.values.forEach {
+            cancelledIds.add(it.id)
+            if (it.state == State.RUNNING) running.add(it.task)
         }
-        updates.tryEmit(snap)
-        return running
+        entries.clear()
+        updates.tryEmit(snapshotLocked())
+        running
     }
 
     fun isCancelled(id: Int): Boolean = synchronized(lock) { id in cancelledIds }
@@ -219,13 +212,17 @@ class DownloadQueue(maxConcurrent: Int = 3) {
     }
 
     fun removeFinished() {
-        val snap = synchronized(lock) {
+        synchronized(lock) {
             val removed = entries.entries.removeAll { it.value.state == State.DONE || it.value.state == State.FAILED }
+            if (cancelledIds.isNotEmpty()) {
+                cancelledIds.retainAll(entries.keys)
+            }
             if (!removed) return
-            snapshotLocked()
+            updates.tryEmit(snapshotLocked())
         }
-        updates.tryEmit(snap)
     }
+
+    fun clearDone() = removeFinished()
 
     private fun runningCountLocked(): Int = entries.values.count { it.state == State.RUNNING }
 

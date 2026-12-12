@@ -19,6 +19,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.json.JSONTokener
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 
 /**
@@ -69,7 +71,7 @@ object WebViewExtractor {
     try{ u = String(u||''); if(u.indexOf('http')===0 && window.__vsUrls.length < 400) window.__vsUrls.push(u); }catch(e){}
   }
   function keep(u,t){
-    try{ if(typeof t === 'string' && t.indexOf('#EXTM3U') === 0) window.__vsPl.push({u:String(u), b:t.slice(0,30000)}); }catch(e){}
+    try{ if(typeof t === 'string' && t.indexOf('#EXTM3U') === 0) window.__vsPl.push({u:String(u),b:t.slice(0,256)}); }catch(e){}
   }
   try{
     var of = window.fetch;
@@ -179,7 +181,7 @@ object WebViewExtractor {
         .then(function(t){
           if (t && t.indexOf('#EXTM3U') === 0) {
             window.__vsProbeOk.push(u);
-            try{ window.__vsPl.push({u:u, b:t.slice(0,30000)}); }catch(e){}
+            try{ window.__vsPl.push({u:u,b:t.slice(0,256)}); }catch(e){}
           }
         }).catch(function(){});
     }catch(e){}
@@ -230,6 +232,20 @@ object WebViewExtractor {
     )
 
     private val EMPTY_BYTES = ByteArray(0)
+
+    private val GENERIC_SITE_TITLES = setOf(
+        "just a moment...", "loading", "loading...", "attention required!"
+    )
+
+    private fun isGenericSiteName(title: String): Boolean {
+        val t = title.trim().lowercase()
+        if (t.isEmpty() || t in GENERIC_SITE_TITLES) return true
+        return t.contains("just a moment") ||
+            t.contains("cloudflare") ||
+            t.contains("attention required") ||
+            t.startsWith("示例视频站 -") ||
+            t.startsWith("video.example.com")
+    }
 
     private fun isAdOrJunkMediaLower(l: String): Boolean =
         AD_OR_JUNK_TOKENS.any { l.contains(it) }
@@ -317,6 +333,7 @@ object WebViewExtractor {
         var seenReq = 0          // JS 钩子记到的 XHR/fetch 数
         var netReq = 0           // shouldInterceptRequest 真正拦到的请求数
         var videoCount = 0
+        var gateClicked = false
         val allReq = LinkedHashSet<String>()
         val startedAt = SystemClock.elapsedRealtime()
         val hostActivity = WindowSniffer.host()
@@ -339,28 +356,35 @@ object WebViewExtractor {
         }
 
         fun snapshot(): Outcome {
-            val (u, s) = synchronized(lock) { best to bestScore }
-            val reqs = synchronized(lock) { interesting(allReq) }
+            var u: String? = null
+            var s = 0
+            var reqCount = 0
+            val reqs = synchronized(lock) {
+                u = best
+                s = bestScore
+                reqCount = netReq
+                interesting(allReq)
+            }
             val secs = (SystemClock.elapsedRealtime() - startedAt) / 1000
             if (u == null) {
                 val why = when {
                     pageError != null -> "页面打不开：$pageError"
                     pagesLoaded == 0 -> "页面 ${secs}s 内没加载完（网络或验证卡住）"
                     else -> "页面加载完了，${secs}s 内没找到播放地址" +
-                        "（拦截 $netReq 个请求｜video $videoCount 个｜JS钩子 $seenReq 个｜" +
+                        "（拦截 $reqCount 个请求｜video $videoCount 个｜JS钩子 $seenReq 个｜" +
                         "宿主${if (mounted) "已挂载" else "未挂载"}）"
                 }
                 return Outcome(null, why, reqs)
             }
             return Outcome(
                 Found(
-                    url = u,
+                    url = u!!,
                     referer = pageUrl,
                     cookie = pageCookies
                         ?: runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull(),
-                    title = pageTitle
+                    title = pageTitle?.takeUnless { isGenericSiteName(it) }
                 ),
-                "webview 嗅到 [$s]，共拦截 $netReq 个请求",
+                "webview 嗅到 [$s]，共拦截 $reqCount 个请求",
                 reqs
             )
         }
@@ -397,17 +421,33 @@ object WebViewExtractor {
                     if (probeUrls.isNotEmpty()) {
                         runCatching { wv.evaluateJavascript(probeScript, null) }
                     }
-                    // 前置遮罩可能比首次注入晚出现，前 9 秒每轮都试一次
-                    if (now - startedAt < 9_000) {
-                        runCatching { wv.evaluateJavascript(GATE_JS, null) }
+                    // 前置遮罩可能比首次注入晚出现，前 9 秒且页面尚未出现 <video> 时每轮试一次
+                    if (!gateClicked && now - startedAt < 9_000) {
+                        runCatching {
+                            wv.evaluateJavascript(GATE_JS) { r ->
+                                if (r != null && r.contains("clicked:")) gateClicked = true
+                            }
+                        }
                     }
                     runCatching {
                         wv.evaluateJavascript(SCAN_JS) { raw ->
                             if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
                             runCatching {
-                                val o = JSONObject(raw)
-                                val t = o.optString("t", "")
-                                if (pageTitle == null && t.isNotBlank()) pageTitle = t
+                                val parsed = JSONTokener(raw).nextValue()
+                                val o = when (parsed) {
+                                    is JSONObject -> parsed
+                                    is String -> JSONObject(parsed)
+                                    else -> return@runCatching
+                                }
+                                val t = o.optString("t", "").trim()
+                                if (t.isNotBlank()) {
+                                    val cur = pageTitle
+                                    val replaceGeneric = cur != null && !isGenericSiteName(t) && (
+                                        isGenericSiteName(cur) ||
+                                            (cur.length <= 12 && t.length > cur.length)
+                                        )
+                                    if (cur == null || replaceGeneric) pageTitle = t
+                                }
                                 seenReq = maxOf(seenReq, o.optInt("n", 0))
                                 videoCount = maxOf(videoCount, o.optInt("v", 0))
 
@@ -493,8 +533,8 @@ object WebViewExtractor {
             ): android.webkit.WebResourceResponse? {
                 val u = request?.url?.toString()
                 if (!u.isNullOrBlank()) {
-                    netReq++
                     synchronized(lock) {
+                        netReq++
                         if (allReq.size < 300 && u.startsWith("http")) allReq.add(u)
                     }
                     pick(u)
@@ -522,7 +562,11 @@ object WebViewExtractor {
                 view?.evaluateJavascript(HOOK_JS, null)
                 if (probeUrls.isNotEmpty()) view?.evaluateJavascript(probeScript, null)
                 pagesLoaded++
-                if (!url.isNullOrBlank()) CookieManager.getInstance().flush()
+                if (!url.isNullOrBlank()) {
+                    Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                        runCatching { CookieManager.getInstance().flush() }
+                    }
+                }
                 pageCookies = runCatching {
                     CookieManager.getInstance().getCookie(pageUrl)
                 }.getOrNull()
@@ -561,8 +605,7 @@ object WebViewExtractor {
 
         handler.postDelayed({
             if (!finished) {
-                wv.evaluateJavascript(GATE_JS, null)
-                handler.postDelayed({ runCatching { tick.run() } }, 350)
+                runCatching { tick.run() }
             }
         }, 350)
 

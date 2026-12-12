@@ -24,6 +24,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 单任务下载流水线：直连快通道 → yt-dlp / rou 专用通道 → 嗅探兜底。
@@ -94,6 +96,8 @@ class DownloadEngine(
             null
         }
         var outDir: File? = null
+        val activeHlsBase = AtomicReference<String?>(null)
+        val activeHlsSourceKey = AtomicReference<String?>(null)
 
         try {
             host.log("目标：${task.hint ?: url}")
@@ -108,7 +112,9 @@ class DownloadEngine(
 
             val dir = if (vaultId != null) {
                 VaultStore.dir(context).also {
-                    if (host.activeWorkers() <= 1) VaultStore.cleanPartials(context)
+                    if (host.activeWorkers() <= 1) {
+                        VaultStore.cleanPartials(context, activeVaultIds(vaultId))
+                    }
                 }
             } else {
                 // 每个并发任务使用独立临时子目录，避免文件扫描互相串扰
@@ -135,8 +141,8 @@ class DownloadEngine(
                 }
             }
 
-            var lastEmit = 0L
-            var lastError = ""
+            val lastEmit = AtomicLong(0L)
+            val lastError = AtomicReference<String?>(null)
 
             fun handleLine(progress: Float, eta: Long, line: String?) {
                 if (line.isNullOrBlank()) return
@@ -146,21 +152,21 @@ class DownloadEngine(
                     rawDetail.startsWith("Got error:", ignoreCase = true)
                 val detail = if (isErrLine) "" else rawDetail
 
-                if (clean.contains("ERROR", ignoreCase = true)) lastError = clean
+                if (clean.contains("ERROR", ignoreCase = true)) lastError.set(clean)
                 if (detail.isEmpty()) host.log(clean.take(180))
 
                 if (progress >= 0f) {
                     val now = System.currentTimeMillis()
-                    if (now - lastEmit > 300) {
-                        lastEmit = now
+                    val prev = lastEmit.get()
+                    if (now - prev > 300 && lastEmit.compareAndSet(prev, now)) {
                         queue.markProgress(task.id, progress, detail)
                         host.progress(url, progress, eta, detail)
                         host.updateNotification(progress, task.hint, detail)
                     }
                 } else if (detail.isNotEmpty()) {
                     val now = System.currentTimeMillis()
-                    if (now - lastEmit > 800) {
-                        lastEmit = now
+                    val prev = lastEmit.get()
+                    if (now - prev > 800 && lastEmit.compareAndSet(prev, now)) {
                         host.progress(url, -1f, -1, detail)
                     }
                 }
@@ -169,7 +175,7 @@ class DownloadEngine(
 
             // X / Telegram / 单文件直链：先走纯 Kotlin 直连快通道（跳过 Python/yt-dlp 启动 + 4~6 路并发 Range）
             var finalFile: File? = if (!isCustomSite) {
-                fastNativeDownload(task, dir, vaultId, before, procId, { t -> stage(t) }) { p, eta, line ->
+                fastNativeDownload(task, dir, vaultId, before, procId, activeHlsBase, { t -> stage(t) }) { p, eta, line ->
                     handleLine(p, eta, line)
                 }
             } else {
@@ -181,7 +187,7 @@ class DownloadEngine(
                     // video.example.com 是纯前端站，yt-dlp 永远 Unsupported URL，直接走专用通道
                     // webViewMutex 下沉到仅锁 WebView 嗅探/取分片阶段，纯 HTTP 探测与视频下载完全并发
                     stage("video.example.com 专用通道")
-                    customDownload(task.id, url, dir, vaultId, before, procId) { p, eta, line ->
+                    customDownload(task.id, url, dir, vaultId, before, procId, activeHlsBase, activeHlsSourceKey) { p, eta, line ->
                         handleLine(p, eta, line)
                     }
                 } else {
@@ -197,9 +203,10 @@ class DownloadEngine(
                         parallelWorkers = host.activeWorkers(),
                         log = { host.log(it) },
                         stage = { stage(it) },
-                        onLine = { p, eta, line -> handleLine(p, eta, line) }
+                        onLine = { p, eta, line -> handleLine(p, eta, line) },
+                        keepVaultIds = activeVaultIds(vaultId)
                     )
-                    if (outcome.lastError.isNotBlank() && lastError.isBlank()) lastError = outcome.lastError
+                    if (outcome.lastError.isNotBlank()) lastError.compareAndSet(null, outcome.lastError)
                     outcome.file
                 }
             }
@@ -208,7 +215,7 @@ class DownloadEngine(
             // yt-dlp 的 generic 提取器只能报 Unsupported URL。
             // 兜底顺序：先扒页面源码找流地址（快），再起不可见 WebView 真跑一遍（慢但通用）。
             if (finalFile == null) {
-                val sniffed = sniffFallback(url, dir, vaultId, before, procId, { t -> stage(t) }) { p, eta, line ->
+                val sniffed = sniffFallback(url, dir, vaultId, before, procId, activeHlsBase, { t -> stage(t) }) { p, eta, line ->
                     handleLine(p, eta, line)
                 }
                 if (sniffed == null) {
@@ -218,7 +225,7 @@ class DownloadEngine(
             }
 
             if (finalFile == null) {
-                val raw = lastError.trim()
+                val raw = lastError.get().orEmpty().trim()
                 val message = if (raw.isNotBlank()) runner.friendlyError(raw, useCookies)
                 else "这一条没产出文件（可能被拦了）"
                 host.failed(message)
@@ -277,7 +284,7 @@ class DownloadEngine(
         } catch (e: kotlinx.coroutines.CancellationException) {
             // 暂停：保留 .part / .part.meta，继续时直接续传；取消：连残片一起清掉
             if (queue.isCancelled(task.id)) {
-                cleanupPartial(vaultId, outDir)
+                cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get())
                 HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
                 host.log("已取消，未完成的残片已清理")
             } else {
@@ -294,8 +301,31 @@ class DownloadEngine(
         }
     }
 
-    /** 取消时清残片：私密目录按 `$vaultId.` 前缀清，公开目录直接删整个任务临时目录 */
-    private fun cleanupPartial(vaultId: String?, outDir: File?) {
+    /** 收集队列中仍处于 RUNNING / QUEUED / PAUSED 状态的 vaultId，避免误删断点残片 */
+    private fun activeVaultIds(currentVaultId: String? = null): Set<String> {
+        val ids = HashSet<String>()
+        if (!currentVaultId.isNullOrBlank()) ids.add(currentVaultId)
+        queue.snapshot().forEach { entry ->
+            if (entry.state == DownloadQueue.State.RUNNING ||
+                entry.state == DownloadQueue.State.QUEUED ||
+                entry.state == DownloadQueue.State.PAUSED
+            ) {
+                entry.task.vaultId?.takeIf { it.isNotBlank() }?.let { ids.add(it) }
+            }
+        }
+        return ids
+    }
+
+    /** 取消时清残片：先清理对应 HLS 分片缓存，再私密目录按 `$vaultId.` 前缀清，公开目录直接删整个任务临时目录 */
+    private fun cleanupPartial(
+        vaultId: String?,
+        outDir: File?,
+        hlsBase: String? = null,
+        hlsSourceKey: String? = null
+    ) {
+        if (outDir != null && (!hlsBase.isNullOrBlank() || !hlsSourceKey.isNullOrBlank())) {
+            HlsDownloader.clearCache(outDir, hlsBase.orEmpty(), hlsSourceKey)
+        }
         if (vaultId != null) {
             VaultStore.dir(context).listFiles()
                 ?.filter { it.name.startsWith("$vaultId.") }
@@ -318,6 +348,7 @@ class DownloadEngine(
         vaultId: String?,
         before: Set<String>,
         procId: String,
+        activeHlsBase: AtomicReference<String?>,
         stage: (String) -> Unit,
         onLine: (Float, Long, String?) -> Unit
     ): File? {
@@ -378,8 +409,9 @@ class DownloadEngine(
             cookie = null,
             title = safeTitle
         )
+        activeHlsBase.set(base)
         host.log("直连快通道命中，开始并发下载…")
-        val file = httpFetch(found, outDir, base, before, procId, onLine) ?: return null
+        val file = httpFetch(found, outDir, base, before, procId, onLine, vaultId) ?: return null
         val checked = validateMedia(file)
         if (checked != null) return checked
         host.log("直连快通道未通过三道关校验，自动回落 yt-dlp…")
@@ -450,6 +482,7 @@ class DownloadEngine(
         vaultId: String?,
         before: Set<String>,
         procId: String,
+        activeHlsBase: AtomicReference<String?>,
         onStage: (String) -> Unit,
         onLine: (Float, Long, String?) -> Unit
     ): File? {
@@ -462,17 +495,20 @@ class DownloadEngine(
         val pageHit = page?.hit
         if (pageHit != null) {
             host.log("源码里找到（${page?.note ?: ""}）：${pageHit.url.take(150)}")
-            return downloadSniffed(pageHit, outDir, vaultId, before, procId, onLine)
+            return downloadSniffed(pageHit, outDir, vaultId, before, procId, activeHlsBase, onLine)
         }
         host.log("源码没扒到（${page?.note ?: "抓不到页面"}），改用内置浏览器嗅…")
         onStage("内置浏览器嗅探中")
 
         val outcome = withTimeoutOrNull(90_000) {
-            runCatching {
+            try {
                 webViewMutex.withLock { WebViewExtractor.extract(context, url) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "webview extract failed", t)
+                null
             }
-                .onFailure { Log.w(TAG, "webview extract failed", it) }
-                .getOrNull()
         }
 
         val found = outcome?.found
@@ -483,7 +519,7 @@ class DownloadEngine(
         }
 
         host.log("嗅到媒体地址（${outcome?.message ?: ""}）：${found.url.take(150)}")
-        return downloadSniffed(found, outDir, vaultId, before, procId, onLine)
+        return downloadSniffed(found, outDir, vaultId, before, procId, activeHlsBase, onLine)
     }
 
     /**
@@ -498,12 +534,15 @@ class DownloadEngine(
         vaultId: String?,
         before: Set<String>,
         procId: String,
-        onLine: (Float, Long, String?) -> Unit
+        activeHlsBase: AtomicReference<String?>,
+        onLine: (Float, Long, String?) -> Unit,
+        sourceKey: String? = null
     ): File? {
         val rawTitle = found.title?.takeIf { it.isNotBlank() }
             ?: urlIdOf(found.referer ?: found.url)
         val title = sanitizeName(rawTitle)
         val base = if (vaultId != null) "$vaultId.$title" else title
+        activeHlsBase.set(base)
 
         // 明确是 HLS 播放列表路径时直接跳过冗余 peek，省去一次额外网络往返
         val lowerPath = found.url.substringBefore('?').lowercase()
@@ -535,18 +574,19 @@ class DownloadEngine(
                     baseName = base,
                     onLog = { host.log(it) },
                     onProgress = onLine,
-                    qualityPref = Prefs.qualityPref(context)
+                    qualityPref = Prefs.qualityPref(context),
+                    sourceKey = sourceKey
                 )
                 when {
                     hlsFile != null -> hlsFile
-                    HlsDownloader.hasSavedProgress(outDir, base) -> null
+                    HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey) -> null
                     else -> runner.downloadHls(
                         found.copy(url = playlist), outDir, base, before, procId,
-                        { host.log(it) }, onLine
+                        { host.log(it) }, onLine, vaultId = vaultId
                     )
                 }
             }
-            else -> httpFetch(found, outDir, base, before, procId, onLine)
+            else -> httpFetch(found, outDir, base, before, procId, onLine, vaultId, sourceKey)
         }
         return validateMedia(got)
     }
@@ -562,7 +602,9 @@ class DownloadEngine(
         base: String,
         before: Set<String>,
         procId: String,
-        onLine: (Float, Long, String?) -> Unit
+        onLine: (Float, Long, String?) -> Unit,
+        vaultId: String? = null,
+        sourceKey: String? = null
     ): File? = when (
         val res = DirectDownloader.download(
             url = found.url,
@@ -575,18 +617,26 @@ class DownloadEngine(
         )
     ) {
         is DirectDownloader.Result.Success -> res.file
-        is DirectDownloader.Result.RedirectToHls -> HlsDownloader.download(
-            playlistUrl = found.url,
-            referer = found.referer,
-            cookie = found.cookie,
-            outDir = outDir,
-            baseName = base,
-            onLog = { host.log(it) },
-            onProgress = onLine,
-            qualityPref = Prefs.qualityPref(context)
-        ) ?: runner.downloadHls(
-            found, outDir, base, before, procId, { host.log(it) }, onLine
-        )
+        is DirectDownloader.Result.RedirectToHls -> {
+            val hlsFile = HlsDownloader.download(
+                playlistUrl = found.url,
+                referer = found.referer,
+                cookie = found.cookie,
+                outDir = outDir,
+                baseName = base,
+                onLog = { host.log(it) },
+                onProgress = onLine,
+                qualityPref = Prefs.qualityPref(context),
+                sourceKey = sourceKey
+            )
+            when {
+                hlsFile != null -> hlsFile
+                HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey) -> null
+                else -> runner.downloadHls(
+                    found, outDir, base, before, procId, { host.log(it) }, onLine, vaultId = vaultId
+                )
+            }
+        }
         is DirectDownloader.Result.Failed -> null
     }
 
@@ -652,7 +702,12 @@ class DownloadEngine(
         val remaining = AtomicInteger(cands.size)
         val jobs = cands.map { c ->
             launch(Dispatchers.IO) {
-                val head = peek(c, referer, cookie)
+                val head = NetClient.peekAsciiCancellable(
+                    url = c,
+                    referer = referer,
+                    cookie = cookie,
+                    timeoutMs = 8_000L
+                )
                 if (head != null && head.startsWith("#EXTM3U")) {
                     hit.complete(c)
                 } else if (remaining.decrementAndGet() == 0) {

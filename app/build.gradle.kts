@@ -26,8 +26,8 @@ android {
         applicationId = "com.vidsave.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 75
-        versionName = "4.4.4"
+        versionCode = 77
+        versionName = "4.4.6"
 
         // ABI 过滤下沉到各 buildType：release 固定 ARM，debug 才可能临时带 x86_64
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -106,7 +106,6 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.2.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-service:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 

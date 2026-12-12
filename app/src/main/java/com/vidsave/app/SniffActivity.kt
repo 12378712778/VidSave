@@ -555,7 +555,7 @@ class SniffActivity : AppCompatActivity() {
         DownloadService.startBatch(
             this,
             items.map { item ->
-                DownloadService.Companion.BatchItem(
+                DownloadService.BatchItem(
                     url = item.url,
                     referer = referer,
                     useCookies = false,

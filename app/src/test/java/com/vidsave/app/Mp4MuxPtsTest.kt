@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * 验证 Mp4Mux.PtsNormalizer 对 MPEG-TS 非零起始 PTS、预扫 initialBasePtsUs、
- * #EXT-X-DISCONTINUITY 归零/跳变、音频小幅回退不连续及首帧负 PTS 边界的修复。
+ * #EXT-X-DISCONTINUITY 归零/跳变、不连续后 B 帧不倒退跌破前一段、音频小幅回退不连续及首帧负 PTS 边界的修复。
  */
 class Mp4MuxPtsTest {
 
@@ -87,5 +87,27 @@ class Mp4MuxPtsTest {
         assertEquals(0L, norm.normalize(0, -1L))
         assertEquals(33_333L, norm.normalize(0, 2_000_000L))
         assertEquals(66_666L, norm.normalize(0, 2_033_333L))
+    }
+
+    @Test
+    fun doesNotDipBelowPreviousSegmentAfterDiscontinuityBFrame() {
+        val norm = Mp4Mux.PtsNormalizer(2, booleanArrayOf(true, false))
+        assertEquals(0L, norm.normalize(0, 10_000_000L))
+        val prevSegEnd = norm.normalize(0, 15_000_000L)
+        assertEquals(5_000_000L, prevSegEnd)
+
+        // 模拟 #EXT-X-DISCONTINUITY 后新段首帧为 I 帧（raw=100ms），紧跟的 B 帧显示时间戳更早（raw=33.333ms）
+        val newIFrame = norm.normalize(0, 100_000L)
+        assertEquals(prevSegEnd + 33_333L, newIFrame)
+
+        val bFrameAfterDisc = norm.normalize(0, 33_333L)
+        assertTrue(
+            "不连续后 B 帧时间戳 ($bFrameAfterDisc) 绝不能跌破前一段末尾 ($prevSegEnd)",
+            bFrameAfterDisc > prevSegEnd
+        )
+
+        // 后续 P 帧保持正常时间轴递进
+        val nextPFrame = norm.normalize(0, 133_333L)
+        assertEquals(newIFrame + 33_333L, nextPFrame)
     }
 }

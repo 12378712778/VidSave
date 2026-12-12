@@ -252,7 +252,7 @@
             android:fontFamily="monospace"
             android:lineSpacingExtra="3dp"
             android:textColor="@color/console_text"
-            android:textIsSelectable="true"
+            android:textIsSelectable="false"
             android:textSize="12sp" />
     </ScrollView>
 

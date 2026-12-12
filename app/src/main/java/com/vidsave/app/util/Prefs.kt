@@ -79,7 +79,7 @@ object Prefs {
         p(context).edit().putBoolean(K_VAULT_SHOW_THUMBS, value).apply()
     }
 
-    /** 后台同时下载任务数（1 / 2 / 3 路），默认 2 */
+    /** 后台同时下载任务数（1 / 2 / 3 路），默认 3 */
     fun maxConcurrentTasks(context: Context): Int =
         p(context).getInt(K_MAX_CONCURRENT, 3).coerceIn(1, 3)
 
@@ -154,6 +154,20 @@ object Prefs {
     fun clearPlaybackPosition(context: Context, mediaId: String) {
         if (mediaId.isBlank()) return
         posPref(context).edit().remove(mediaId).apply()
+    }
+
+    /** 批量清除多个私密视频的续播进度（单次 SharedPreferences 事务） */
+    fun clearPlaybackPositions(context: Context, mediaIds: Collection<String>) {
+        if (mediaIds.isEmpty()) return
+        val editor = posPref(context).edit()
+        var changed = false
+        for (id in mediaIds) {
+            if (id.isNotBlank()) {
+                editor.remove(id)
+                changed = true
+            }
+        }
+        if (changed) editor.apply()
     }
 
     /** 清空全部私密视频续播进度 */

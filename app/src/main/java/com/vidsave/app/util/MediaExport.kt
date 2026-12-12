@@ -16,6 +16,7 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 
 /**
  * 把下载好的文件放进「下载/VidSave」。
@@ -29,6 +30,8 @@ import java.io.FileOutputStream
 object MediaExport {
 
     private const val TAG = "VidSave"
+    private const val ZERO_COPY_MAX_CHUNK = 8L * 1024 * 1024
+    private val ILLEGAL_NAME_RE = Regex("[/\\\\:*?\"<>|]")
 
     const val SUBNOVA_PACKAGE = "com.subnova.app"
 
@@ -43,7 +46,10 @@ object MediaExport {
         "webm" -> "video/webm"
         "mkv" -> "video/x-matroska"
         "mov" -> "video/quicktime"
-        "mp3", "m4a" -> "audio/mp4"
+        "ts" -> "video/mp2t"
+        "flv" -> "video/x-flv"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
         "opus", "ogg" -> "audio/ogg"
         else -> "video/*"
     }
@@ -87,16 +93,18 @@ object MediaExport {
 
         val ok = try {
             // Android Q+ 使用内核级 sendfile/splice 零拷贝通道，导出大视频速度提升数倍
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val copied = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 resolver.openOutputStream(uri)?.use { out ->
                     file.inputStream().use { input -> FileUtils.copy(input, out) }
-                }
+                    true
+                } == true
             } else {
                 resolver.openOutputStream(uri)?.use { out ->
                     file.inputStream().use { input -> input.copyTo(out, 256 * 1024) }
-                }
+                    true
+                } == true
             }
-            true
+            copied
         } catch (e: Exception) {
             Log.e(TAG, "copy failed", e)
             false
@@ -117,7 +125,8 @@ object MediaExport {
         val dir = File(base, "VidSave")
         if (!dir.isDirectory && !dir.mkdirs()) return null
 
-        val dst = File(dir, displayName)
+        val safeName = displayName.replace(ILLEGAL_NAME_RE, "_").trim().ifBlank { file.name }
+        val dst = uniqueFile(dir, safeName)
         return try {
             copyFileZeroCopy(file, dst)
             MediaScannerConnection.scanFile(context, arrayOf(dst.absolutePath), null, null)
@@ -126,6 +135,20 @@ object MediaExport {
             Log.e(TAG, "legacy copy failed", e)
             null
         }
+    }
+
+    private fun uniqueFile(dir: File, displayName: String): File {
+        var candidate = File(dir, displayName)
+        if (!candidate.exists()) return candidate
+        val dot = displayName.lastIndexOf('.')
+        val stem = if (dot > 0) displayName.substring(0, dot) else displayName
+        val ext = if (dot > 0) displayName.substring(dot) else ""
+        var index = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$stem($index)$ext")
+            index++
+        }
+        return candidate
     }
 
     // ------------------------------------------------------------ QQ 浏览器
@@ -171,78 +194,85 @@ object MediaExport {
             true
         }.getOrDefault(false)
 
+    enum class SubNovaSendResult {
+        OK,
+        SUBNOVA_UNAVAILABLE,
+        FAILED
+    }
+
     /**
-     * 一键把本地视频发往 SubNova 导字幕；未安装时自动退回系统分享面板。
+     * 一键把本地视频发往 SubNova 导字幕。
      * 经由 FileProvider 授予只读 URI 权限，零拷贝、不落公共相册。
+     * 未安装或版本不支持 ACTION_SEND 时不回退系统分享面板，直接撤销权限并返回 SUBNOVA_UNAVAILABLE。
      */
+    fun sendToSubNova(
+        context: Context,
+        file: File,
+        displayName: String,
+        mime: String = "video/mp4"
+    ): SubNovaSendResult {
+        if (!file.isFile || file.length() == 0L) return SubNovaSendResult.FAILED
+        if (!isSubNovaInstalled(context)) return SubNovaSendResult.SUBNOVA_UNAVAILABLE
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.onFailure {
+            Log.e(TAG, "FileProvider.getUriForFile failed for ${file.absolutePath}", it)
+        }.getOrNull() ?: return SubNovaSendResult.FAILED
+
+        val safeMime = mime.ifBlank { "video/mp4" }
+        val subNovaIntent = Intent(Intent.ACTION_SEND).apply {
+            type = safeMime
+            setPackage(SUBNOVA_PACKAGE)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, displayName)
+            putExtra(Intent.EXTRA_SUBJECT, displayName)
+            clipData = ClipData.newRawUri(displayName, uri)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        }
+
+        return try {
+            runCatching {
+                context.grantUriPermission(
+                    SUBNOVA_PACKAGE,
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            context.startActivity(subNovaIntent)
+            SubNovaSendResult.OK
+        } catch (_: ActivityNotFoundException) {
+            runCatching {
+                context.revokeUriPermission(
+                    SUBNOVA_PACKAGE,
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            SubNovaSendResult.SUBNOVA_UNAVAILABLE
+        } catch (e: Exception) {
+            runCatching {
+                context.revokeUriPermission(
+                    SUBNOVA_PACKAGE,
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            Log.e(TAG, "sendToSubNova failed", e)
+            SubNovaSendResult.FAILED
+        }
+    }
+
     fun sendToSubNovaOrShare(
         context: Context,
         file: File,
         displayName: String,
         mime: String = "video/mp4"
-    ): Boolean {
-        if (!file.isFile || file.length() == 0L) return false
-        val uri = runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        }.onFailure {
-            Log.e(TAG, "FileProvider.getUriForFile failed for ${file.absolutePath}", it)
-        }.getOrNull() ?: return false
-
-        val safeMime = mime.ifBlank { "video/mp4" }
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = safeMime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_TITLE, displayName)
-            putExtra(Intent.EXTRA_SUBJECT, displayName)
-            clipData = ClipData.newRawUri(displayName, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            if (context !is android.app.Activity) {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        }
-
-        return try {
-            if (isSubNovaInstalled(context)) {
-                val subNovaIntent = Intent(intent).apply {
-                    setPackage(SUBNOVA_PACKAGE)
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    )
-                }
-                runCatching {
-                    context.grantUriPermission(
-                        SUBNOVA_PACKAGE,
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                }
-                try {
-                    context.startActivity(subNovaIntent)
-                    return true
-                } catch (_: ActivityNotFoundException) {
-                    runCatching {
-                        context.revokeUriPermission(
-                            SUBNOVA_PACKAGE,
-                            uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        )
-                    }
-                }
-            }
-            val chooser = Intent.createChooser(intent, "发送到").apply {
-                if (context !is android.app.Activity) {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            }
-            context.startActivity(chooser)
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "sendToSubNovaOrShare failed", e)
-            false
-        }
-    }
+    ): Boolean = sendToSubNova(context, file, displayName, mime) == SubNovaSendResult.OK
 
     /** 没有 QQ 浏览器时退回到系统分享面板 */
     fun shareFile(context: Context, uri: Uri, mime: String): Boolean {
@@ -264,18 +294,46 @@ object MediaExport {
         }
     }
 
-    /** 使用 FileChannel.transferTo 零拷贝复制文件，绕过 JVM 堆缓冲 */
+    /** 使用 FileChannel.transferTo 零拷贝复制文件（单次上限 8MB，失败回退流拷贝并校验完整字节数） */
     fun copyFileZeroCopy(src: File, dst: File) {
-        FileInputStream(src).channel.use { inCh ->
-            FileOutputStream(dst).channel.use { outCh ->
-                val size = inCh.size()
-                var pos = 0L
-                while (pos < size) {
-                    val moved = inCh.transferTo(pos, size - pos, outCh)
-                    if (moved <= 0L) break
-                    pos += moved
+        var size = 0L
+        var pos = 0L
+        try {
+            FileInputStream(src).use { fis ->
+                FileOutputStream(dst).use { fos ->
+                    val inCh = fis.channel
+                    val outCh = fos.channel
+                    size = inCh.size()
+                    while (pos < size) {
+                        val count = minOf(ZERO_COPY_MAX_CHUNK, size - pos)
+                        val moved = inCh.transferTo(pos, count, outCh)
+                        if (moved <= 0L) {
+                            inCh.position(pos)
+                            outCh.position(pos)
+                            val buf = ByteArray(256 * 1024)
+                            while (pos < size) {
+                                val read = fis.read(buf)
+                                if (read <= 0) break
+                                fos.write(buf, 0, read)
+                                pos += read
+                            }
+                            break
+                        }
+                        pos += moved
+                    }
+                    fos.flush()
                 }
             }
+            if (pos != size || dst.length() != size) {
+                runCatching { dst.delete() }
+                throw IOException("copyFileZeroCopy size mismatch: pos=$pos, dst=${dst.length()}, expected=$size")
+            }
+        } catch (e: IOException) {
+            runCatching { dst.delete() }
+            throw e
+        } catch (t: Throwable) {
+            runCatching { dst.delete() }
+            throw IOException("copyFileZeroCopy failed: ${t.message}", t)
         }
     }
 

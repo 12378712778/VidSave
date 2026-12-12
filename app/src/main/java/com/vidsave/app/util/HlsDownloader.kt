@@ -7,15 +7,17 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -44,8 +46,18 @@ object HlsDownloader {
     private const val SMALL_SEG_CONCURRENCY = 10
     private const val MAX_ADAPTIVE_CONCURRENCY = 16
     private const val MAX_JSON_DEPTH = 2
+    private const val FAKE_HEADER_SCAN_LIMIT = 64 * 1024
     private val RETRY_DELAYS_MS = longArrayOf(
         800L, 1_500L, 3_000L, 5_000L, 6_000L, 8_000L, 10_000L, 10_000L, 12_000L, 15_000L
+    )
+
+    private val VOLATILE_QUERY_PARAMS = setOf(
+        "token", "sign", "auth", "exp", "expires", "t", "ts", "key", "sig"
+    )
+    private val GENERIC_PATH_SEGMENTS = setOf(
+        "hls", "video", "videos", "stream", "media", "play", "live", "api", "v1", "v2",
+        "index.m3u8", "master.m3u8", "playlist.m3u8", "manifest.m3u8",
+        "video.m3u8", "stream.m3u8", "live.m3u8", "index.png", "playlist.png"
     )
 
     private val BANDWIDTH_RE = Regex("""BANDWIDTH=(\d+)""")
@@ -56,9 +68,14 @@ object HlsDownloader {
     private val WHITESPACE_RE = Regex("""\s+""")
     private val JSON_M3U8_RE = Regex("""https?://[^"'\s<>\\]+?(?:\.m3u8|/hls/)[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
 
+    /** 进程内按缓存目录绝对路径互斥，防止并发任务同时读写/删除同一缓存目录 */
+    private val cacheDirLocks = ConcurrentHashMap<String, Mutex>()
+    /** 记录最近一次 download() 为 (outDir, baseName) 解析出的 effectiveKey，兼容旧 2 参数 hasSavedProgress/clearCache 调用 */
+    private val lastEffectiveKeyByBase = ConcurrentHashMap<String, String>()
+
     /** 线程复用缓冲池 + AES-128 Cipher 复用：12 路并发下零大数组分配，压低 GC 抖动 */
     private class SegIoBuffers {
-        val headBuf = ByteArray(16384)
+        val headBuf = ByteArray(FAKE_HEADER_SCAN_LIMIT)
         val readBuf = ByteArray(128 * 1024)
         val decBuf = ByteArray(128 * 1024 + 64)
         val writeBuf = ByteArray(256 * 1024)
@@ -72,8 +89,13 @@ object HlsDownloader {
         }
     }
 
-    private val segIoPool = object : ThreadLocal<SegIoBuffers>() {
-        override fun initialValue(): SegIoBuffers = SegIoBuffers()
+    private val segIoPool = ArrayBlockingQueue<SegIoBuffers>(16)
+
+    private fun borrowSegIoBuffers(): SegIoBuffers =
+        segIoPool.poll() ?: SegIoBuffers()
+
+    private fun returnSegIoBuffers(bufs: SegIoBuffers) {
+        segIoPool.offer(bufs)
     }
 
     private fun writeBuffered(
@@ -103,7 +125,12 @@ object HlsDownloader {
     }
 
     private data class KeyInfo(val method: String, val uri: String?, val ivHex: String?)
-    private data class Seg(val uri: String, val seq: Int, val key: KeyInfo?)
+    private data class Seg(
+        val uri: String,
+        val seq: Int,
+        val key: KeyInfo?,
+        val discontinuityGroup: Int = 0
+    )
     internal data class Variant(val uri: String, val bandwidth: Long, val height: Int = 0)
 
     private data class ParsedPlaylist(
@@ -181,28 +208,85 @@ object HlsDownloader {
         }
     }
 
-    /** 基于任务稳定名称（去掉动态 vaultId 前缀）生成断点目录，暂停/断网重下同一视频均可秒续传 */
-    internal fun cacheDirFor(outDir: File, baseName: String): File {
-        val stableName = baseName.substringAfter('.', baseName).ifBlank { baseName }
+    private fun baseMapKey(outDir: File, baseName: String): String = "${outDir.absolutePath}|$baseName"
+
+    /**
+     * 归一化 m3u8 链接作为缓存键：剥离动态过期签名参数（token/sign/auth/exp/expires/t/ts/key/sig）；
+     * 若 URL 路径过于通用（不含视频唯一标识），则无条件拼上完整 baseName 防止撞车（避免 ?v=6 等通用参数绕过隔离）。
+     */
+    internal fun normalizeCacheKey(playlistUrl: String, baseName: String): String {
+        val trimmed = playlistUrl.trim()
+        if (trimmed.isEmpty()) return baseName
+        val noFragment = trimmed.substringBefore('#')
+        val baseUrl = noFragment.substringBefore('?')
+        val rawQuery = noFragment.substringAfter('?', "")
+        val keptParams = if (rawQuery.isEmpty()) {
+            emptyList()
+        } else {
+            rawQuery.split('&').filter { part ->
+                if (part.isEmpty()) return@filter false
+                val key = part.substringBefore('=').lowercase(Locale.ROOT)
+                key !in VOLATILE_QUERY_PARAMS
+            }
+        }
+        val normalizedUrl = if (keptParams.isEmpty()) {
+            baseUrl
+        } else {
+            "$baseUrl?${keptParams.joinToString("&")}"
+        }
+        val pathPart = runCatching { URI(baseUrl).path.orEmpty() }
+            .getOrElse { baseUrl.substringAfter("://", baseUrl).substringAfter('/', "") }
+        val segments = pathPart.split('/').filter { it.isNotBlank() }
+        val isGenericPath = segments.isEmpty() ||
+            segments.all { it.lowercase(Locale.ROOT) in GENERIC_PATH_SEGMENTS }
+        return if (isGenericPath) {
+            "$normalizedUrl|$baseName"
+        } else {
+            normalizedUrl
+        }
+    }
+
+    /**
+     * 基于 sourceKey 或完整 baseName（绝不剥离 vaultId. 前缀）生成断点目录，
+     * 彻底杜绝同系列标题前 80 字撞车或并发任务互相删缓存/混拼分片。
+     */
+    internal fun cacheDirFor(outDir: File, baseName: String, sourceKey: String? = null): File {
+        val keyMaterial = sourceKey?.takeIf { it.isNotBlank() } ?: baseName
         val digest = MessageDigest.getInstance("SHA-1")
-            .digest(stableName.toByteArray(Charsets.UTF_8))
+            .digest(keyMaterial.toByteArray(Charsets.UTF_8))
             .take(8)
             .joinToString("") { "%02x".format(it) }
         return File(outDir, ".hls_cache_$digest")
     }
 
-    /** 是否已保留有效断点分片（调用方据此决定不回落 yt-dlp 从 0 重下） */
-    fun hasSavedProgress(outDir: File, baseName: String): Boolean {
-        val dir = cacheDirFor(outDir, baseName)
+    private fun hasNonEmptySegments(dir: File): Boolean {
         if (!dir.isDirectory) return false
         return dir.listFiles()?.any {
             it.isFile && (it.name.endsWith(".seg") || it.name.endsWith(".seg.tmp")) && it.length() > 0L
         } == true
     }
 
+    /** 是否已保留有效断点分片（调用方据此决定不回落 yt-dlp 从 0 重下） */
+    fun hasSavedProgress(outDir: File, baseName: String, sourceKey: String? = null): Boolean {
+        if (hasNonEmptySegments(cacheDirFor(outDir, baseName, sourceKey))) return true
+        if (sourceKey.isNullOrBlank()) {
+            val mapped = lastEffectiveKeyByBase[baseMapKey(outDir, baseName)]
+            if (!mapped.isNullOrBlank() && hasNonEmptySegments(cacheDirFor(outDir, baseName, mapped))) {
+                return true
+            }
+        }
+        return false
+    }
+
     /** 用户明确取消任务时彻底清除断点目录 */
-    fun clearCache(outDir: File, baseName: String) {
-        runCatching { cacheDirFor(outDir, baseName).deleteRecursively() }
+    fun clearCache(outDir: File, baseName: String, sourceKey: String? = null) {
+        runCatching { cacheDirFor(outDir, baseName, sourceKey).deleteRecursively() }
+        if (sourceKey.isNullOrBlank()) {
+            val mapped = lastEffectiveKeyByBase.remove(baseMapKey(outDir, baseName))
+            if (!mapped.isNullOrBlank()) {
+                runCatching { cacheDirFor(outDir, baseName, mapped).deleteRecursively() }
+            }
+        }
     }
 
     suspend fun download(
@@ -213,7 +297,8 @@ object HlsDownloader {
         baseName: String,
         onLog: (String) -> Unit,
         onProgress: (Float, Long, String?) -> Unit,
-        qualityPref: String = Prefs.QUALITY_BEST
+        qualityPref: String = Prefs.QUALITY_BEST,
+        sourceKey: String? = null
     ): File? = withContext(Dispatchers.IO) {
         val (firstUrl, cleanFirst) = fetchPlaylistText(playlistUrl, referer, cookie, onLog, 0)
             ?: return@withContext null
@@ -237,6 +322,11 @@ object HlsDownloader {
         if (segs.isEmpty()) {
             onLog("直连 HLS 播放列表里没有分片，准备切换备用通道…")
             return@withContext null
+        }
+
+        val discGroups = segs.map { it.discontinuityGroup }.distinct().size
+        if (discGroups > 1) {
+            onLog("检测到 ${discGroups - 1} 处 #EXT-X-DISCONTINUITY 不连续分段（共 $discGroups 段）")
         }
 
         // 预先拉取所有去重后的 AES-128 密钥（支持多密钥与 METHOD=NONE 混排）
@@ -270,267 +360,316 @@ object HlsDownloader {
         }
 
         val total = segs.size
-        val cacheDir = cacheDirFor(outDir, baseName)
-        val metaFile = File(cacheDir, "manifest.meta")
-        val expectedMeta = "count=$total"
-        if (cacheDir.isDirectory && runCatching { metaFile.readText(Charsets.UTF_8).trim() }.getOrNull() != expectedMeta) {
-            runCatching { cacheDir.deleteRecursively() }
+        val effectiveKey = sourceKey?.takeIf { it.isNotBlank() } ?: normalizeCacheKey(playlistUrl, baseName)
+        val cacheDir = cacheDirFor(outDir, baseName, effectiveKey)
+        if (cacheDirLocks.size > 64) {
+            val it = cacheDirLocks.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key != cacheDir.absolutePath && !entry.value.isLocked) {
+                    it.remove()
+                }
+            }
         }
-        outDir.mkdirs()
-        cacheDir.mkdirs()
-        runCatching { metaFile.writeText(expectedMeta, Charsets.UTF_8) }
+        val cacheLock = cacheDirLocks.computeIfAbsent(cacheDir.absolutePath) { Mutex() }
 
-        fun segFile(idx: Int): File = File(cacheDir, String.format(Locale.US, "%06d.seg", idx))
+        cacheLock.withLock {
+            lastEffectiveKeyByBase[baseMapKey(outDir, baseName)] = effectiveKey
+            val metaFile = File(cacheDir, "manifest.meta")
+            val expectedMeta = buildString {
+                append("count=").append(total).append('\n')
+                append("first=").append(segs.first().uri.substringBefore('?')).append('\n')
+                append("last=").append(segs.last().uri.substringBefore('?'))
+            }
+            if (cacheDir.isDirectory && runCatching { metaFile.readText(Charsets.UTF_8).trim() }.getOrNull() != expectedMeta) {
+                runCatching { cacheDir.deleteRecursively() }
+            }
+            outDir.mkdirs()
+            cacheDir.mkdirs()
+            runCatching { metaFile.writeText(expectedMeta, Charsets.UTF_8) }
 
-        var reusedCount = 0
-        var reusedBytes = 0L
-        val pendingIndices = ArrayList<Int>(total)
-        for (i in 0 until total) {
-            val f = segFile(i)
-            if (f.isFile && f.length() > 0L) {
-                reusedCount++
-                reusedBytes += f.length()
+            fun segFile(idx: Int): File = File(cacheDir, String.format(Locale.US, "%06d.seg", idx))
+
+            var reusedCount = 0
+            var reusedBytes = 0L
+            val pendingIndices = ArrayList<Int>(total)
+            for (i in 0 until total) {
+                val f = segFile(i)
+                if (f.isFile && f.length() > 0L) {
+                    reusedCount++
+                    reusedBytes += f.length()
+                } else {
+                    pendingIndices.add(i)
+                }
+            }
+
+            // 动态自适应并发（3~12 路实时升降）：顺畅时自动拉满带宽，遇到限流/断流自动降档保稳
+            val avgKnownSegSize = if (reusedCount > 0) reusedBytes / reusedCount else -1L
+            val isLargeSeg = avgKnownSegSize >= LARGE_SEG_THRESHOLD_BYTES
+            val initialConcurrency = when {
+                isLargeSeg -> LARGE_SEG_CONCURRENCY
+                avgKnownSegSize in 1L until LARGE_SEG_THRESHOLD_BYTES -> SMALL_SEG_CONCURRENCY
+                else -> 6
+            }
+            val maxConcurrencyCap = if (isLargeSeg) LARGE_SEG_MAX_CONCURRENCY else MAX_ADAPTIVE_CONCURRENCY
+            val dynamicLimit = AtomicInteger(initialConcurrency)
+            val activeWorkers = AtomicInteger(0)
+            val consecutiveOk = AtomicInteger(0)
+            val lastAdjustMs = AtomicLong(System.currentTimeMillis())
+
+            if (reusedCount > 0) {
+                onLog(
+                    "检测到断点，已复用 $reusedCount/$total 个分片（${humanSize(reusedBytes)}），" +
+                        "动态并发（起 ${initialConcurrency} 路，最高 ${maxConcurrencyCap} 路）续传剩余 ${pendingIndices.size} 个…"
+                )
+                onProgress(reusedCount * 100f / total, -1L, "[download] HLS $reusedCount/$total · ${humanSize(reusedBytes)}")
             } else {
-                pendingIndices.add(i)
+                onLog("直连 HLS 命中（$total 个分片），动态并发（起 ${initialConcurrency} 路，最高 ${maxConcurrencyCap} 路）下载…")
             }
-        }
 
-        // 动态自适应并发（3~12 路实时升降）：顺畅时自动拉满带宽，遇到限流/断流自动降档保稳
-        val avgKnownSegSize = if (reusedCount > 0) reusedBytes / reusedCount else -1L
-        val isLargeSeg = avgKnownSegSize >= LARGE_SEG_THRESHOLD_BYTES
-        val initialConcurrency = when {
-            isLargeSeg -> LARGE_SEG_CONCURRENCY
-            avgKnownSegSize in 1L until LARGE_SEG_THRESHOLD_BYTES -> SMALL_SEG_CONCURRENCY
-            else -> 6
-        }
-        val maxConcurrencyCap = if (isLargeSeg) LARGE_SEG_MAX_CONCURRENCY else MAX_ADAPTIVE_CONCURRENCY
-        val dynamicLimit = AtomicInteger(initialConcurrency)
-        val activeWorkers = AtomicInteger(0)
-        val consecutiveOk = AtomicInteger(0)
-        val lastAdjustMs = AtomicLong(System.currentTimeMillis())
+            val doneCount = AtomicInteger(reusedCount)
+            val totalDownloadedBytes = AtomicLong(reusedBytes)
+            val sessionBytes = AtomicLong(0L)
+            val startedMs = System.currentTimeMillis()
+            val lastProgressMs = AtomicLong(0L)
+            val strippedLogged = AtomicBoolean(false)
+            val firstFailReason = AtomicReference<String?>(null)
+            val aborted = AtomicBoolean(false)
 
-        if (reusedCount > 0) {
-            onLog(
-                "检测到断点，已复用 $reusedCount/$total 个分片（${humanSize(reusedBytes)}），" +
-                    "动态并发（起 ${initialConcurrency} 路，最高 ${maxConcurrencyCap} 路）续传剩余 ${pendingIndices.size} 个…"
-            )
-            onProgress(reusedCount * 100f / total, -1L, "[download] HLS $reusedCount/$total · ${humanSize(reusedBytes)}")
-        } else {
-            onLog("直连 HLS 命中（$total 个分片），动态并发（起 ${initialConcurrency} 路，最高 ${maxConcurrencyCap} 路）下载…")
-        }
-
-        val doneCount = AtomicInteger(reusedCount)
-        val totalDownloadedBytes = AtomicLong(reusedBytes)
-        val sessionBytes = AtomicLong(0L)
-        val startedMs = System.currentTimeMillis()
-        val lastProgressMs = AtomicLong(0L)
-        val strippedLogged = AtomicBoolean(false)
-        val firstFailReason = AtomicReference<String?>(null)
-        val aborted = AtomicBoolean(false)
-
-        fun emitProgress(force: Boolean = false) {
-            val now = System.currentTimeMillis()
-            val prev = lastProgressMs.get()
-            if (force || (now - prev >= 300L && lastProgressMs.compareAndSet(prev, now))) {
-                val done = doneCount.get()
-                val bytesNow = totalDownloadedBytes.get()
-                val sessNow = sessionBytes.get()
-                val elapsedSec = maxOf(0.2, (now - startedMs) / 1000.0)
-                val speed = humanSize((sessNow / elapsedSec).toLong()) + "/s"
-                val pct = done * 100f / total
-                val curConc = dynamicLimit.get()
-                onProgress(pct, -1L, "[download] HLS $done/$total · ${humanSize(bytesNow)} · $speed · ${curConc}路")
+            fun emitProgress(force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                val prev = lastProgressMs.get()
+                if (force || (now - prev >= 300L && lastProgressMs.compareAndSet(prev, now))) {
+                    val done = doneCount.get()
+                    val bytesNow = totalDownloadedBytes.get()
+                    val sessNow = sessionBytes.get()
+                    val elapsedSec = maxOf(0.2, (now - startedMs) / 1000.0)
+                    val speed = humanSize((sessNow / elapsedSec).toLong()) + "/s"
+                    val pct = done * 100f / total
+                    val curConc = dynamicLimit.get()
+                    onProgress(pct, -1L, "[download] HLS $done/$total · ${humanSize(bytesNow)} · $speed · ${curConc}路")
+                }
             }
-        }
 
-        fun onSegSuccess(segBytes: Long) {
-            val curCap = if (segBytes >= LARGE_SEG_THRESHOLD_BYTES) LARGE_SEG_MAX_CONCURRENCY else maxConcurrencyCap
-            if (consecutiveOk.incrementAndGet() >= 4) {
+            fun onSegSuccess(segBytes: Long) {
+                val curCap = if (segBytes >= LARGE_SEG_THRESHOLD_BYTES) LARGE_SEG_MAX_CONCURRENCY else maxConcurrencyCap
+                if (consecutiveOk.incrementAndGet() >= 4) {
+                    val now = System.currentTimeMillis()
+                    val prevAdj = lastAdjustMs.get()
+                    if (now - prevAdj >= 2_500L && lastAdjustMs.compareAndSet(prevAdj, now)) {
+                        consecutiveOk.set(0)
+                        val cur = dynamicLimit.get()
+                        if (cur < curCap) {
+                            dynamicLimit.compareAndSet(cur, minOf(curCap, cur + 2))
+                        }
+                    }
+                }
+            }
+
+            fun onSegThrottle() {
+                consecutiveOk.set(0)
                 val now = System.currentTimeMillis()
                 val prevAdj = lastAdjustMs.get()
-                if (now - prevAdj >= 2_500L && lastAdjustMs.compareAndSet(prevAdj, now)) {
-                    consecutiveOk.set(0)
+                if (now - prevAdj >= 1_200L && lastAdjustMs.compareAndSet(prevAdj, now)) {
                     val cur = dynamicLimit.get()
-                    if (cur < curCap) {
-                        dynamicLimit.compareAndSet(cur, minOf(curCap, cur + 2))
+                    if (cur > MIN_ADAPTIVE_CONCURRENCY) {
+                        dynamicLimit.compareAndSet(cur, maxOf(MIN_ADAPTIVE_CONCURRENCY, cur - 2))
                     }
                 }
             }
-        }
 
-        fun onSegThrottle() {
-            consecutiveOk.set(0)
-            val now = System.currentTimeMillis()
-            val prevAdj = lastAdjustMs.get()
-            if (now - prevAdj >= 1_200L && lastAdjustMs.compareAndSet(prevAdj, now)) {
-                val cur = dynamicLimit.get()
-                if (cur > MIN_ADAPTIVE_CONCURRENCY) {
-                    dynamicLimit.compareAndSet(cur, maxOf(MIN_ADAPTIVE_CONCURRENCY, cur - 2))
-                }
-            }
-        }
-
-        if (pendingIndices.isNotEmpty()) {
-            val cursor = AtomicInteger(0)
-            val workerCount = minOf(maxConcurrencyCap, pendingIndices.size)
-            try {
-                coroutineScope {
-                    val scopeJob = coroutineContext[kotlinx.coroutines.Job]
-                    (0 until workerCount).map {
-                        async {
-                            while (!aborted.get()) {
-                                // 动态门控：当前活跃数超过动态上限时短暂让步
+            if (pendingIndices.isNotEmpty()) {
+                val cursor = AtomicInteger(0)
+                val workerCount = minOf(maxConcurrencyCap, pendingIndices.size)
+                try {
+                    coroutineScope {
+                        val scopeJob = coroutineContext[kotlinx.coroutines.Job]
+                        (0 until workerCount).map {
+                            async {
                                 while (!aborted.get()) {
-                                    val curActive = activeWorkers.get()
-                                    if (curActive < dynamicLimit.get()) {
-                                        if (activeWorkers.compareAndSet(curActive, curActive + 1)) break
-                                    } else {
-                                        if (cursor.get() >= pendingIndices.size) return@async true
-                                        delay(40L)
+                                    // 动态门控：当前活跃数超过动态上限时短暂让步
+                                    var acquired = false
+                                    while (!aborted.get()) {
+                                        val curActive = activeWorkers.get()
+                                        if (curActive < dynamicLimit.get()) {
+                                            if (activeWorkers.compareAndSet(curActive, curActive + 1)) {
+                                                acquired = true
+                                                break
+                                            }
+                                        } else {
+                                            if (cursor.get() >= pendingIndices.size) return@async true
+                                            delay(40L)
+                                        }
                                     }
-                                }
-                                if (aborted.get()) return@async false
-
-                                val pos = cursor.getAndIncrement()
-                                if (pos >= pendingIndices.size) {
-                                    activeWorkers.decrementAndGet()
-                                    break
-                                }
-                                val idx = pendingIndices[pos]
-                                try {
-                                    val seg = segs[idx]
-                                    val target = segFile(idx)
-                                    val res = downloadSegToFileRetry(
-                                        seg = seg,
-                                        target = target,
-                                        referer = referer,
-                                        cookie = cookie,
-                                        keyCache = keyCache,
-                                        stripFakeTs = (initBytes == null),
-                                        onChunkBytes = { delta ->
-                                            totalDownloadedBytes.addAndGet(delta)
-                                            sessionBytes.addAndGet(delta)
-                                            emitProgress(false)
-                                        },
-                                        onThrottle = { onSegThrottle() }
-                                    )
-                                    if (!res.ok) {
-                                        firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")
-                                        aborted.set(true)
-                                        scopeJob?.cancelChildren()
+                                    if (aborted.get()) {
+                                        if (acquired) activeWorkers.decrementAndGet()
                                         return@async false
                                     }
-                                    onSegSuccess(res.bytesWritten)
-                                    if (res.strippedDiff > 0 && strippedLogged.compareAndSet(false, true)) {
-                                        onLog("检测到伪装图片头，已自动对齐 TS 包（剥离 ${res.strippedDiff} 字节）")
+
+                                    val pos = cursor.getAndIncrement()
+                                    if (pos >= pendingIndices.size) {
+                                        activeWorkers.decrementAndGet()
+                                        break
                                     }
-                                    val done = doneCount.incrementAndGet()
-                                    emitProgress(done == total)
-                                } finally {
-                                    activeWorkers.decrementAndGet()
+                                    val idx = pendingIndices[pos]
+                                    try {
+                                        val seg = segs[idx]
+                                        val target = segFile(idx)
+                                        val res = downloadSegToFileRetry(
+                                            seg = seg,
+                                            target = target,
+                                            referer = referer,
+                                            cookie = cookie,
+                                            keyCache = keyCache,
+                                            stripFakeTs = (initBytes == null),
+                                            onChunkBytes = { delta ->
+                                                totalDownloadedBytes.addAndGet(delta)
+                                                sessionBytes.addAndGet(delta)
+                                                emitProgress(false)
+                                            },
+                                            onThrottle = { onSegThrottle() }
+                                        )
+                                        if (!res.ok) {
+                                            firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")
+                                            aborted.set(true)
+                                            scopeJob?.cancelChildren()
+                                            return@async false
+                                        }
+                                        onSegSuccess(res.bytesWritten)
+                                        if (res.strippedDiff > 0 && strippedLogged.compareAndSet(false, true)) {
+                                            onLog("检测到伪装图片头，已自动对齐 TS 包（剥离 ${res.strippedDiff} 字节）")
+                                        }
+                                        val done = doneCount.incrementAndGet()
+                                        emitProgress(done == total)
+                                    } finally {
+                                        activeWorkers.decrementAndGet()
+                                    }
+                                }
+                                true
+                            }
+                        }.awaitAll()
+                    }
+                } catch (e: CancellationException) {
+                    if (!aborted.get()) {
+                        // 外部主动暂停/取消：保留已完成的 .seg 和 .seg.tmp 分片，不删缓存目录
+                        throw e
+                    }
+                }
+            }
+
+            val savedNow = doneCount.get()
+            if (aborted.get() || savedNow < total) {
+                val why = firstFailReason.get()?.let { "（$it）" } ?: ""
+                val hasAnyData = hasSavedProgress(outDir, baseName, effectiveKey)
+                if (savedNow == 0 && !hasAnyData) {
+                    runCatching { cacheDir.deleteRecursively() }
+                    lastEffectiveKeyByBase.remove(baseMapKey(outDir, baseName))
+                    onLog("直连 HLS 分片拉取中断$why，切换备用通道…")
+                } else {
+                    onLog(
+                        "直连 HLS 中断$why，已保留 $savedNow/$total 个分片（${humanSize(totalDownloadedBytes.get())}），" +
+                            "网络恢复后点重试将从断点续传"
+                    )
+                }
+                return@withLock null
+            }
+
+            // 全部 100% 分片就绪：优先零中间文件直封 mp4（彻底省掉 GB 级临时 .ts 磁盘读写）
+            val mp4File = File(outDir, "$baseName.mp4")
+            val segFiles = (0 until total).map { segFile(it) }
+            val directMuxRes = runCatching {
+                val ds = SegmentedMediaDataSource(initBytes, segFiles)
+                try {
+                    Mp4Mux.remuxToMp4(ds, mp4File)
+                } finally {
+                    runCatching { ds.close() }
+                }
+            }.getOrElse { t ->
+                Mp4Mux.Result(false, "${t.javaClass.simpleName}: ${t.message ?: ""}")
+            }
+
+            if (directMuxRes.ok && mp4File.isFile && mp4File.length() > 0L) {
+                runCatching { cacheDir.deleteRecursively() }
+                lastEffectiveKeyByBase.remove(baseMapKey(outDir, baseName))
+                onLog("直连 HLS 下完并零中转直封 mp4（${humanSize(mp4File.length())}）")
+                return@withLock mp4File
+            }
+            onLog("直连 HLS 零中转直封 mp4 失败（${directMuxRes.message.ifBlank { "输出为空" }.take(120)}），改走 .ts 合并兜底…")
+            runCatching { mp4File.delete() }
+
+            // 兜底：若系统 MediaExtractor 不认虚拟流（或 JVM 单测环境），走 FileChannel 零拷贝拼 .ts
+            val tsFile = File(outDir, "$baseName.hls_tmp.ts")
+            runCatching { tsFile.delete() }
+
+            try {
+                // 使用 FileChannel.transferTo 零拷贝合并分片，绕过 JVM 堆拷贝，大视频合片提速数倍
+                FileOutputStream(tsFile).use { fos ->
+                    if (initBytes != null && initBytes.isNotEmpty()) {
+                        fos.write(initBytes)
+                    }
+                    val outCh = fos.channel
+                    for (i in 0 until total) {
+                        val f = segFile(i)
+                        if (!f.isFile || f.length() <= 0L) {
+                            throw IllegalStateException("分片 #$i 缺失")
+                        }
+                        FileInputStream(f).use { fis ->
+                            val inCh = fis.channel
+                            val size = inCh.size()
+                            var pos = 0L
+                            var zeroReads = 0
+                            while (pos < size) {
+                                val moved = inCh.transferTo(pos, size - pos, outCh)
+                                if (moved > 0L) {
+                                    pos += moved
+                                    zeroReads = 0
+                                } else {
+                                    zeroReads++
+                                    if (zeroReads >= 3) {
+                                        inCh.position(pos)
+                                        val copyBuf = ByteArray(128 * 1024)
+                                        while (pos < size) {
+                                            val n = fis.read(copyBuf)
+                                            if (n <= 0) break
+                                            fos.write(copyBuf, 0, n)
+                                            pos += n
+                                        }
+                                        if (pos < size) {
+                                            throw IllegalStateException("分片 #$i 合并截断（$pos/$size）")
+                                        }
+                                        break
+                                    }
+                                    Thread.yield()
                                 }
                             }
-                            true
                         }
-                    }.awaitAll()
+                    }
                 }
-            } catch (e: CancellationException) {
-                if (!aborted.get()) {
-                    // 外部主动暂停/取消：保留已完成的 .seg 和 .seg.tmp 分片，不删缓存目录
-                    throw e
-                }
+            } catch (t: Throwable) {
+                runCatching { tsFile.delete() }
+                onLog("直连 HLS 合并分片异常（已保留断点分片）：${t.message ?: t.javaClass.simpleName}")
+                return@withLock null
             }
-        }
 
-        val savedNow = doneCount.get()
-        if (aborted.get() || savedNow < total) {
-            val why = firstFailReason.get()?.let { "（$it）" } ?: ""
-            val hasAnyData = hasSavedProgress(outDir, baseName)
-            if (savedNow == 0 && !hasAnyData) {
-                runCatching { cacheDir.deleteRecursively() }
-                onLog("直连 HLS 分片拉取中断$why，切换备用通道…")
-            } else {
-                onLog(
-                    "直连 HLS 中断$why，已保留 $savedNow/$total 个分片（${humanSize(totalDownloadedBytes.get())}），" +
-                        "网络恢复后点重试将从断点续传"
-                )
+            if (!tsFile.isFile || tsFile.length() == 0L) {
+                runCatching { tsFile.delete() }
+                return@withLock null
             }
-            return@withContext null
-        }
 
-        // 全部 100% 分片就绪：优先零中间文件直封 mp4（彻底省掉 GB 级临时 .ts 磁盘读写）
-        val mp4File = File(outDir, "$baseName.mp4")
-        val segFiles = (0 until total).map { segFile(it) }
-        val directMuxRes = runCatching {
-            val ds = SegmentedMediaDataSource(initBytes, segFiles)
-            try {
-                Mp4Mux.remuxToMp4(ds, mp4File)
-            } finally {
-                runCatching { ds.close() }
-            }
-        }.getOrElse { t ->
-            Mp4Mux.Result(false, "${t.javaClass.simpleName}: ${t.message ?: ""}")
-        }
-
-        if (directMuxRes.ok && mp4File.isFile && mp4File.length() > 0L) {
+            // 合片完成，清理断点分片目录
             runCatching { cacheDir.deleteRecursively() }
-            onLog("直连 HLS 下完并零中转直封 mp4（${humanSize(mp4File.length())}）")
-            return@withContext mp4File
-        }
-        onLog("直连 HLS 零中转直封 mp4 失败（${directMuxRes.message.ifBlank { "输出为空" }.take(120)}），改走 .ts 合并兜底…")
-        runCatching { mp4File.delete() }
+            lastEffectiveKeyByBase.remove(baseMapKey(outDir, baseName))
 
-        // 兜底：若系统 MediaExtractor 不认虚拟流（或 JVM 单测环境），走 FileChannel 零拷贝拼 .ts
-        val tsFile = File(outDir, "$baseName.hls_tmp.ts")
-        runCatching { tsFile.delete() }
-
-        try {
-            // 使用 FileChannel.transferTo 零拷贝合并分片，绕过 JVM 堆拷贝，大视频合片提速数倍
-            FileOutputStream(tsFile).use { fos ->
-                if (initBytes != null && initBytes.isNotEmpty()) {
-                    fos.write(initBytes)
-                }
-                val outCh = fos.channel
-                for (i in 0 until total) {
-                    val f = segFile(i)
-                    if (!f.isFile || f.length() <= 0L) {
-                        throw IllegalStateException("分片 #$i 缺失")
-                    }
-                    FileInputStream(f).use { fis ->
-                        val inCh = fis.channel
-                        val size = inCh.size()
-                        var pos = 0L
-                        while (pos < size) {
-                            val moved = inCh.transferTo(pos, size - pos, outCh)
-                            if (moved <= 0L) break
-                            pos += moved
-                        }
-                    }
-                }
+            val remux = Mp4Mux.remuxToMp4(tsFile, mp4File)
+            if (remux.ok && mp4File.isFile && mp4File.length() > 0L) {
+                runCatching { tsFile.delete() }
+                onLog("直连 HLS 下完并封装成 mp4（${humanSize(mp4File.length())}）")
+                mp4File
+            } else {
+                onLog("直连 HLS 封装 mp4 失败（${remux.message.ifBlank { "输出为空" }.take(120)}），保留原始 .ts 文件")
+                val directTs = File(outDir, "$baseName.ts")
+                if (tsFile.renameTo(directTs)) directTs else tsFile
             }
-        } catch (t: Throwable) {
-            runCatching { tsFile.delete() }
-            onLog("直连 HLS 合并分片异常（已保留断点分片）：${t.message ?: t.javaClass.simpleName}")
-            return@withContext null
-        }
-
-        if (!tsFile.isFile || tsFile.length() == 0L) {
-            runCatching { tsFile.delete() }
-            return@withContext null
-        }
-
-        // 合片完成，清理断点分片目录
-        runCatching { cacheDir.deleteRecursively() }
-
-        val remux = Mp4Mux.remuxToMp4(tsFile, mp4File)
-        return@withContext if (remux.ok && mp4File.isFile && mp4File.length() > 0L) {
-            runCatching { tsFile.delete() }
-            onLog("直连 HLS 下完并封装成 mp4（${humanSize(mp4File.length())}）")
-            mp4File
-        } else {
-            onLog("直连 HLS 封装 mp4 失败（${remux.message.ifBlank { "输出为空" }.take(120)}），保留原始 .ts 文件")
-            val directTs = File(outDir, "$baseName.ts")
-            if (tsFile.renameTo(directTs)) directTs else tsFile
         }
     }
 
@@ -618,7 +757,8 @@ object HlsDownloader {
                 }
                 val body = resp.body ?: return StreamSegResult(ok = false, code = resp.code, error = "空响应体")
 
-                val ioBufs = segIoPool.get()!!
+                val ioBufs = borrowSegIoBuffers()
+                try {
                 val headBuf = ioBufs.headBuf
                 val readBuf = ioBufs.readBuf
                 val writeBuf = ioBufs.writeBuf
@@ -687,31 +827,82 @@ object HlsDownloader {
                                     }
                                 }
 
-                                while (true) {
-                                    val n = rawIn.read(readBuf)
+                                // 先探测前 14 字节：若密文外包了常见图片魔数（PNG/GIF/JPEG/BMP），尝试剥离外层图片头再解密
+                                var firstRead = 0
+                                while (firstRead < 14) {
+                                    val n = rawIn.read(readBuf, firstRead, readBuf.size - firstRead)
                                     if (n <= 0) break
-                                    rawReadBytes += n
-                                    val outLen = cipher.update(readBuf, 0, n, decBuf, 0)
-                                    emitDecrypted(decBuf, outLen)
+                                    firstRead += n
                                 }
-                                if (contentLen > 0L && rawReadBytes < contentLen) {
-                                    truncated = true
-                                } else {
-                                    val finalLen = cipher.doFinal(decBuf, 0)
-                                    emitDecrypted(decBuf, finalLen)
+                                if (firstRead <= 0) {
+                                    return StreamSegResult(ok = false, error = "空分片")
+                                }
+                                rawReadBytes += firstRead
 
-                                    if (!headerFlushed) {
-                                        if (headLen <= 0) return StreamSegResult(ok = false, error = "空分片")
-                                        val skip = if (stripFakeTs) findFakeHeaderOffset(headBuf, headLen) else 0
-                                        strippedDiff = skip
-                                        val cleanLen = headLen - skip
-                                        wPos = writeBuffered(fos, writeBuf, wPos, headBuf, skip, cleanLen)
+                                if (startsWithImageMagic(readBuf, firstRead)) {
+                                    val initCap = if (contentLen in 1L..(16L * 1024 * 1024)) {
+                                        contentLen.toInt()
+                                    } else {
+                                        maxOf(firstRead, 65536)
+                                    }
+                                    val baos = ByteArrayOutputStream(initCap)
+                                    baos.write(readBuf, 0, firstRead)
+                                    while (true) {
+                                        val n = rawIn.read(readBuf)
+                                        if (n <= 0) break
+                                        rawReadBytes += n
+                                        baos.write(readBuf, 0, n)
+                                    }
+                                    if (contentLen > 0L && rawReadBytes < contentLen) {
+                                        truncated = true
+                                    } else {
+                                        val (decrypted, outerStrip) = decryptAes128WithImageHeaderFallback(
+                                            baos.toByteArray(),
+                                            spec,
+                                            iv
+                                        )
+                                        if (decrypted.isEmpty()) return StreamSegResult(ok = false, error = "空分片")
+                                        val innerSkip = if (stripFakeTs) {
+                                            findFakeHeaderOffset(decrypted, decrypted.size)
+                                        } else {
+                                            0
+                                        }
+                                        strippedDiff = outerStrip + innerSkip
+                                        val cleanLen = decrypted.size - innerSkip
+                                        fos.write(decrypted, innerSkip, cleanLen)
                                         written += cleanLen
                                         deltaThisAttempt += cleanLen
                                         onChunkBytes(cleanLen.toLong())
                                     }
-                                    if (wPos > 0) fos.write(writeBuf, 0, wPos)
-                                    if (unflush > 0L) onChunkBytes(unflush)
+                                } else {
+                                    val firstOut = cipher.update(readBuf, 0, firstRead, decBuf, 0)
+                                    emitDecrypted(decBuf, firstOut)
+                                    while (true) {
+                                        val n = rawIn.read(readBuf)
+                                        if (n <= 0) break
+                                        rawReadBytes += n
+                                        val outLen = cipher.update(readBuf, 0, n, decBuf, 0)
+                                        emitDecrypted(decBuf, outLen)
+                                    }
+                                    if (contentLen > 0L && rawReadBytes < contentLen) {
+                                        truncated = true
+                                    } else {
+                                        val finalLen = cipher.doFinal(decBuf, 0)
+                                        emitDecrypted(decBuf, finalLen)
+
+                                        if (!headerFlushed) {
+                                            if (headLen <= 0) return StreamSegResult(ok = false, error = "空分片")
+                                            val skip = if (stripFakeTs) findFakeHeaderOffset(headBuf, headLen) else 0
+                                            strippedDiff = skip
+                                            val cleanLen = headLen - skip
+                                            wPos = writeBuffered(fos, writeBuf, wPos, headBuf, skip, cleanLen)
+                                            written += cleanLen
+                                            deltaThisAttempt += cleanLen
+                                            onChunkBytes(cleanLen.toLong())
+                                        }
+                                        if (wPos > 0) fos.write(writeBuf, 0, wPos)
+                                        if (unflush > 0L) onChunkBytes(unflush)
+                                    }
                                 }
                             }
                         }
@@ -743,7 +934,7 @@ object HlsDownloader {
                         FileOutputStream(tmp, append).use { fos ->
                             var wPos = 0
                             if (!append) {
-                                // 首段先读至多 16KB 做伪 PNG 头对齐（零拷贝切片）
+                                // 首段先读至多 64KB 做伪图片头对齐（零拷贝切片）
                                 var headLen = 0
                                 while (headLen < headBuf.size) {
                                     val n = ins.read(headBuf, headLen, headBuf.size - headLen)
@@ -816,6 +1007,9 @@ object HlsDownloader {
                     strippedDiff = strippedDiff,
                     code = resp.code
                 )
+                } finally {
+                    returnSegIoBuffers(ioBufs)
+                }
             }
         } catch (t: Throwable) {
             // 未加密、未剥离伪头且已写入部分字节时保留 .tmp 供下次 Range 续传；加密分片、剥离过伪头或 0 字节则删除
@@ -868,7 +1062,7 @@ object HlsDownloader {
         if (k.method == "NONE" || k.uri.isNullOrBlank()) return raw
         val spec = keyCache[k.uri] ?: return raw
         val iv = k.ivHex?.takeIf { it.isNotBlank() }?.let { hexToIv(it) } ?: seqToIv(seg.seq)
-        return decryptAes128(raw, spec, iv)
+        return decryptAes128WithImageHeaderFallback(raw, spec, iv).first
     }
 
     private fun fetchTextWithFinalUrl(
@@ -927,6 +1121,7 @@ object HlsDownloader {
         var initUri: String? = null
         var mediaSeq = 0
         var seqOffset = 0
+        var discontinuityGroup = 0
         var expectSeg = false
 
         for (i in lines.indices) {
@@ -934,6 +1129,8 @@ object HlsDownloader {
             if (line.isEmpty()) continue
             if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
                 mediaSeq = line.substringAfter(':').trim().toIntOrNull() ?: 0
+            } else if (line == "#EXT-X-DISCONTINUITY") {
+                discontinuityGroup++
             } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
                 val bw = BANDWIDTH_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                 val height = RESOLUTION_RE.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -953,7 +1150,7 @@ object HlsDownloader {
             } else if (line.startsWith("#EXTINF:")) {
                 expectSeg = true
             } else if (!line.startsWith("#") && expectSeg) {
-                segs.add(Seg(resolve(line, baseUrl), mediaSeq + seqOffset, currentKey))
+                segs.add(Seg(resolve(line, baseUrl), mediaSeq + seqOffset, currentKey, discontinuityGroup))
                 seqOffset++
                 expectSeg = false
             }
@@ -963,12 +1160,16 @@ object HlsDownloader {
 
     /**
      * 部分 CDN 把 MPEG-TS 分片伪装成 `.png`/`.jpg`/`.gif` 并在头部塞入假图片字节。
-     * 若开头已是 0x47 直接原样返回；否则在前 16KB 内扫描连续 188 字节间隔的 0x47 同步头并剥离前置垃圾。
+     * 必须校验偏移 0 / 188 / 376 连续 0x47 同步字节（防止 GIF89a 首字节 'G' == 0x47 误判）；
+     * 否则在前 64KB 内扫描连续 188 字节间隔的 0x47 同步头并剥离前置垃圾。
      */
     internal fun findFakeHeaderOffset(raw: ByteArray, length: Int = raw.size): Int {
         if (length < 188) return 0
-        if (raw[0] == 0x47.toByte()) return 0
-        val limit = minOf(length - 188, 16384)
+        if (raw[0] == 0x47.toByte() &&
+            (length < 189 || raw[188] == 0x47.toByte()) &&
+            (length < 377 || raw[376] == 0x47.toByte())
+        ) return 0
+        val limit = minOf(length - 188, FAKE_HEADER_SCAN_LIMIT)
         for (i in 1 until limit) {
             if (raw[i] == 0x47.toByte() && raw[i + 188] == 0x47.toByte()) {
                 if (i + 376 >= length || raw[i + 376] == 0x47.toByte()) {
@@ -982,6 +1183,165 @@ object HlsDownloader {
     internal fun stripFakeHeaderIfTs(raw: ByteArray): ByteArray {
         val offset = findFakeHeaderOffset(raw, raw.size)
         return if (offset > 0) raw.copyOfRange(offset, raw.size) else raw
+    }
+
+    private fun startsWithImageMagic(buf: ByteArray, len: Int): Boolean {
+        if (len >= 4) {
+            // PNG: 89 50 4E 47
+            if (buf[0] == 0x89.toByte() && buf[1] == 0x50.toByte() &&
+                buf[2] == 0x4E.toByte() && buf[3] == 0x47.toByte()
+            ) return true
+            // GIF: 47 49 46 38 ("GIF8")
+            if (buf[0] == 0x47.toByte() && buf[1] == 0x49.toByte() &&
+                buf[2] == 0x46.toByte() && buf[3] == 0x38.toByte()
+            ) return true
+        }
+        if (len >= 3) {
+            // JPEG: FF D8 FF
+            if (buf[0] == 0xFF.toByte() && buf[1] == 0xD8.toByte() && buf[2] == 0xFF.toByte()) return true
+        }
+        if (len >= 14 && buf[0] == 0x42.toByte() && buf[1] == 0x4D.toByte()) {
+            // BMP: "BM" + 4 字节小端文件大小 + 4 字节保留位（必须全 0），收紧误判率至 < 1e-12
+            if (buf[6] == 0.toByte() && buf[7] == 0.toByte() &&
+                buf[8] == 0.toByte() && buf[9] == 0.toByte()
+            ) {
+                val bmpSize = (buf[2].toInt() and 0xFF) or
+                    ((buf[3].toInt() and 0xFF) shl 8) or
+                    ((buf[4].toInt() and 0xFF) shl 16) or
+                    ((buf[5].toInt() and 0xFF) shl 24)
+                if (bmpSize in 14 until FAKE_HEADER_SCAN_LIMIT) return true
+            }
+        }
+        return false
+    }
+
+    private fun findImageHeaderEndCandidates(raw: ByteArray): List<Int> {
+        val candidates = ArrayList<Int>(4)
+        val scanLimit = minOf(raw.size, FAKE_HEADER_SCAN_LIMIT)
+
+        // 1. PNG: 查找 IEND (49 45 4E 44) + 4 字节 CRC
+        if (scanLimit >= 12 &&
+            raw[0] == 0x89.toByte() && raw[1] == 0x50.toByte() &&
+            raw[2] == 0x4E.toByte() && raw[3] == 0x47.toByte()
+        ) {
+            for (i in 8..scanLimit - 8) {
+                if (raw[i] == 0x49.toByte() && raw[i + 1] == 0x45.toByte() &&
+                    raw[i + 2] == 0x4E.toByte() && raw[i + 3] == 0x44.toByte()
+                ) {
+                    val end = i + 8
+                    if (end < raw.size) candidates.add(end)
+                    break
+                }
+            }
+        }
+
+        // 2. JPEG: 查找 EOI (FF D9)
+        if (scanLimit >= 4 &&
+            raw[0] == 0xFF.toByte() && raw[1] == 0xD8.toByte() && raw[2] == 0xFF.toByte()
+        ) {
+            for (i in 3..scanLimit - 2) {
+                if (raw[i] == 0xFF.toByte() && raw[i + 1] == 0xD9.toByte()) {
+                    val end = i + 2
+                    if (end < raw.size) candidates.add(end)
+                }
+            }
+        }
+
+        // 3. BMP: 头部 2..5 字节为小端文件长度，且 6..9 保留字节必须全 0
+        if (scanLimit >= 14 && raw[0] == 0x42.toByte() && raw[1] == 0x4D.toByte() &&
+            raw[6] == 0.toByte() && raw[7] == 0.toByte() &&
+            raw[8] == 0.toByte() && raw[9] == 0.toByte()
+        ) {
+            val bmpSize = (raw[2].toInt() and 0xFF) or
+                ((raw[3].toInt() and 0xFF) shl 8) or
+                ((raw[4].toInt() and 0xFF) shl 16) or
+                ((raw[5].toInt() and 0xFF) shl 24)
+            if (bmpSize in 14 until scanLimit && bmpSize < raw.size) {
+                candidates.add(bmpSize)
+            }
+        }
+
+        // 4. GIF: 查找尾部终止符 0x3B（结合 16 字节对齐校验）
+        if (scanLimit >= 14 &&
+            raw[0] == 0x47.toByte() && raw[1] == 0x49.toByte() &&
+            raw[2] == 0x46.toByte() && raw[3] == 0x38.toByte()
+        ) {
+            for (i in 13 until scanLimit) {
+                if (raw[i] == 0x3B.toByte()) {
+                    val end = i + 1
+                    if (end < raw.size && (raw.size - end) % 16 == 0) {
+                        candidates.add(end)
+                    }
+                }
+            }
+        }
+
+        return candidates.distinct()
+    }
+
+    private fun looksLikeDecryptedMedia(data: ByteArray): Boolean {
+        if (data.isEmpty()) return false
+        // MPEG-TS：开头 0x47 且长度 >= 189 时 [188] == 0x47，或前 16KB 内存在伪图片头 + 连续 TS 同步字节
+        if (data[0] == 0x47.toByte() && (data.size < 189 || data[188] == 0x47.toByte())) {
+            return true
+        }
+        val scanLen = minOf(data.size, 16 * 1024)
+        if (scanLen >= 188 && findFakeHeaderOffset(data, scanLen) > 0) {
+            return true
+        }
+        // fMP4：偏移 4..7 为常见 ISO-BMFF box 类型（ftyp/styp/moof/mdat/free/sidx）
+        if (data.size >= 8) {
+            val b4 = data[4].toInt() and 0xFF
+            val b5 = data[5].toInt() and 0xFF
+            val b6 = data[6].toInt() and 0xFF
+            val b7 = data[7].toInt() and 0xFF
+            val box = (b4 shl 24) or (b5 shl 16) or (b6 shl 8) or b7
+            if (box == 0x66747970 || // ftyp
+                box == 0x73747970 || // styp
+                box == 0x6D6F6F66 || // moof
+                box == 0x6D646174 || // mdat
+                box == 0x66726565 || // free
+                box == 0x73696478    // sidx
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * 对外包伪装图片头的 AES-128 密文尝试剥离图片头（PNG IEND+4 / JPEG EOI / BMP / GIF）：
+     * 若原密文满足 16 字节对齐，优先直接解密并校验明文特征（零误伤合法加密分片）；
+     * 否则再遍历图片头结束偏移，仅当解密成功且明文满足 TS/fMP4 特征时才采信；最终回退原密文解密。
+     */
+    internal fun decryptAes128WithImageHeaderFallback(
+        raw: ByteArray,
+        spec: SecretKeySpec,
+        iv: ByteArray
+    ): Pair<ByteArray, Int> {
+        if (raw.isNotEmpty() && raw.size % 16 == 0) {
+            val plain = runCatching { decryptAes128(raw, spec, iv) }.getOrNull()
+            if (plain != null && looksLikeDecryptedMedia(plain)) {
+                return plain to 0
+            }
+        }
+        if (startsWithImageMagic(raw, raw.size)) {
+            val candidates = findImageHeaderEndCandidates(raw)
+            for (off in candidates) {
+                val rem = raw.size - off
+                if (rem > 0 && rem % 16 == 0) {
+                    val decrypted = runCatching {
+                        val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                        c.init(Cipher.DECRYPT_MODE, spec, IvParameterSpec(iv))
+                        c.doFinal(raw, off, rem)
+                    }.getOrNull()
+                    if (decrypted != null && decrypted.isNotEmpty() && looksLikeDecryptedMedia(decrypted)) {
+                        return decrypted to off
+                    }
+                }
+            }
+        }
+        return decryptAes128(raw, spec, iv) to 0
     }
 
     internal fun extractJsonM3u8(raw: String): String? {

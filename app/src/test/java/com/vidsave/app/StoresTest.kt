@@ -140,11 +140,21 @@ class StoresTest {
         File(dir, "a.part").writeBytes(ByteArray(10))
         File(dir, "b.ytdl").writeBytes(ByteArray(10))
         File(dir, "c.temp").writeBytes(ByteArray(10))
-        File(dir, "d.empty").writeBytes(ByteArray(0))
+        File(dir, "d.empty").apply {
+            writeBytes(ByteArray(0))
+            setLastModified(System.currentTimeMillis() - 6 * 60_000L)
+        }
         File(dir, "e.f137.mp4").writeBytes(ByteArray(10))
+        File(dir, "f.hls_tmp.ts").writeBytes(ByteArray(10))
+        val freshEmpty = File(dir, "fresh.empty").apply {
+            writeBytes(ByteArray(0))
+        }
+        val keptById = File(dir, "active123.part").apply {
+            writeBytes(ByteArray(10))
+        }
         val keep = writeFakeMp4(dir, "keep.mp4")
 
-        VaultStore.cleanPartials(context)
+        VaultStore.cleanPartials(context, keepIds = setOf("active123"))
 
         val names = dir.listFiles()!!.map { it.name }.toSet()
         assertFalse(names.contains("a.part"))
@@ -152,6 +162,9 @@ class StoresTest {
         assertFalse(names.contains("c.temp"))
         assertFalse(names.contains("d.empty"))
         assertFalse(names.contains("e.f137.mp4"))
+        assertFalse(names.contains("f.hls_tmp.ts"))
+        assertTrue("5 分钟内刚创建的 0 字节文件应保留", freshEmpty.exists())
+        assertTrue("keepIds 保护的活跃任务碎片应保留", keptById.exists())
         assertTrue("正常文件不能被误删", keep.exists())
     }
 

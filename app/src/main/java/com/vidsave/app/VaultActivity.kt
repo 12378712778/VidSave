@@ -44,6 +44,8 @@ import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VaultAuth
 import com.vidsave.app.util.VaultCrypto
 import com.vidsave.app.util.VaultStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -57,6 +59,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 私密空间。文件存放在应用专属目录，其他应用（含文件管理器、相册）都看不到。
@@ -84,6 +87,7 @@ class VaultActivity : AppCompatActivity() {
     private var showThumbnails = false
     private var starOnly = false
     private var selectMode = false
+    private var pickForSubNovaMode: Boolean = false
     private val selectedIds = LinkedHashSet<String>()
     private var lastHlsCacheBytes = 0L
 
@@ -93,10 +97,19 @@ class VaultActivity : AppCompatActivity() {
     private var subNovaJob: Job? = null
     private var hasPlayedCascade = false
 
-    private val thumbCache = object : LruCache<String, Bitmap>(96) {
-        override fun sizeOf(key: String, value: Bitmap): Int = 1
+    companion object {
+        private const val PAYLOAD_MODE = "mode"
+        private const val THUMB_MAX_EDGE = 320
+        private val SKIP_IMPORT_EXTS = setOf("part", "temp", "ytdl")
     }
-    private val thumbDecodeSem = Semaphore(3)
+
+    private val thumbCache = object : LruCache<String, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+    private val thumbDecodeSem = Semaphore(2)
+    private val failedThumbIds = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightThumbs = ConcurrentHashMap<String, Deferred<Bitmap?>>()
 
     private val pickVideos = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -111,7 +124,7 @@ class VaultActivity : AppCompatActivity() {
         EdgeToEdgeHelper.applySystemBarPadding(b.root)
 
         applyPrivacyMask()
-        sortMode = Prefs.SORT_TIME
+        sortMode = Prefs.vaultSortMode(this)
         showThumbnails = Prefs.vaultShowThumbnails(this)
 
         adapter = Adapter()
@@ -123,18 +136,23 @@ class VaultActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (selectMode) {
-                    setSelectMode(false)
-                } else {
-                    finish()
+                when {
+                    pickForSubNovaMode -> exitPickForSubNovaMode()
+                    selectMode -> setSelectMode(false)
+                    else -> finish()
                 }
             }
         })
 
         b.tvLockBack.setOnClickListener { finish() }
         b.tvBack.setOnClickListener {
-            if (selectMode) setSelectMode(false) else finish()
+            when {
+                pickForSubNovaMode -> exitPickForSubNovaMode()
+                selectMode -> setSelectMode(false)
+                else -> finish()
+            }
         }
+        b.tvSubNovaPickCancel.setOnClickListener { exitPickForSubNovaMode() }
         b.btnUnlock.setOnClickListener { onPrimary() }
         b.btnFingerprint.setOnClickListener { askFingerprint() }
         b.tvForgot.setOnClickListener { confirmWipe() }
@@ -222,6 +240,9 @@ class VaultActivity : AppCompatActivity() {
         filterJob?.cancel()
         durationProbeJob?.cancel()
         subNovaJob?.cancel()
+        inFlightThumbs.values.forEach { it.cancel() }
+        inFlightThumbs.clear()
+        failedThumbIds.clear()
         thumbCache.evictAll()
         super.onDestroy()
     }
@@ -268,28 +289,44 @@ class VaultActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun isVideoItem(item: VaultStore.Item): Boolean =
+        item.mime.startsWith("video/", ignoreCase = true) ||
+            MediaExport.isVideo(File("x.${item.ext}"))
+
+    private fun enterPickForSubNovaMode() {
+        if (selectMode) setSelectMode(false)
+        if (pickForSubNovaMode) return
+        pickForSubNovaMode = true
+        b.subNovaPickBar.visibility = View.VISIBLE
+        b.tvBack.text = "✕ 取消"
+        val count = adapter.itemCount
+        if (count > 0) adapter.notifyItemRangeChanged(0, count, PAYLOAD_MODE)
+    }
+
+    private fun exitPickForSubNovaMode() {
+        if (!pickForSubNovaMode) return
+        pickForSubNovaMode = false
+        b.subNovaPickBar.visibility = View.GONE
+        b.tvBack.text = if (selectMode) "✕ 取消" else "← 返回"
+        val count = adapter.itemCount
+        if (count > 0) adapter.notifyItemRangeChanged(0, count, PAYLOAD_MODE)
+    }
+
+    private fun onSubNovaPickClick(item: VaultStore.Item) {
+        if (!isVideoItem(item)) {
+            toast("仅支持视频导字幕")
+            return
+        }
+        exitPickForSubNovaMode()
+        sendItemToSubNova(item)
+    }
+
     private fun showSendToSubNovaPicker() {
-        if (decoyMode || allItems.isEmpty()) {
+        if (decoyMode || allItems.none { isVideoItem(it) }) {
             toast("当前没有可导字幕的视频")
             return
         }
-        val list = displayedItems.ifEmpty { allItems }.filter {
-            it.mime.startsWith("video/", ignoreCase = true) ||
-                MediaExport.isVideo(File("x.${it.ext}"))
-        }
-        if (list.isEmpty()) {
-            toast("当前没有可导字幕的视频")
-            return
-        }
-        val labels = list.map { it.name }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("选择要导字幕的视频")
-            .setItems(labels) { _, which ->
-                val target = list.getOrNull(which) ?: return@setItems
-                sendItemToSubNova(target)
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        enterPickForSubNovaMode()
     }
 
     /** 切换列表缩略图显示开关并局部刷新可见条目 */
@@ -318,6 +355,7 @@ class VaultActivity : AppCompatActivity() {
                                 val ext = displayName.substringAfterLast('.', "mp4")
                                     .lowercase(Locale.ROOT)
                                     .ifBlank { "mp4" }
+                                if (ext in SKIP_IMPORT_EXTS) return@withPermit null
                                 val id = VaultStore.newId()
                                 val tmp = File(vaultDir, ".import_$id.$ext.tmp")
                                 val dst = File(vaultDir, "$id.$ext")
@@ -387,6 +425,7 @@ class VaultActivity : AppCompatActivity() {
     private fun showLockScreen() {
         unlocked = false
         decoyMode = false
+        if (pickForSubNovaMode) exitPickForSubNovaMode()
         if (selectMode) setSelectMode(false)
         b.contentView.visibility = View.GONE
         b.lockView.visibility = View.VISIBLE
@@ -449,7 +488,11 @@ class VaultActivity : AppCompatActivity() {
 
         if (biometricOk && !autoPrompted) {
             autoPrompted = true
-            b.lockView.postDelayed({ askFingerprint() }, 450)
+            b.lockView.postDelayed({
+                if (!unlocked && !isFinishing && !isDestroyed) {
+                    askFingerprint()
+                }
+            }, 450)
         }
     }
 
@@ -590,6 +633,7 @@ class VaultActivity : AppCompatActivity() {
         unlocked = false
         decoyMode = false
         autoPrompted = false
+        if (pickForSubNovaMode) exitPickForSubNovaMode()
         if (selectMode) setSelectMode(false)
         lifecycleScope.launch(Dispatchers.IO) {
             VaultStore.cleanTmp(this@VaultActivity)
@@ -800,6 +844,7 @@ class VaultActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 多选批量操作
 
     private fun setSelectMode(enabled: Boolean, initialId: String? = null) {
+        if (enabled && pickForSubNovaMode) exitPickForSubNovaMode()
         selectMode = enabled
         selectedIds.clear()
         if (enabled && initialId != null) {
@@ -809,7 +854,7 @@ class VaultActivity : AppCompatActivity() {
         b.batchBar.visibility = if (enabled) View.VISIBLE else View.GONE
         updateBatchBar()
         val count = adapter.itemCount
-        if (count > 0) adapter.notifyItemRangeChanged(0, count)
+        if (count > 0) adapter.notifyItemRangeChanged(0, count, PAYLOAD_MODE)
     }
 
     private fun toggleItemSelection(id: String) {
@@ -830,7 +875,7 @@ class VaultActivity : AppCompatActivity() {
         }
         updateBatchBar()
         val count = adapter.itemCount
-        if (count > 0) adapter.notifyItemRangeChanged(0, count)
+        if (count > 0) adapter.notifyItemRangeChanged(0, count, PAYLOAD_MODE)
     }
 
     private fun updateBatchBar() {
@@ -878,13 +923,22 @@ class VaultActivity : AppCompatActivity() {
             }
             if (!unlocked || decoyMode) return@launch
             if (directPath != null) {
-                val ok = MediaExport.sendToSubNovaOrShare(
-                    this@VaultActivity,
-                    File(directPath),
-                    target.name,
-                    target.mime
-                )
-                if (!ok) toast("无法发送该视频")
+                when (
+                    MediaExport.sendToSubNova(
+                        this@VaultActivity,
+                        File(directPath),
+                        target.name,
+                        target.mime
+                    )
+                ) {
+                    MediaExport.SubNovaSendResult.OK -> Unit
+                    MediaExport.SubNovaSendResult.SUBNOVA_UNAVAILABLE -> toast("请先安装或升级到 SubNova v8.6")
+                    MediaExport.SubNovaSendResult.FAILED -> toast("无法发送该视频")
+                }
+                return@launch
+            }
+            if (!MediaExport.isSubNovaInstalled(this@VaultActivity)) {
+                toast("请先安装或升级到 SubNova v8.6")
                 return@launch
             }
             toast("正在准备视频…")
@@ -898,15 +952,18 @@ class VaultActivity : AppCompatActivity() {
                 return@launch
             }
             runCatching { tmpFile.setLastModified(System.currentTimeMillis()) }
-            val ok = MediaExport.sendToSubNovaOrShare(
+            val res = MediaExport.sendToSubNova(
                 this@VaultActivity,
                 tmpFile,
                 target.name,
                 target.mime
             )
-            if (!ok) {
+            if (res != MediaExport.SubNovaSendResult.OK) {
                 runCatching { tmpFile.delete() }
-                toast("无法发送该视频")
+                toast(
+                    if (res == MediaExport.SubNovaSendResult.SUBNOVA_UNAVAILABLE) "请先安装或升级到 SubNova v8.6"
+                    else "无法发送该视频"
+                )
             }
         }
     }
@@ -1003,15 +1060,61 @@ class VaultActivity : AppCompatActivity() {
             .show()
     }
 
-    /** 优先命中磁盘缩略图缓存，未命中时解码首帧并异步落盘 */
-    private fun decodeThumbnail(item: VaultStore.Item): Bitmap? {
+    /**
+     * 缩略图加载：
+     * 1. 磁盘 JPEG 缓存直读（无信号量阻塞）；
+     * 2. 负缓存跳过已失败条目，并发去重避免重复解码与 .jpg.tmp 写冲突；
+     * 3. MMR 硬件解码受 thumbDecodeSem(2) 节流，API 24-26 立即缩放到 320px 并回收原图；
+     * 4. JPEG 压缩落盘移至异步，不阻塞当前帧渲染。
+     */
+    private suspend fun loadThumbnail(item: VaultStore.Item): Bitmap? {
+        if (item.id in failedThumbIds) return null
+        thumbCache.get(item.id)?.let { return it }
+
         val diskCache = VaultStore.thumbFile(this, item.id)
-        if (diskCache.isFile && diskCache.length() > 0L) {
-            runCatching { BitmapFactory.decodeFile(diskCache.absolutePath) }.getOrNull()?.let {
-                return it
-            }
+        val fromDisk = withContext(Dispatchers.IO) { decodeDiskThumbnail(diskCache) }
+        if (fromDisk != null) {
+            thumbCache.put(item.id, fromDisk)
+            return fromDisk
         }
-        val path = VaultStore.playablePath(this, item) ?: return null
+
+        val deferred = synchronized(inFlightThumbs) {
+            inFlightThumbs[item.id] ?: lifecycleScope.async(Dispatchers.IO) {
+                try {
+                    thumbDecodeSem.withPermit {
+                        decodeThumbnailFromVideo(item, diskCache)
+                    }
+                } finally {
+                    inFlightThumbs.remove(item.id)
+                }
+            }.also { inFlightThumbs[item.id] = it }
+        }
+
+        val bmp = try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (bmp != null) {
+            thumbCache.put(item.id, bmp)
+        }
+        return bmp
+    }
+
+    private fun decodeDiskThumbnail(diskCache: File): Bitmap? {
+        if (!diskCache.isFile || diskCache.length() <= 0L) return null
+        return runCatching { BitmapFactory.decodeFile(diskCache.absolutePath) }.getOrNull()
+    }
+
+    private fun decodeThumbnailFromVideo(item: VaultStore.Item, diskCache: File): Bitmap? {
+        decodeDiskThumbnail(diskCache)?.let { return it }
+        val path = VaultStore.playablePath(this, item)
+        if (path == null) {
+            failedThumbIds.add(item.id)
+            return null
+        }
         var mmr: MediaMetadataRetriever? = null
         val bmp = try {
             mmr = MediaMetadataRetriever()
@@ -1020,22 +1123,48 @@ class VaultActivity : AppCompatActivity() {
                 mmr.getScaledFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 180, 114)
             } else {
                 mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?.let { scaleDownAndRecycle(it, THUMB_MAX_EDGE) }
             }
         } catch (_: Throwable) {
             null
         } finally {
             runCatching { mmr?.release() }
         }
-        if (bmp != null) {
+        if (bmp == null) {
+            failedThumbIds.add(item.id)
+            return null
+        }
+        // 异步压缩落盘，不阻塞缩略图首帧返回
+        lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
-                val tmp = File(diskCache.parentFile, "${item.id}.jpg.tmp")
-                FileOutputStream(tmp).use { out ->
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                if (bmp.isRecycled) return@runCatching
+                val tmp = File(diskCache.parentFile, "${item.id}_${System.nanoTime()}.jpg.tmp")
+                try {
+                    FileOutputStream(tmp).use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                    }
+                    if (!tmp.renameTo(diskCache)) runCatching { tmp.delete() }
+                } finally {
+                    if (tmp.exists()) runCatching { tmp.delete() }
                 }
-                if (!tmp.renameTo(diskCache)) runCatching { tmp.delete() }
             }
         }
         return bmp
+    }
+
+    private fun scaleDownAndRecycle(src: Bitmap, maxEdge: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        val longest = maxOf(w, h)
+        if (longest <= maxEdge || w <= 0 || h <= 0) return src
+        val ratio = maxEdge.toFloat() / longest.toFloat()
+        val dstW = (w * ratio).toInt().coerceAtLeast(1)
+        val dstH = (h * ratio).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(src, dstW, dstH, true)
+        if (scaled !== src) {
+            src.recycle()
+        }
+        return scaled
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
@@ -1057,6 +1186,12 @@ class VaultActivity : AppCompatActivity() {
         inner class Holder(val v: ItemVaultBinding) : RecyclerView.ViewHolder(v.root) {
             var thumbJob: Job? = null
 
+            fun bindMode(item: VaultStore.Item) {
+                v.cbSelect.visibility = if (selectMode) View.VISIBLE else View.GONE
+                v.cbSelect.isChecked = item.id in selectedIds
+                v.btnPlay.visibility = if (selectMode || pickForSubNovaMode) View.GONE else View.VISIBLE
+            }
+
             fun bind(item: VaultStore.Item) {
                 thumbJob?.cancel()
                 thumbJob = null
@@ -1068,9 +1203,7 @@ class VaultActivity : AppCompatActivity() {
                     "${item.sizeText()} · ${item.timeText()}"
                 }
 
-                v.cbSelect.visibility = if (selectMode) View.VISIBLE else View.GONE
-                v.cbSelect.isChecked = item.id in selectedIds
-                v.btnPlay.visibility = if (selectMode) View.GONE else View.VISIBLE
+                bindMode(item)
 
                 if (showThumbnails) {
                     v.tvIcon.visibility = View.GONE
@@ -1079,17 +1212,14 @@ class VaultActivity : AppCompatActivity() {
                     val cached = thumbCache.get(item.id)
                     if (cached != null) {
                         v.ivThumb.setImageBitmap(cached)
+                    } else if (item.id in failedThumbIds) {
+                        v.ivThumb.setImageDrawable(null)
                     } else {
                         v.ivThumb.setImageDrawable(null)
                         thumbJob = lifecycleScope.launch {
-                            val bmp = withContext(Dispatchers.IO) {
-                                thumbDecodeSem.withPermit { decodeThumbnail(item) }
-                            }
-                            if (bmp != null) {
-                                thumbCache.put(item.id, bmp)
-                                if (v.ivThumb.tag == item.id && showThumbnails) {
-                                    v.ivThumb.setImageBitmap(bmp)
-                                }
+                            val bmp = loadThumbnail(item)
+                            if (bmp != null && v.ivThumb.tag == item.id && showThumbnails) {
+                                v.ivThumb.setImageBitmap(bmp)
                             }
                         }
                     }
@@ -1099,9 +1229,17 @@ class VaultActivity : AppCompatActivity() {
                     v.tvIcon.visibility = View.VISIBLE
                 }
 
-                v.btnPlay.setOnClickListener { play(item, v.root) }
+                v.btnPlay.setOnClickListener {
+                    if (pickForSubNovaMode) {
+                        onSubNovaPickClick(item)
+                    } else {
+                        play(item, v.root)
+                    }
+                }
                 v.root.setOnClickListener {
-                    if (selectMode) {
+                    if (pickForSubNovaMode) {
+                        onSubNovaPickClick(item)
+                    } else if (selectMode) {
                         toggleItemSelection(item.id)
                         v.cbSelect.isChecked = item.id in selectedIds
                     } else {
@@ -1109,6 +1247,7 @@ class VaultActivity : AppCompatActivity() {
                     }
                 }
                 v.root.setOnLongClickListener {
+                    if (pickForSubNovaMode) return@setOnLongClickListener true
                     it.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                     if (selectMode) {
                         toggleItemSelection(item.id)
@@ -1132,6 +1271,14 @@ class VaultActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: Holder, position: Int) =
             holder.bind(data[position])
+
+        override fun onBindViewHolder(holder: Holder, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isNotEmpty() && payloads.all { it == PAYLOAD_MODE }) {
+                holder.bindMode(data[position])
+                return
+            }
+            super.onBindViewHolder(holder, position, payloads)
+        }
 
         override fun onViewRecycled(holder: Holder) {
             holder.thumbJob?.cancel()

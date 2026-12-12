@@ -1,4 +1,5 @@
-# VidSave R8 优化配置：开启死代码消除、方法内联与资源压缩，同时保留类名与 8 条 DEX 核验探针
+# VidSave 4.4.6 R8 优化配置：开启死代码消除、方法内联与资源压缩，保留类名与 10 条 DEX 核验探针
+# Media3 AAR 自带 consumer ProGuard 规则，不再全包 -keep 以允许 R8 裁剪未用代码
 -dontobfuscate
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
@@ -16,8 +17,7 @@
 -keep class com.vidsave.app.util.PagePuller { *; }
 -keep class com.vidsave.app.util.PagePuller$Bridge { *; }
 
-# Media3 / OkHttp / Coroutines 反射安全保护
--keep class androidx.media3.** { *; }
+# Media3（依赖内置 consumer rules） / OkHttp / Coroutines 告警抑制
 -dontwarn androidx.media3.**
 -dontwarn okhttp3.**
 -dontwarn okio.**

@@ -27,14 +27,18 @@ object LinkParser {
     private val URL_RE =
         Regex("""https?://[^\s"'<>`，。！？、（）【】「」《》“”‘’；：]+""", RegexOption.IGNORE_CASE)
 
-    private val NON_VIDEO_EXTS = setOf(
+    private val NON_VIDEO_EXTS = hashSetOf(
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif",
         ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
         ".zip", ".rar", ".7z", ".tar", ".gz", ".apk", ".ipa", ".exe", ".dmg",
         ".txt", ".md", ".json", ".xml", ".css", ".js", ".woff", ".woff2"
     )
 
-    private val BLACKLIST_HOSTS = setOf(
+    private val DIRECT_MEDIA_EXTS = hashSetOf(
+        ".mp4", ".webm", ".mov", ".mkv", ".m3u8", ".mpd", ".m4v", ".flv"
+    )
+
+    private val BLACKLIST_HOSTS = hashSetOf(
         // 电商购物
         "taobao.com", "tmall.com", "jd.com", "pinduoduo.com", "yangkeduo.com",
         "meituan.com", "dianping.com", "1688.com", "amazon.com", "amazon.cn",
@@ -49,7 +53,7 @@ object LinkParser {
     )
 
     /** 多形态大站：禁止写入 L2 域名级白名单，防止首页/搜索页日后被误判为视频 */
-    private val MULTI_PURPOSE_HOSTS = setOf(
+    private val MULTI_PURPOSE_HOSTS = hashSetOf(
         "x.com", "twitter.com", "vxtwitter.com", "fxtwitter.com", "fixupx.com",
         "t.co", "t.me", "telegram.me",
         "youtube.com", "youtu.be", "bilibili.com", "b23.tv",
@@ -60,13 +64,13 @@ object LinkParser {
         "facebook.com", "zhihu.com", "vimeo.com", "twitch.tv"
     )
 
-    private val SHORT_VIDEO_HOSTS = setOf(
+    private val SHORT_VIDEO_HOSTS = hashSetOf(
         "youtu.be", "b23.tv", "v.douyin.com", "iesdouyin.com",
         "vm.tiktok.com", "vt.tiktok.com", "xhslink.com", "t.co",
         "v.kuaishou.com", "v.redd.it"
     )
 
-    private val DEDICATED_VIDEO_HOSTS = setOf(
+    private val DEDICATED_VIDEO_HOSTS = hashSetOf(
         "rumble.com", "dailymotion.com", "nicovideo.jp", "acfun.cn"
     )
 
@@ -83,14 +87,13 @@ object LinkParser {
         """/(?:watch|play|player|e|movie|clip|media|stream)(?:/|$|\.)""",
         RegexOption.IGNORE_CASE
     )
-    private val LIKELY_HOST_TOKENS = listOf("vod", "tube", "video", "stream", "flix", "clip")
+    private val LIKELY_HOST_TOKENS = arrayOf("vod", "tube", "video", "stream", "flix", "clip")
     private val LIKELY_QUERY_RE = Regex("""(?:^|&)(?:vid|video_id|v|play)=[^&]+""", RegexOption.IGNORE_CASE)
-    private val VIDEO_CONTEXT_CUES = listOf(
+    private val VIDEO_CONTEXT_CUES = arrayOf(
         "视频", "播放", "高清", "合集", "下载", "分享", "观看", "原画",
         "video", "watch", "clip", "mp4", "m3u8", "reel"
     )
-    private val TRACKING_PARAM_PREFIXES = listOf("utm_")
-    private val GLOBAL_TRACKING_PARAM_KEYS = setOf("spm", "fbclid", "igshid", "si", "feature")
+    private val GLOBAL_TRACKING_PARAM_KEYS = hashSetOf("spm", "fbclid", "igshid", "si", "feature")
 
     /** 从一段文本（比如分享出来的整段话）里抠出第一个链接 */
     fun firstUrl(text: String?): String? {
@@ -104,7 +107,7 @@ object LinkParser {
         if (t.startsWith("//") && t.length > 3) {
             return normalize(t.substringBefore(' ').substringBefore('\n'))
         }
-        if (t.contains(".") && !t.contains(" ")) return normalize(t)
+        if (looksLikeBareDomain(t)) return "https://$t"
         return null
     }
 
@@ -116,7 +119,7 @@ object LinkParser {
         for (m in URL_RE.findAll(text)) {
             val cleaned = normalize(trimUrlTail(m.value))
             if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
-                if (seenKeys.add(dedupKey(cleaned))) out += cleaned
+                if (seenKeys.add(dedupKeyNormalized(cleaned))) out += cleaned
             }
         }
         if (out.isEmpty()) {
@@ -139,7 +142,7 @@ object LinkParser {
         val likely = ArrayList<String>()
         var ignored = 0
         for (u in urls) {
-            when (classify(u, trustedHosts, mutedHosts)) {
+            when (classifyNormalized(u, trustedHosts, mutedHosts)) {
                 VideoConfidence.HIGH -> high += u
                 VideoConfidence.LIKELY -> likely += u
                 VideoConfidence.IGNORE -> ignored++
@@ -163,33 +166,43 @@ object LinkParser {
         url: String,
         trustedHosts: Set<String> = emptySet(),
         mutedHosts: Set<String> = emptySet()
+    ): VideoConfidence = classifyNormalized(normalize(url), trustedHosts, mutedHosts)
+
+    private fun classifyNormalized(
+        u: String,
+        trustedHosts: Set<String>,
+        mutedHosts: Set<String>
     ): VideoConfidence {
-        val u = normalize(url)
         if (!u.startsWith("http://") && !u.startsWith("https://")) return VideoConfidence.IGNORE
-        val uri = runCatching { URI(u) }.getOrNull() ?: return VideoConfidence.IGNORE
+        val uri = parseUri(u) ?: return VideoConfidence.IGNORE
         val rawHost = (uri.host ?: "").lowercase(Locale.ROOT)
         if (rawHost.isBlank() || isLocalHost(rawHost)) return VideoConfidence.IGNORE
 
         val baseHost = stripHostPrefix(rawHost)
         val path = (uri.rawPath ?: "").lowercase(Locale.ROOT)
         val query = (uri.rawQuery ?: "").lowercase(Locale.ROOT)
+        val ext = pathExt(path)
 
-        // L1：负向一票否决
-        if (NON_VIDEO_EXTS.any { path.endsWith(it) }) return VideoConfidence.IGNORE
+        // L1：负向一票否决（O(1) HashSet 查找替代线性后缀/域名扫描）
+        if (ext != null && ext in NON_VIDEO_EXTS) return VideoConfidence.IGNORE
         if ((path.isEmpty() || path == "/") && query.isEmpty()) return VideoConfidence.IGNORE
-        if (isBlacklistedHost(rawHost) || isBlacklistedHost(baseHost)) return VideoConfidence.IGNORE
+        if (matchesHostSet(rawHost, BLACKLIST_HOSTS)) return VideoConfidence.IGNORE
         if (baseHost == "zhihu.com" && (path.startsWith("/p/") || path.startsWith("/question/"))) {
             return VideoConfidence.IGNORE
         }
-        if (baseHost in mutedHosts || rawHost in mutedHosts) return VideoConfidence.IGNORE
+        if (mutedHosts.isNotEmpty() && (baseHost in mutedHosts || rawHost in mutedHosts)) {
+            return VideoConfidence.IGNORE
+        }
 
         // L2：本地历史自学习（成功下载过的小众站直接高置信秒弹）
-        if (!isMultiPurposeHost(rawHost) && !isMultiPurposeHost(baseHost)) {
+        if (trustedHosts.isNotEmpty() && !matchesHostSet(baseHost, MULTI_PURPOSE_HOSTS)) {
             if (baseHost in trustedHosts || rawHost in trustedHosts) return VideoConfidence.HIGH
         }
 
-        // L3：强正向规则（媒体直链 / 短链白名单 / 大站精准视频路径）
-        if (isDirectMedia(u) || isTwitterVideoHost(u)) return VideoConfidence.HIGH
+        // L3：强正向规则（复用本次已解析的 ext / rawHost，零重复 normalize 与 URI 构造）
+        if ((ext != null && ext in DIRECT_MEDIA_EXTS) || isTwitterVideoHostName(rawHost)) {
+            return VideoConfidence.HIGH
+        }
         if ((rawHost in SHORT_VIDEO_HOSTS || baseHost in SHORT_VIDEO_HOSTS) && path.length > 1) {
             return VideoConfidence.HIGH
         }
@@ -253,7 +266,7 @@ object LinkParser {
                 return if (path.contains("/comments/")) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
         }
-        if (DEDICATED_VIDEO_HOSTS.any { baseHost == it || baseHost.endsWith(".$it") }) {
+        if (matchesHostSet(baseHost, DEDICATED_VIDEO_HOSTS)) {
             return VideoConfidence.HIGH
         }
 
@@ -276,29 +289,31 @@ object LinkParser {
             u.startsWith("https://", ignoreCase = true) -> "https://" + u.substring(8)
             u.startsWith("http://", ignoreCase = true) -> "http://" + u.substring(7)
             u.startsWith("//") -> "https:$u"
-            u.contains(".") && !u.contains(" ") -> "https://$u"
+            looksLikeBareDomain(u) -> "https://$u"
             else -> u
         }
     }
 
     fun hostOf(url: String): String =
-        runCatching { URI(normalize(url)).host ?: "" }.getOrDefault("").lowercase(Locale.ROOT)
+        (parseUri(normalize(url))?.host ?: "").lowercase(Locale.ROOT)
 
     fun baseHostOf(url: String): String = stripHostPrefix(hostOf(url))
 
     fun isMultiPurposeHost(host: String): Boolean {
         val h = stripHostPrefix(host.lowercase(Locale.ROOT))
-        return MULTI_PURPOSE_HOSTS.any { h == it || h.endsWith(".$it") }
+        return matchesHostSet(h, MULTI_PURPOSE_HOSTS)
     }
 
     fun isBlacklistedHost(host: String): Boolean {
         val h = host.lowercase(Locale.ROOT)
-        return BLACKLIST_HOSTS.any { h == it || h.endsWith(".$it") }
+        return matchesHostSet(h, BLACKLIST_HOSTS)
     }
 
     /** 剥离追踪参数生成去重键，避免同一视频带不同 utm/spm 等参数反复弹窗，同时不误伤普通站点视频 ID 参数 */
-    fun dedupKey(url: String): String {
-        val uri = runCatching { URI(normalize(url)) }.getOrNull() ?: return url.lowercase(Locale.ROOT)
+    fun dedupKey(url: String): String = dedupKeyNormalized(normalize(url))
+
+    private fun dedupKeyNormalized(normalizedUrl: String): String {
+        val uri = parseUri(normalizedUrl) ?: return normalizedUrl.lowercase(Locale.ROOT)
         val host = (uri.host ?: "").lowercase(Locale.ROOT)
         val baseHost = stripHostPrefix(host)
         val isXHost = baseHost == "x.com" || baseHost.endsWith(".x.com") ||
@@ -307,13 +322,16 @@ object LinkParser {
         val isYouTubeHost = baseHost == "youtube.com" || baseHost.endsWith(".youtube.com") ||
             baseHost == "youtu.be"
         val path = (uri.rawPath ?: "").trimEnd('/')
-        val keptParams = (uri.rawQuery ?: "")
+        val rawQuery = uri.rawQuery
+        if (rawQuery.isNullOrEmpty()) return "$host$path"
+
+        val keptParams = rawQuery
             .split('&')
             .filter { it.isNotBlank() }
             .filterNot { kv ->
                 val k = kv.substringBefore('=').lowercase(Locale.ROOT)
                 k in GLOBAL_TRACKING_PARAM_KEYS ||
-                    TRACKING_PARAM_PREFIXES.any { k.startsWith(it) } ||
+                    k.startsWith("utm_") ||
                     (isXHost && (k == "s" || k == "t")) ||
                     (isYouTubeHost && k == "t")
             }
@@ -321,6 +339,96 @@ object LinkParser {
             .joinToString("&")
         return if (keptParams.isEmpty()) "$host$path" else "$host$path?$keptParams"
     }
+
+    /** 容错未转义 `[ ] | { }` 等常见字符，避免 `URI(u)` 抛异常漏识别 */
+    private fun parseUri(u: String): URI? {
+        runCatching { return URI(u) }
+        val escaped = buildString(u.length + 12) {
+            for (ch in u) {
+                when (ch) {
+                    '[' -> append("%5B")
+                    ']' -> append("%5D")
+                    '|' -> append("%7C")
+                    '{' -> append("%7B")
+                    '}' -> append("%7D")
+                    '\\' -> append("%5C")
+                    '^' -> append("%5E")
+                    else -> append(ch)
+                }
+            }
+        }
+        return runCatching { URI(escaped) }.getOrNull()
+    }
+
+    /**
+     * 判断是否为合法裸域名（如 `example.com/v/123`），排除 `v4.4.5`、`3.14` 等版本号/小数误判。
+     * 要求顶级域为至少 2 位纯字母（或 `xn--` Punycode），且不含空白与非法主机字符。
+     */
+    private fun looksLikeBareDomain(s: String): Boolean {
+        if (s.length < 4) return false
+        for (ch in s) {
+            if (ch.isWhitespace()) return false
+        }
+        var end = s.length
+        for (i in s.indices) {
+            val c = s[i]
+            if (c == '/' || c == '?' || c == '#') {
+                end = i
+                break
+            }
+        }
+        if (end < 4) return false
+        var authority = s.substring(0, end)
+        val colon = authority.lastIndexOf(':')
+        if (colon > 0) {
+            val portPart = authority.substring(colon + 1)
+            if (portPart.isEmpty() || portPart.length > 5 || !portPart.all { it in '0'..'9' }) {
+                return false
+            }
+            authority = authority.substring(0, colon)
+        }
+        val lastDot = authority.lastIndexOf('.')
+        if (lastDot <= 0 || lastDot >= authority.length - 2) return false
+        if (authority[0] == '.' || authority.contains("..")) return false
+
+        val tld = authority.substring(lastDot + 1)
+        val validTld = if (tld.startsWith("xn--", ignoreCase = true)) {
+            tld.length >= 5 && tld.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }
+        } else {
+            tld.length >= 2 && tld.all { it in 'a'..'z' || it in 'A'..'Z' }
+        }
+        if (!validTld) return false
+
+        for (i in 0 until lastDot) {
+            val c = authority[i]
+            if (c == '.' || c == '-' || c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c.code > 127) {
+                continue
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun pathExt(path: String): String? {
+        val slash = path.lastIndexOf('/')
+        val dot = path.lastIndexOf('.')
+        if (dot <= slash || dot < 0 || dot == path.lastIndex) return null
+        return path.substring(dot)
+    }
+
+    private fun matchesHostSet(host: String, set: Set<String>): Boolean {
+        if (host.isEmpty()) return false
+        if (host in set) return true
+        var dot = host.indexOf('.')
+        while (dot >= 0 && dot + 1 < host.length) {
+            if (host.substring(dot + 1) in set) return true
+            dot = host.indexOf('.', dot + 1)
+        }
+        return false
+    }
+
+    private fun isTwitterVideoHostName(host: String): Boolean =
+        host == "video.twimg.com" || host.endsWith(".video.twimg.com")
 
     private fun trimUrlTail(raw: String): String =
         raw.trimEnd('.', ',', ';', ')', ']', '】', '」', '》', '”', '’', '。', '!', '?')
@@ -337,14 +445,19 @@ object LinkParser {
             host.startsWith("10.") || host.endsWith(".local")
 
     fun kindOf(url: String): Kind {
-        val host = hostOf(url)
+        val u = normalize(url)
+        val uri = parseUri(u)
+        val host = (uri?.host ?: "").lowercase(Locale.ROOT)
         return when {
             host == "x.com" || host.endsWith(".x.com") -> Kind.X
             host == "twitter.com" || host.endsWith(".twitter.com") -> Kind.X
             host == "t.co" || host.endsWith(".t.co") -> Kind.X
             host == "t.me" || host == "telegram.me" -> Kind.TELEGRAM
-            isDirectMedia(url) -> Kind.STREAM
-            else -> Kind.WEB
+            else -> {
+                val path = (uri?.rawPath ?: u.substringBefore('?')).lowercase(Locale.ROOT)
+                val ext = pathExt(path)
+                if (ext != null && ext in DIRECT_MEDIA_EXTS) Kind.STREAM else Kind.WEB
+            }
         }
     }
 
@@ -357,30 +470,25 @@ object LinkParser {
 
     /** 是不是可以直接丢给下载器的媒体地址（按 URI.path 判定，防止 ?token= 漏判） */
     fun isDirectMedia(url: String): Boolean {
-        val path = runCatching { URI(normalize(url)).rawPath ?: "" }
-            .getOrDefault(url.substringBefore('?'))
-            .lowercase(Locale.ROOT)
-        return path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mov") ||
-            path.endsWith(".mkv") || path.endsWith(".m3u8") || path.endsWith(".mpd") ||
-            path.endsWith(".m4v") || path.endsWith(".flv")
+        val u = normalize(url)
+        val path = (parseUri(u)?.rawPath ?: u.substringBefore('?')).lowercase(Locale.ROOT)
+        val ext = pathExt(path) ?: return false
+        return ext in DIRECT_MEDIA_EXTS
     }
 
     /** 嗅探阶段：这些后缀值得记下来，分片类（.ts/.m4s）只记一次根地址 */
     fun sniffPriority(url: String): Int {
         val p = url.lowercase(Locale.ROOT).substringBefore('?')
-        return when {
-            p.endsWith(".mp4") || p.endsWith(".m4v") -> 100
-            p.endsWith(".m3u8") -> 90
-            p.endsWith(".mpd") -> 80
-            p.endsWith(".webm") || p.endsWith(".mov") -> 70
-            p.endsWith(".ts") || p.endsWith(".m4s") -> 10
+        return when (pathExt(p)) {
+            ".mp4", ".m4v" -> 100
+            ".m3u8" -> 90
+            ".mpd" -> 80
+            ".webm", ".mov" -> 70
+            ".ts", ".m4s" -> 10
             else -> 0
         }
     }
 
     /** X 的视频直链长这样，能直接给下载器 */
-    fun isTwitterVideoHost(url: String): Boolean {
-        val h = hostOf(url)
-        return h == "video.twimg.com" || h.endsWith(".video.twimg.com")
-    }
+    fun isTwitterVideoHost(url: String): Boolean = isTwitterVideoHostName(hostOf(url))
 }

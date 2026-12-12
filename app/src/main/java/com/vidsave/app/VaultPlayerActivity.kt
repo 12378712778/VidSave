@@ -113,14 +113,19 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     private var playbackStarted = false
     private var tickCount = 0
+    private var lastRenderedSec = -1L
+    private var lastDurationSec = -1L
+    private var lastSavedPosMs = -1L
+    private var resumedFromSavedMs = 0L
 
     private val handler = Handler(Looper.getMainLooper())
     private var seeking = false
 
     // ---------------------------------------------------------------- 预览
 
-    private val frameCache = object : LruCache<Long, Bitmap>(24) {
-        override fun sizeOf(key: Long, value: Bitmap): Int = 1
+    private val frameCache = object : LruCache<String, Bitmap>(8 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
     /**
@@ -415,12 +420,18 @@ class VaultPlayerActivity : AppCompatActivity() {
         previewWorker = null
         frameCache.evictAll()
 
-        runCatching { player?.release() }
-        player = null
+        runCatching {
+            player?.stop()
+            player?.clearMediaItems()
+        }
         chunkedFactory?.release()
         chunkedFactory = null
         playbackStarted = false
         tickCount = 0
+        lastRenderedSec = -1L
+        lastDurationSec = -1L
+        lastSavedPosMs = -1L
+        resumedFromSavedMs = 0L
         currentPath = null
 
         deleteTempAsync(tempPath)
@@ -448,9 +459,15 @@ class VaultPlayerActivity : AppCompatActivity() {
         val pos = runCatching { p.currentPosition }.getOrDefault(0L)
         val dur = runCatching { p.duration }.getOrDefault(0L)
         if (dur > 0L && (dur - pos < RESUME_END_MARGIN_MS || pos.toDouble() / dur.toDouble() >= 0.95)) {
-            Prefs.clearPlaybackPosition(this, id)
+            if (lastSavedPosMs != 0L) {
+                lastSavedPosMs = 0L
+                Prefs.clearPlaybackPosition(this, id)
+            }
         } else if (pos > RESUME_MIN_MS) {
-            Prefs.setPlaybackPositionMs(this, id, pos)
+            if (lastSavedPosMs < 0L || abs(pos - lastSavedPosMs) >= 2_000L) {
+                lastSavedPosMs = pos
+                Prefs.setPlaybackPositionMs(this, id, pos)
+            }
         }
     }
 
@@ -595,16 +612,74 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- 播放
 
-    private fun startPlayer(info: MediaInfo?, path: String?, chunked: ChunkedSource? = null) {
-        currentPath = path
-        playbackStarted = false
-        tickCount = 0
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(state: Int) {
+            val exo = player ?: return
+            if (state == Player.STATE_READY && !playbackStarted) {
+                playbackStarted = true
+                b.pbLoading.visibility = View.GONE
+                applySpeed(speeds[speedIndex])
+                b.btnPlay.text = if (exo.isPlaying || exo.playWhenReady) "暂停" else "播放"
 
-        if (path == null && chunked == null) {
-            fail("没有可播放的媒体源")
-            return
+                val id = currentMediaId
+                val dur = exo.duration
+                if (id != null && dur > 0L) {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        VaultStore.updateDuration(this@VaultPlayerActivity, id, dur)
+                    }
+                    val saved = resumedFromSavedMs
+                    if (saved > RESUME_MIN_MS) {
+                        if (dur > RESUME_MIN_DURATION_MS && saved < dur - RESUME_END_MARGIN_MS) {
+                            lastSavedPosMs = saved
+                            flashHint("已续播至 ${fmt(saved)}")
+                        } else {
+                            exo.seekTo(0L)
+                            Prefs.clearPlaybackPosition(this@VaultPlayerActivity, id)
+                            lastSavedPosMs = 0L
+                        }
+                    }
+                }
+
+                updateProgressUi(force = true)
+                exo.playWhenReady = true
+                prewarmNext()
+            }
+            if (state == Player.STATE_ENDED) {
+                handler.removeCallbacks(tickRunnable)
+                currentMediaId?.let { Prefs.clearPlaybackPosition(this@VaultPlayerActivity, it) }
+                lastSavedPosMs = 0L
+                playbackStarted = false
+                if (currentIndex + 1 in playlistIds.indices) {
+                    switchBy(1)
+                } else {
+                    finish()
+                }
+            }
         }
 
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            b.btnPlay.text = if (isPlaying) "暂停" else "播放"
+            handler.removeCallbacks(tickRunnable)
+            if (isPlaying) {
+                tick()
+            }
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                b.surface.setVideoSize(videoSize.width, videoSize.height)
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val causeInfo = error.cause?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
+            val detail = if (causeInfo != null) "\n底层原因：$causeInfo" else ""
+            fail("播放失败（${error.errorCodeName}）。$detail\n\nMKV 这类容器 ExoPlayer 一般支持，失败多半是文件损坏。")
+        }
+    }
+
+    private fun getOrCreatePlayer(): ExoPlayer {
+        player?.let { return it }
         // 本地/VSE2 专属极速起播缓冲策略：首帧与 seek 起播阈值压至 150ms/350ms，拖拽对齐最近关键帧
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15_000, 30_000, 150, 350)
@@ -613,8 +688,6 @@ class VaultPlayerActivity : AppCompatActivity() {
             .setLoadControl(loadControl)
             .build()
         exo.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-        player = exo
-
         exo.setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -624,63 +697,37 @@ class VaultPlayerActivity : AppCompatActivity() {
         )
         exo.setHandleAudioBecomingNoisy(true)
         exo.setVideoSurfaceView(b.surface)
+        exo.addListener(playerListener)
+        player = exo
+        return exo
+    }
+
+    private fun startPlayer(info: MediaInfo?, path: String?, chunked: ChunkedSource? = null) {
+        currentPath = path
+        playbackStarted = false
+        tickCount = 0
+        lastRenderedSec = -1L
+        lastDurationSec = -1L
+        lastSavedPosMs = -1L
+        resumedFromSavedMs = 0L
+        handler.removeCallbacks(tickRunnable)
+
+        if (path == null && chunked == null) {
+            fail("没有可播放的媒体源")
+            return
+        }
+
+        val exo = getOrCreatePlayer()
+        exo.stop()
+        exo.clearMediaItems()
+        chunkedFactory?.release()
+        chunkedFactory = null
 
         if (info != null && info.width > 0 && info.height > 0) {
             b.surface.setVideoSize(info.width, info.height)
         }
 
-        exo.addListener(object : Player.Listener {
-            override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY && !playbackStarted) {
-                    playbackStarted = true
-                    b.pbLoading.visibility = View.GONE
-                    applySpeed(speeds[speedIndex])
-                    b.btnPlay.text = "暂停"
-
-                    val id = currentMediaId
-                    val dur = exo.duration
-                    if (id != null && dur > 0L) {
-                        lifecycleScope.launch(Dispatchers.IO) {
-                            VaultStore.updateDuration(this@VaultPlayerActivity, id, dur)
-                        }
-                        val saved = Prefs.playbackPositionMs(this@VaultPlayerActivity, id)
-                        if (saved > RESUME_MIN_MS &&
-                            dur > RESUME_MIN_DURATION_MS &&
-                            saved < dur - RESUME_END_MARGIN_MS
-                        ) {
-                            exo.seekTo(saved)
-                            flashHint("已续播至 ${fmt(saved)}")
-                        }
-                    }
-
-                    exo.playWhenReady = true
-                    tick()
-                    prewarmNext()
-                }
-                if (state == Player.STATE_ENDED) {
-                    currentMediaId?.let { Prefs.clearPlaybackPosition(this@VaultPlayerActivity, it) }
-                    playbackStarted = false
-                    if (currentIndex + 1 in playlistIds.indices) {
-                        switchBy(1)
-                    } else {
-                        finish()
-                    }
-                }
-            }
-
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
-                    b.surface.setVideoSize(videoSize.width, videoSize.height)
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                fail("播放失败（${error.errorCodeName}）。MKV 这类容器 ExoPlayer 一般支持，失败多半是文件损坏。")
-            }
-        })
-
         if (chunked != null) {
-            chunkedFactory?.release()
             val factory = VaultChunkedDataSource.Factory(chunked.file, chunked.header)
             chunkedFactory = factory
             val mediaItem = MediaItem.fromUri(Uri.parse("vse2://vault/${chunked.header.plainSize}"))
@@ -688,6 +735,13 @@ class VaultPlayerActivity : AppCompatActivity() {
             exo.setMediaSource(source)
         } else {
             exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(path!!))))
+        }
+
+        // 续播定位提前至 prepare() 之前，直接从断点起播避免首帧二次解码
+        val saved = currentMediaId?.let { Prefs.playbackPositionMs(this, it) } ?: 0L
+        if (saved > RESUME_MIN_MS) {
+            resumedFromSavedMs = saved
+            exo.seekTo(saved)
         }
 
         runCatching {
@@ -746,8 +800,10 @@ class VaultPlayerActivity : AppCompatActivity() {
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (touchMode == TOUCH_SEEK) {
-                    runCatching { player?.seekTo(seekTargetMs) }
-                    b.seekBar.progress = seekTargetMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                        runCatching { player?.seekTo(seekTargetMs) }
+                        b.seekBar.progress = seekTargetMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    }
                     b.previewBox.visibility = View.GONE
                     seeking = false
                 }
@@ -768,6 +824,7 @@ class VaultPlayerActivity : AppCompatActivity() {
     /** 单击画面：显示/隐藏控制栏，藏起来后四周只剩视频本身 */
     private fun toggleControls() {
         controlsVisible = !controlsVisible
+        if (controlsVisible) updateProgressUi(force = true)
         val target = if (controlsVisible) 1f else 0f
 
         listOf(b.topBar, b.bottomBar).forEach { bar ->
@@ -800,8 +857,6 @@ class VaultPlayerActivity : AppCompatActivity() {
                 p.play()
                 applySpeed(speeds[speedIndex])
                 b.btnPlay.text = "暂停"
-                handler.removeCallbacks(tickRunnable)
-                tick()
             }
         }
     }
@@ -906,25 +961,40 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     private val tickRunnable = Runnable { tick() }
 
+    private fun updateProgressUi(force: Boolean) {
+        val p = player ?: return
+        runCatching {
+            val dur = p.duration
+            val pos = p.currentPosition
+            if (dur > 0L) {
+                val d = dur.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                if (b.seekBar.max != d) b.seekBar.max = d
+                if (controlsVisible || force) {
+                    b.seekBar.progress = pos.coerceIn(0L, d.toLong()).toInt()
+                    val posSec = pos / 1000L
+                    val durSec = dur / 1000L
+                    if (force || posSec != lastRenderedSec || durSec != lastDurationSec) {
+                        lastRenderedSec = posSec
+                        lastDurationSec = durSec
+                        b.tvTime.text = "${fmt(pos)} / ${fmt(dur)}"
+                    }
+                }
+            }
+        }
+    }
+
     private fun tick() {
         val p = player ?: return
         if (!seeking) {
-            runCatching {
-                val dur = p.duration
-                val pos = p.currentPosition
-                if (dur > 0L) {
-                    val d = dur.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    if (b.seekBar.max != d) b.seekBar.max = d
-                    b.seekBar.progress = pos.coerceIn(0L, d.toLong()).toInt()
-                    b.tvTime.text = "${fmt(pos)} / ${fmt(dur)}"
-                }
-            }
+            updateProgressUi(force = false)
             tickCount++
             if (tickCount % 12 == 0) {
                 saveCurrentPosition()
             }
         }
-        handler.postDelayed(tickRunnable, 400)
+        if (p.isPlaying) {
+            handler.postDelayed(tickRunnable, 400)
+        }
     }
 
     private val seekListener = object : SeekBar.OnSeekBarChangeListener {
@@ -965,8 +1035,9 @@ class VaultPlayerActivity : AppCompatActivity() {
 
         val path = currentPath ?: return
         val key = (positionMs / 800) * 800
+        val cacheKey = "$path#$key"
 
-        frameCache.get(key)?.let { bmp ->
+        frameCache.get(cacheKey)?.let { bmp ->
             b.ivPreview.setImageBitmap(bmp)
             return
         }
@@ -982,13 +1053,13 @@ class VaultPlayerActivity : AppCompatActivity() {
             while (isActive) {
                 val key = pendingKey.getAndSet(-1L)
                 if (key < 0L) break
-                if (!seeking) break
+                if (!seeking || currentPath != path) break
 
                 val bmp = grabFrame(path, key) ?: continue
-                frameCache.put(key, bmp)
+                frameCache.put("$path#$key", bmp)
 
                 withContext(Dispatchers.Main) {
-                    if (seeking) b.ivPreview.setImageBitmap(bmp)
+                    if (seeking && currentPath == path) b.ivPreview.setImageBitmap(bmp)
                 }
             }
         }
@@ -1007,8 +1078,23 @@ class VaultPlayerActivity : AppCompatActivity() {
             )
         } else {
             mmr.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?.let { scaleDownAndRecycle(it, PREVIEW_W, PREVIEW_H) }
         }
     }.getOrNull()
+
+    private fun scaleDownAndRecycle(src: Bitmap, maxW: Int, maxH: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        if ((w <= maxW && h <= maxH) || w <= 0 || h <= 0) return src
+        val ratio = minOf(maxW.toFloat() / w.toFloat(), maxH.toFloat() / h.toFloat())
+        val dstW = (w * ratio).toInt().coerceAtLeast(1)
+        val dstH = (h * ratio).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(src, dstW, dstH, true)
+        if (scaled !== src) {
+            src.recycle()
+        }
+        return scaled
+    }
 
     /** 只在预览线程里调用，不存在跨线程复用问题 */
     private fun ensureRetriever(path: String): MediaMetadataRetriever? {
@@ -1018,13 +1104,16 @@ class VaultPlayerActivity : AppCompatActivity() {
         previewRetriever = null
         previewRetrieverPath = null
 
-        return runCatching {
-            MediaMetadataRetriever().also {
-                it.setDataSource(path)
-                previewRetriever = it
-                previewRetrieverPath = path
-            }
-        }.getOrNull()
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(path)
+            previewRetriever = mmr
+            previewRetrieverPath = path
+            mmr
+        } catch (_: Throwable) {
+            runCatching { mmr.release() }
+            null
+        }
     }
 
     // ---------------------------------------------------------------- 杂项

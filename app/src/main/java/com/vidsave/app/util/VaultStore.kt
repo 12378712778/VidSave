@@ -15,6 +15,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 私密空间的存储层。
@@ -33,6 +34,7 @@ object VaultStore {
     private const val PREF = "vidsave_vault_items"
     private const val KEY = "items"
     private const val HLS_CACHE_PREFIX = ".hls_cache_"
+    private const val HLS_CACHE_TTL_MS = 30_000L
 
     private val TIME_FMT = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat =
@@ -47,6 +49,22 @@ object VaultStore {
 
     @Volatile
     private var cache: CacheSnapshot? = null
+
+    /** 进程级文件索引 + 目录时间戳缓存：dataFile() O(1) 命中，消除 O(N^2) listFiles() 扫描 */
+    private val fileIndex = ConcurrentHashMap<String, File>()
+    private val fileIndexLock = Any()
+    @Volatile
+    private var fileIndexDirPath: String = ""
+    @Volatile
+    private var fileIndexDirMtime: Long = -1L
+
+    /** HLS 断点缓存体积 30s TTL 内存缓存 */
+    @Volatile
+    private var cachedHlsBytes: Long = -1L
+    @Volatile
+    private var cachedHlsAtMs: Long = 0L
+    @Volatile
+    private var cachedHlsBasePath: String = ""
 
     data class Item(
         val id: String,
@@ -99,44 +117,123 @@ object VaultStore {
     fun thumbFile(context: Context, id: String): File =
         File(thumbDir(context), "$id.jpg")
 
+    private fun isJunkVaultFile(name: String): Boolean =
+        name.endsWith(".part") ||
+            name.endsWith(".ytdl") ||
+            name.endsWith(".temp") ||
+            name.endsWith(".meta") ||
+            name.endsWith(".hls_tmp.ts")
+
+    private fun refreshFileIndexIfNeeded(d: File) {
+        val path = d.absolutePath
+        val mtime = d.lastModified()
+        if (fileIndexDirPath == path && fileIndexDirMtime == mtime && fileIndexDirMtime >= 0L) return
+        synchronized(fileIndexLock) {
+            val freshMtime = d.lastModified()
+            if (fileIndexDirPath == path && fileIndexDirMtime == freshMtime && fileIndexDirMtime >= 0L) return
+            val freshMap = HashMap<String, File>()
+            runCatching {
+                d.listFiles()?.forEach { f ->
+                    if (!f.isFile) return@forEach
+                    val name = f.name
+                    if (name.startsWith(".") || isJunkVaultFile(name) || FRAGMENT_RE.containsMatchIn(name)) {
+                        return@forEach
+                    }
+                    val dot = name.indexOf('.')
+                    if (dot > 0) {
+                        val id = name.substring(0, dot)
+                        val prev = freshMap[id]
+                        if (prev == null || prev.extension.equals("vse", ignoreCase = true)) {
+                            freshMap[id] = f
+                        }
+                    }
+                }
+            }
+            fileIndex.clear()
+            fileIndex.putAll(freshMap)
+            fileIndexDirPath = path
+            fileIndexDirMtime = freshMtime
+        }
+    }
+
     /**
      * 实际数据文件。
      *
      * 注意不能只按元数据拼路径 —— 老记录没有 [Item.ext] / [Item.encrypted] 字段，
      * 解析时会默认成「加密遗留」，拼出 `<id>.vse` 但实际文件是 `<id>.mp4`。
-     * 所以先按记录猜，找不到再按 id 前缀扫一遍目录。
+     * 优先 O(1) 命中进程级 [fileIndex] 与预期路径，未命中再按目录时间戳懒刷新一次索引。
      */
     fun dataFile(context: Context, item: Item): File {
         val d = dir(context)
+        fileIndex[item.id]?.takeIf { it.isFile }?.let { return it }
+
         val suffix = if (item.encrypted) "vse" else item.ext.ifBlank { "bin" }
         val expected = File(d, "${item.id}.$suffix")
-        if (expected.isFile) return expected
+        if (expected.isFile) {
+            fileIndex[item.id] = expected
+            return expected
+        }
 
-        // 元数据不准时兜底：同一个 id 前缀的文件只有一个
-        val hit = runCatching {
-            d.listFiles()?.firstOrNull { it.isFile && it.name.startsWith("${item.id}.") }
-        }.getOrNull()
-
-        return hit ?: expected
+        // 元数据不准时兜底：按目录时间戳增量刷新一次索引，O(1) 命中
+        refreshFileIndexIfNeeded(d)
+        fileIndex[item.id]?.takeIf { it.isFile }?.let { return it }
+        return expected
     }
 
-    /** 文件头是不是常见媒体容器（ISO BMFF 的 ftyp / Matroska / WebM） */
+    /** 文件头是不是常见媒体容器（MP4/MOV/fMP4 / MKV/WebM / MPEG-TS/M2TS / FLV / Ogg / RIFF/AVI） */
     private fun looksLikeMedia(file: File): Boolean {
         if (!file.isFile || file.length() < 12) return false
         return runCatching {
             java.io.FileInputStream(file).use { fis ->
-                val head = ByteArray(12)
-                if (fis.read(head) < 8) return@use false
+                val head = ByteArray(564)
+                var n = 0
+                while (n < head.size) {
+                    val r = fis.read(head, n, head.size - n)
+                    if (r <= 0) break
+                    n += r
+                }
+                if (n < 8) return@use false
 
-                // mp4 / mov：偏移 4 处是 "ftyp"
+                fun u(i: Int): Int = head[i].toInt() and 0xFF
+
+                // 显式排除 VSE2 加密头，避免密文偶发命中媒体魔数
+                if (u(0) == 'V'.code && u(1) == 'S'.code && u(2) == 'E'.code && u(3) == '2'.code) {
+                    return@use false
+                }
+
+                // mp4 / mov / fMP4 变体顶级 box：偏移 4 处
                 val box = String(head, 4, 4, Charsets.US_ASCII)
-                if (box == "ftyp" || box == "moov" || box == "mdat" || box == "wide") {
+                if (box == "ftyp" || box == "moov" || box == "mdat" || box == "wide" ||
+                    box == "free" || box == "skip" || box == "styp" || box == "moof"
+                ) {
                     return@use true
                 }
 
                 // mkv / webm：开头的 EBML 魔数 0x1A45DFA3
-                head[0] == 0x1A.toByte() && head[1] == 0x45.toByte() &&
-                    head[2] == 0xDF.toByte() && head[3] == 0xA3.toByte()
+                if (u(0) == 0x1A && u(1) == 0x45 && u(2) == 0xDF && u(3) == 0xA3) {
+                    return@use true
+                }
+
+                // MPEG-TS (188 字节同步包) / M2TS (192 字节同步包)
+                if (u(0) == 0x47 && (n < 189 || u(188) == 0x47) && (n < 377 || u(376) == 0x47)) {
+                    return@use true
+                }
+                if (n >= 197 && u(4) == 0x47 && u(196) == 0x47 && (n < 389 || u(388) == 0x47)) {
+                    return@use true
+                }
+
+                // FLV (46 4C 56)
+                if (u(0) == 0x46 && u(1) == 0x4C && u(2) == 0x56) {
+                    return@use true
+                }
+
+                // Ogg (4F 67 67 53)
+                if (u(0) == 0x4F && u(1) == 0x67 && u(2) == 0x67 && u(3) == 0x53) {
+                    return@use true
+                }
+
+                // RIFF / AVI (52 49 46 46)
+                u(0) == 0x52 && u(1) == 0x49 && u(2) == 0x46 && u(3) == 0x46
             }
         }.getOrDefault(false)
     }
@@ -242,9 +339,10 @@ object VaultStore {
      *
      * 这是「直接下到私密空间」的关键：yt-dlp 的 -o 直接指向 vault 目录，
      * 下完这里登记一下就算入库，中间没有任何可能失败的搬运环节。
+     * 耗时 IO 探测（probeDurationMs）放在锁外，避免阻塞并发元数据的读写。
      */
-    @Synchronized
     fun register(context: Context, id: String, file: File, displayName: String): Item {
+        val durationMs = probeDurationMs(file)
         val item = Item(
             id = id,
             name = displayName.ifBlank { file.name },
@@ -253,8 +351,9 @@ object VaultStore {
             mime = MediaExport.mimeOf(file),
             ext = file.extension.lowercase(Locale.ROOT).ifBlank { "mp4" },
             encrypted = false,
-            durationMs = probeDurationMs(file)
+            durationMs = durationMs
         )
+        if (file.isFile) fileIndex[id] = file
         add(context, item)
         return item
     }
@@ -263,6 +362,12 @@ object VaultStore {
     @Synchronized
     fun registerMany(context: Context, items: List<Item>) {
         if (items.isEmpty()) return
+        val d = dir(context)
+        for (item in items) {
+            val suffix = if (item.encrypted) "vse" else item.ext.ifBlank { "bin" }
+            val f = File(d, "${item.id}.$suffix")
+            if (f.isFile) fileIndex[item.id] = f
+        }
         val incomingIds = items.mapTo(HashSet(items.size)) { it.id }
         write(context, items + all(context).filterNot { it.id in incomingIds })
     }
@@ -343,37 +448,59 @@ object VaultStore {
         return changedCount
     }
 
-    /** 重命名私密空间条目的显示名称（不改动底层随机文件名） */
+    /** 重命名私密空间条目的显示名称（清洗非法路径字符，不改动底层随机文件名） */
     @Synchronized
     fun rename(context: Context, id: String, newName: String): Boolean {
-        val trimmed = newName.trim()
-        if (id.isBlank() || trimmed.isEmpty()) return false
+        val cleaned = newName.trim().replace(SANITIZE_RE, "_").trim()
+        if (id.isBlank() || cleaned.isEmpty()) return false
         val list = all(context)
         var changed = false
+        var targetItem: Item? = null
         val updated = list.map {
             if (it.id == id) {
                 changed = true
-                it.copy(name = trimmed)
+                it.copy(name = cleaned).also { renamed -> targetItem = renamed }
             } else {
                 it
             }
         }
-        if (changed) write(context, updated)
+        if (changed) {
+            write(context, updated)
+            val existing = fileIndex[id]
+            if (existing == null || !existing.isFile) {
+                fileIndex.remove(id)
+                targetItem?.let { dataFile(context, it) }
+            }
+        }
         return changed
     }
 
-    /** 清掉下载中断留下的碎片（.part / .ytdl / 空文件 / yt-dlp 的 .f137.mp4 中间片） */
-    fun cleanPartials(context: Context) {
+    /** 清掉下载中断留下的碎片（.part / .ytdl / .temp / .hls_tmp.ts / 僵尸空文件 / yt-dlp 的 .f137.mp4 中间片） */
+    fun cleanPartials(context: Context, keepIds: Set<String> = emptySet()) {
+        val now = System.currentTimeMillis()
+        val zeroByteGraceMs = 5 * 60_000L
+        var deletedAny = false
         runCatching {
             dir(context).listFiles()?.forEach { f ->
                 if (!f.isFile) return@forEach
-                val junk = f.name.endsWith(".part") ||
-                    f.name.endsWith(".ytdl") ||
-                    f.name.endsWith(".temp") ||
-                    f.length() == 0L ||
-                    FRAGMENT_RE.containsMatchIn(f.name)
-                if (junk) runCatching { f.delete() }
+                val name = f.name
+                if (keepIds.isNotEmpty() && keepIds.any { id -> id.isNotBlank() && name.startsWith("$id.") }) {
+                    return@forEach
+                }
+                val staleEmpty = f.length() == 0L && (now - f.lastModified() > zeroByteGraceMs)
+                val junk = name.endsWith(".part") ||
+                    name.endsWith(".ytdl") ||
+                    name.endsWith(".temp") ||
+                    name.endsWith(".hls_tmp.ts") ||
+                    staleEmpty ||
+                    FRAGMENT_RE.containsMatchIn(name)
+                if (junk && runCatching { f.delete() }.getOrDefault(false)) {
+                    deletedAny = true
+                }
             }
+        }
+        if (deletedAny) {
+            fileIndexDirMtime = -1L
         }
     }
 
@@ -419,11 +546,22 @@ object VaultStore {
         return sum
     }
 
-    /** 统计当前所有 `.hls_cache_*` 断点缓存目录占用的总字节数 */
-    fun hlsCacheSizeBytes(context: Context): Long =
-        hlsCacheDirs(context).sumOf { dirSizeBytes(it) }
+    /** 统计当前所有 `.hls_cache_*` 断点缓存目录占用的总字节数（30 秒 TTL 内存缓存） */
+    fun hlsCacheSizeBytes(context: Context): Long {
+        val basePath = dir(context).absolutePath
+        val now = System.currentTimeMillis()
+        val cached = cachedHlsBytes
+        if (cached >= 0L && cachedHlsBasePath == basePath && now - cachedHlsAtMs < HLS_CACHE_TTL_MS) {
+            return cached
+        }
+        val computed = hlsCacheDirs(context).sumOf { dirSizeBytes(it) }
+        cachedHlsBasePath = basePath
+        cachedHlsBytes = computed
+        cachedHlsAtMs = System.currentTimeMillis()
+        return computed
+    }
 
-    /** 一键清理所有 `.hls_cache_*` 断点缓存目录，返回释放的字节数 */
+    /** 一键清理所有 `.hls_cache_*` 断点缓存目录，返回释放的字节数并立即失效体积缓存 */
     fun clearHlsCache(context: Context): Long {
         var freed = 0L
         hlsCacheDirs(context).forEach { d ->
@@ -432,6 +570,9 @@ object VaultStore {
                 freed += sz
             }
         }
+        cachedHlsBytes = -1L
+        cachedHlsAtMs = 0L
+        cachedHlsBasePath = ""
         return freed
     }
 
@@ -468,6 +609,7 @@ object VaultStore {
             encrypted = false,
             durationMs = probeDurationMs(dst)
         )
+        fileIndex[id] = dst
         add(context, item)
         item
     }
@@ -555,7 +697,7 @@ object VaultStore {
                 return@withContext MediaExport.toDownloads(context, src, item.name)
             }
 
-            val tmp = File(tmpDir(context), item.id + "_" + sanitize(item.name))
+            val tmp = File(tmpDir(context), "${item.id}_${System.nanoTime()}_${sanitize(item.name)}")
             try {
                 if (!VaultChunked.decryptAll(src, tmp)) return@withContext null
                 MediaExport.toDownloads(context, tmp, item.name)
@@ -566,34 +708,41 @@ object VaultStore {
 
     @Synchronized
     fun delete(context: Context, item: Item): Boolean {
-        val removed = runCatching { dataFile(context, item).delete() }.getOrDefault(false)
+        val target = dataFile(context, item)
+        fileIndex.remove(item.id)
+        val removed = runCatching { target.delete() }.getOrDefault(false)
         runCatching { thumbFile(context, item.id).delete() }
         Prefs.clearPlaybackPosition(context, item.id)
         write(context, all(context).filterNot { it.id == item.id })
         return removed
     }
 
-    /** 批量删除指定 id 的条目与底层文件，返回删除的条目数量 */
-    @Synchronized
+    /** 批量删除指定 id 的条目与底层文件，返回删除的条目数量（物理文件删除移出锁外） */
     fun deleteMany(context: Context, ids: Set<String>): Int {
         if (ids.isEmpty()) return 0
-        val current = all(context)
-        val keep = ArrayList<Item>(current.size)
-        var removedCount = 0
-        for (item in current) {
-            if (item.id in ids) {
-                runCatching { dataFile(context, item).delete() }
-                runCatching { thumbFile(context, item.id).delete() }
-                Prefs.clearPlaybackPosition(context, item.id)
-                removedCount++
-            } else {
-                keep += item
+        val toDelete = ArrayList<Item>()
+        synchronized(this) {
+            val current = all(context)
+            val keep = ArrayList<Item>(current.size)
+            for (item in current) {
+                if (item.id in ids) {
+                    toDelete += item
+                } else {
+                    keep += item
+                }
+            }
+            if (toDelete.isNotEmpty()) {
+                write(context, keep)
             }
         }
-        if (removedCount > 0) {
-            write(context, keep)
+        for (item in toDelete) {
+            val target = dataFile(context, item)
+            fileIndex.remove(item.id)
+            runCatching { target.delete() }
+            runCatching { thumbFile(context, item.id).delete() }
+            Prefs.clearPlaybackPosition(context, item.id)
         }
-        return removedCount
+        return toDelete.size
     }
 
     /** 清空：删所有数据 + 元数据 */
@@ -602,6 +751,12 @@ object VaultStore {
         runCatching { dir(context).listFiles()?.forEach { it.deleteRecursively() } }
         runCatching { thumbDir(context).listFiles()?.forEach { it.delete() } }
         Prefs.clearAllPlaybackPositions(context)
+        fileIndex.clear()
+        fileIndexDirPath = ""
+        fileIndexDirMtime = -1L
+        cachedHlsBytes = -1L
+        cachedHlsAtMs = 0L
+        cachedHlsBasePath = ""
         cache = null
         write(context, emptyList())
     }

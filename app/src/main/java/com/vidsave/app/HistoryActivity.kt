@@ -243,7 +243,7 @@ class HistoryActivity : AppCompatActivity() {
                 DownloadService.startBatch(
                     this,
                     failedItems.map { item ->
-                        DownloadService.Companion.BatchItem(
+                        DownloadService.BatchItem(
                             url = item.url,
                             referer = item.pageUrl.takeIf { it.isNotBlank() },
                             useCookies = item.host.contains("twitter", true) || item.host.contains("x.com", true),

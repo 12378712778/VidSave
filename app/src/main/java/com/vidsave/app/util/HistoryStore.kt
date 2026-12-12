@@ -11,7 +11,7 @@ import java.util.Locale
  * 抓取/下载历史。X 官方不给观看记录，我们自己留一份。
  *
  * 存在 SharedPreferences 的一个 JSON 数组里，最多 [MAX_ITEMS] 条，按时间倒序。
- * v3.8.0 架构优化：原子内存快照 + O(1) URL 哈希索引，消除多线程撕裂读与高频查重线性扫描。
+ * v3.8.0+ 架构优化：原子内存快照 + O(1) URL / dedupKey 哈希索引，消除多线程撕裂读与高频查重线性扫描。
  */
 object HistoryStore {
 
@@ -29,11 +29,12 @@ object HistoryStore {
             SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     }
 
-    /** 原子内存快照缓存：同时持有列表与 O(1) URL 索引，避免反复反序列化与线性查重 */
+    /** 原子内存快照缓存：同时持有列表与 O(1) URL / dedupKey 索引，避免反复反序列化与线性查重 */
     private data class CacheSnapshot(
         val raw: String,
         val items: List<Item>,
-        val byUrl: Map<String, Item>
+        val byUrl: Map<String, Item>,
+        val byDedupKey: Map<String, Item>
     )
 
     @Volatile
@@ -63,15 +64,18 @@ object HistoryStore {
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
-    private fun buildIndex(items: List<Item>): Map<String, Item> {
-        val map = HashMap<String, Item>(items.size * 2 + 8)
+    private fun buildIndexes(items: List<Item>): Pair<Map<String, Item>, Map<String, Item>> {
+        val byUrl = HashMap<String, Item>(items.size * 2 + 8)
+        val byDedup = HashMap<String, Item>(items.size * 2 + 8)
         for (item in items) {
-            map.putIfAbsent(item.url, item)
+            byUrl.putIfAbsent(item.url, item)
+            byDedup.putIfAbsent(LinkParser.dedupKey(item.url), item)
             if (item.pageUrl.isNotBlank()) {
-                map.putIfAbsent(item.pageUrl, item)
+                byUrl.putIfAbsent(item.pageUrl, item)
+                byDedup.putIfAbsent(LinkParser.dedupKey(item.pageUrl), item)
             }
         }
-        return map
+        return byUrl to byDedup
     }
 
     private fun snapshot(context: Context): CacheSnapshot? {
@@ -99,15 +103,17 @@ object HistoryStore {
             }
             out
         }.getOrDefault(emptyList())
-        return CacheSnapshot(raw, parsed, buildIndex(parsed)).also { cache = it }
+        val (byUrl, byDedup) = buildIndexes(parsed)
+        return CacheSnapshot(raw, parsed, byUrl, byDedup).also { cache = it }
     }
 
     fun all(context: Context): List<Item> = snapshot(context)?.items ?: emptyList()
 
-    /** O(1) 按 URL 或 pageUrl 查重/查询历史记录 */
+    /** O(1) 按 URL、pageUrl 或去追踪参数后的 dedupKey 查重/查询历史记录 */
     fun findByUrl(context: Context, url: String): Item? {
         if (url.isBlank()) return null
-        return snapshot(context)?.byUrl?.get(url)
+        val snap = snapshot(context) ?: return null
+        return snap.byUrl[url] ?: snap.byDedupKey[LinkParser.dedupKey(url)]
     }
 
     private fun write(context: Context, items: List<Item>) {
@@ -129,8 +135,10 @@ object HistoryStore {
             )
         }
         val json = arr.toString()
+        val (byUrl, byDedup) = buildIndexes(trimmed)
+        // 先在锁内更新内存快照再落盘，避免并发 snapshot() 读到新 raw 却仍见旧 cache 触发整表重解析
+        cache = CacheSnapshot(json, trimmed, byUrl, byDedup)
         prefs(context).edit().putString(KEY, json).apply()
-        cache = CacheSnapshot(json, trimmed, buildIndex(trimmed))
     }
 
     /** 记录一条，同 URL 覆盖（保留原来的下载状态） */
@@ -298,8 +306,8 @@ object HistoryStore {
 
     @Synchronized
     fun clear(context: Context) {
-        prefs(context).edit().remove(KEY).apply()
         cache = null
+        prefs(context).edit().remove(KEY).apply()
     }
 
     // ---------------------------------------------------------------- 小工具

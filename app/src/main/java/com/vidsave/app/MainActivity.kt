@@ -42,6 +42,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val MAX_CLIPBOARD_CHARS = 100 * 1024
+
+        @Volatile
         private var lastHandledClipHash: String? = null
     }
 
@@ -55,6 +57,8 @@ class MainActivity : AppCompatActivity() {
     private var isEnqueueing = false
     private var lastRootHeight = 0
     private var lastQueueCount = 0
+    private val queueHolders = HashMap<Int, QueueRowHolder>()
+    private val activeQueueIds = HashSet<Int>()
 
     private val rootLayoutChangeListener = View.OnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
         val h = bottom - top
@@ -78,9 +82,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(b.root)
         EdgeToEdgeHelper.applySystemBarPadding(b.root)
         b.root.addOnLayoutChangeListener(rootLayoutChangeListener)
-
-        // 2.0.3 起默认直下私密空间，老用户强制对齐一次
-        Prefs.migrateToDirectVault(this)
 
         b.btnDownload.setOnClickListener { startDownload() }
         b.btnSniff.setOnClickListener {
@@ -111,22 +112,6 @@ class MainActivity : AppCompatActivity() {
         MotionFx.attachPressScale(b.tvCancel, 0.95f)
         MotionFx.attachPressScale(b.tvClear, 0.95f)
 
-        DownloadService.syncMaxConcurrent(this)
-
-        b.swVault.isChecked = Prefs.saveToVault(this)
-        b.swVault.setOnCheckedChangeListener { _, checked ->
-            Prefs.setSaveToVault(this, checked)
-            if (checked) {
-                if (!VaultAuth.isConfigured(this)) {
-                    appendLog("还没设私密空间密码 —— 先去设一个，否则仍然存到下载目录")
-                    startActivity(Intent(this, VaultActivity::class.java))
-                } else {
-                    appendLog("下载完成后会加密收进私密空间")
-                }
-            } else {
-                appendLog("下载改回存到 下载/VidSave")
-            }
-        }
         b.tvClear.setOnClickListener {
             b.tvLog.removeCallbacks(flushLogRunnable)
             logFlushScheduled = false
@@ -142,26 +127,57 @@ class MainActivity : AppCompatActivity() {
 
         bindDownloadEvents()
         bindQueue()
-        refreshCookieLabel()
         handleIncoming(intent)
         askPermissions()
 
         appendLog("就绪")
 
-        // 上次要是崩过，把栈摆出来 —— 闪退不留痕迹是最难查的
+        // 冷启动主线程零阻塞：偏好迁移、并发数同步、门禁状态提示与崩溃日志全部放到 IO 协程
         lifecycleScope.launch {
-            val text = withContext(Dispatchers.IO) { CrashLog.take(this@MainActivity) }
-            if (text != null) {
+            val (saveToVault, vaultConfigured, crashText) = withContext(Dispatchers.IO) {
+                Prefs.migrateToDirectVault(this@MainActivity)
+                DownloadService.syncMaxConcurrent(this@MainActivity)
+                val save = Prefs.saveToVault(this@MainActivity)
+                val configured = VaultAuth.isConfigured(this@MainActivity)
+                val crash = CrashLog.take(this@MainActivity)
+                Triple(save, configured, crash)
+            }
+            if (isFinishing || isDestroyed) return@launch
+
+            b.swVault.setOnCheckedChangeListener(null)
+            b.swVault.isChecked = saveToVault
+            b.swVault.setOnCheckedChangeListener { _, checked ->
+                lifecycleScope.launch {
+                    val configured = withContext(Dispatchers.IO) {
+                        Prefs.setSaveToVault(this@MainActivity, checked)
+                        if (checked) VaultAuth.isConfigured(this@MainActivity) else true
+                    }
+                    if (isFinishing || isDestroyed) return@launch
+                    if (checked) {
+                        if (!configured) {
+                            appendLog("还没设私密空间密码 —— 先去设一个，否则仍然存到下载目录")
+                            startActivity(Intent(this@MainActivity, VaultActivity::class.java))
+                        } else {
+                            appendLog("下载完成后会加密收进私密空间")
+                        }
+                    } else {
+                        appendLog("下载改回存到 下载/VidSave")
+                    }
+                }
+            }
+
+            // 上次要是崩过，把栈摆出来 —— 闪退不留痕迹是最难查的
+            if (crashText != null) {
                 appendLog("❗ 上次崩溃了，完整栈如下：")
-                text.lines()
+                crashText.lines()
                     .filter { it.isNotBlank() }
                     .forEach { appendLog("   " + it) }
             }
-        }
 
-        // 开关开着却还没设门禁 —— 能用，但没有身份验证，说清楚
-        if (Prefs.saveToVault(this) && !VaultAuth.isConfigured(this)) {
-            appendLog("私密空间已启用，但还没设密码 —— 进去不用验证。想加锁点「🔒 私密」右上角「设密码」。")
+            // 开关开着却还没设门禁 —— 能用，但没有身份验证，说清楚
+            if (saveToVault && !vaultConfigured) {
+                appendLog("私密空间已启用，但还没设密码 —— 进去不用验证。想加锁点「🔒 私密」右上角「设密码」。")
+            }
         }
     }
 
@@ -272,6 +288,8 @@ class MainActivity : AppCompatActivity() {
         b.tvLog.removeCallbacks(flushLogRunnable)
         activeDialog?.dismiss()
         activeDialog = null
+        queueHolders.clear()
+        activeQueueIds.clear()
         super.onDestroy()
     }
 
@@ -393,7 +411,7 @@ class MainActivity : AppCompatActivity() {
                 val done = HistoryStore.findByUrl(this@MainActivity, u)?.status == HistoryStore.STATUS_DONE
                 if (done) skipped++ else toDownload += u
             }
-            val hasX = toDownload.any { LinkParser.kindOf(it) == LinkParser.Kind.X }
+            val hasX = (toDownload.ifEmpty { urls }).any { LinkParser.kindOf(it) == LinkParser.Kind.X }
             val cookieWarn = hasX && !CookieStore.exists(this@MainActivity)
             Triple(toDownload, skipped, cookieWarn)
         }
@@ -432,7 +450,7 @@ class MainActivity : AppCompatActivity() {
             appendLog("提示：X 现在大多要登录态才给高清，建议先点下方 Cookies 导一次")
         }
         val items = urls.map { u ->
-            DownloadService.Companion.BatchItem(
+            DownloadService.BatchItem(
                 url = u,
                 useCookies = LinkParser.kindOf(u) == LinkParser.Kind.X,
                 hint = u
@@ -454,8 +472,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val useCookies = kind == LinkParser.Kind.X
-        if (useCookies && !CookieStore.exists(this)) {
-            appendLog("提示：X 现在大多要登录态才给高清，建议先点下方 Cookies 导一次")
+        if (useCookies) {
+            lifecycleScope.launch {
+                val hasCookie = withContext(Dispatchers.IO) { CookieStore.exists(this@MainActivity) }
+                if (!hasCookie && !isFinishing && !isDestroyed) {
+                    appendLog("提示：X 现在大多要登录态才给高清，建议先点下方 Cookies 导一次")
+                }
+            }
         }
 
         DownloadService.start(
@@ -516,7 +539,11 @@ class MainActivity : AppCompatActivity() {
         val pause: TextView,
         val resume: TextView,
         val cancel: TextView,
-        var latestTitle: String = ""
+        var latestTitle: String = "",
+        var lastState: DownloadQueue.State? = null,
+        var lastProgressInt: Int = Int.MIN_VALUE,
+        var lastDetail: String? = null,
+        var lastError: String? = null
     )
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -559,17 +586,23 @@ class MainActivity : AppCompatActivity() {
         if (b.queueBox.visibility != boxVis) b.queueBox.visibility = boxVis
         if (entries.isEmpty()) {
             if (b.queueList.childCount > 0) b.queueList.removeAllViews()
-            b.queueHeader.visibility = View.GONE
+            queueHolders.clear()
+            activeQueueIds.clear()
+            if (b.queueHeader.visibility != View.GONE) b.queueHeader.visibility = View.GONE
             return
         }
-        val finishedCount = entries.count {
-            it.state == DownloadQueue.State.DONE || it.state == DownloadQueue.State.FAILED
+        var finishedCount = 0
+        for (e in entries) {
+            if (e.state == DownloadQueue.State.DONE || e.state == DownloadQueue.State.FAILED) {
+                finishedCount++
+            }
         }
         val activeCount = entries.size - finishedCount
         val showHeader = finishedCount > 0 || entries.size >= 4
-        b.queueHeader.visibility = if (showHeader) View.VISIBLE else View.GONE
+        val headerVis = if (showHeader) View.VISIBLE else View.GONE
+        if (b.queueHeader.visibility != headerVis) b.queueHeader.visibility = headerVis
         if (showHeader) {
-            b.tvQueueSummary.text = buildString {
+            val summaryText = buildString {
                 if (activeCount > 0) append("进行中 $activeCount")
                 if (finishedCount > 0) {
                     if (isNotEmpty()) append(" · ")
@@ -577,22 +610,29 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (entries.size >= 4) append("（可上下滑动）")
             }
-            b.tvQueueClearDone.visibility = if (finishedCount > 0) View.VISIBLE else View.GONE
+            if (b.tvQueueSummary.text != summaryText) b.tvQueueSummary.text = summaryText
+            val clearVis = if (finishedCount > 0) View.VISIBLE else View.GONE
+            if (b.tvQueueClearDone.visibility != clearVis) b.tvQueueClearDone.visibility = clearVis
         }
         if (b.root.height > 0) {
             updateQueueScrollHeight(entries.size)
         } else {
             b.root.post { updateQueueScrollHeight(lastQueueCount) }
         }
-        val existing = HashMap<Int, QueueRowHolder>(b.queueList.childCount)
-        for (i in 0 until b.queueList.childCount) {
-            val h = b.queueList.getChildAt(i).tag as? QueueRowHolder ?: continue
-            existing[h.id] = h
+
+        // 复用集合：先移除已不在队列中的旧子 View，避免后续 O(N^2) indexOfChild
+        activeQueueIds.clear()
+        for (e in entries) activeQueueIds.add(e.id)
+        for (i in b.queueList.childCount - 1 downTo 0) {
+            val h = b.queueList.getChildAt(i).tag as? QueueRowHolder
+            if (h == null || h.id !in activeQueueIds) {
+                b.queueList.removeViewAt(i)
+                if (h != null) queueHolders.remove(h.id)
+            }
         }
-        val activeIds = HashSet<Int>(entries.size)
+
         entries.forEachIndexed { index, e ->
-            activeIds.add(e.id)
-            val h = existing[e.id] ?: layoutInflater.inflate(R.layout.item_queue, b.queueList, false).let { row ->
+            val h = queueHolders[e.id] ?: layoutInflater.inflate(R.layout.item_queue, b.queueList, false).let { row ->
                 val holder = QueueRowHolder(
                     id = e.id,
                     row = row,
@@ -604,6 +644,7 @@ class MainActivity : AppCompatActivity() {
                     cancel = row.findViewById(R.id.tvQueueCancel),
                     latestTitle = e.title
                 )
+                holder.tvTitle.text = e.title
                 holder.pause.setOnClickListener {
                     DownloadService.pauseTask(this, holder.id)
                     appendLog("已请求暂停：${holder.latestTitle}")
@@ -617,25 +658,43 @@ class MainActivity : AppCompatActivity() {
                     appendLog("已取消：${holder.latestTitle}")
                 }
                 row.tag = holder
+                queueHolders[e.id] = holder
                 b.queueList.addView(row, minOf(index, b.queueList.childCount))
                 holder
             }
-            val curIdx = b.queueList.indexOfChild(h.row)
-            if (curIdx != index && curIdx >= 0) {
-                b.queueList.removeViewAt(curIdx)
+            // O(1) 顺序检查：仅当实际位置变化时才调整子 View
+            if (b.queueList.getChildAt(index) !== h.row) {
+                b.queueList.removeView(h.row)
                 b.queueList.addView(h.row, minOf(index, b.queueList.childCount))
             }
 
-            h.latestTitle = e.title
-            if (h.tvTitle.text != e.title) h.tvTitle.text = e.title
+            if (h.latestTitle != e.title) {
+                h.latestTitle = e.title
+                h.tvTitle.text = e.title
+            }
+
+            val pInt = if (e.progress >= 0f) e.progress.toInt().coerceIn(0, 100) else -1
+            if (h.lastState == e.state &&
+                h.lastProgressInt == pInt &&
+                h.lastDetail == e.detail &&
+                h.lastError == e.error
+            ) {
+                return@forEachIndexed
+            }
+
+            val stateChanged = h.lastState != e.state
+            h.lastState = e.state
+            h.lastProgressInt = pInt
+            h.lastDetail = e.detail
+            h.lastError = e.error
 
             val stateText = when (e.state) {
                 DownloadQueue.State.QUEUED -> "排队中"
                 DownloadQueue.State.RUNNING -> {
                     val d = e.detail.trim()
                     when {
-                        e.progress >= 0f && d.contains("%") -> d
-                        e.progress >= 0f -> "${e.progress.toInt()}%  $d".trim()
+                        pInt >= 0 && d.contains("%") -> d
+                        pInt >= 0 -> "$pInt%  $d".trim()
                         else -> d.ifBlank { "下载中" }
                     }
                 }
@@ -648,20 +707,18 @@ class MainActivity : AppCompatActivity() {
             when (e.state) {
                 DownloadQueue.State.RUNNING -> {
                     if (h.pb.visibility != View.VISIBLE) h.pb.visibility = View.VISIBLE
-                    if (e.progress >= 0f) {
+                    if (pInt >= 0) {
                         if (h.pb.isIndeterminate) h.pb.isIndeterminate = false
-                        val p = e.progress.toInt().coerceIn(0, 100)
-                        if (h.pb.progress != p) h.pb.progress = p
+                        if (h.pb.progress != pInt) h.pb.progress = pInt
                     } else if (!h.pb.isIndeterminate) {
                         h.pb.isIndeterminate = true
                     }
                 }
                 DownloadQueue.State.PAUSED -> {
-                    if (e.progress >= 0f) {
+                    if (pInt >= 0) {
                         if (h.pb.visibility != View.VISIBLE) h.pb.visibility = View.VISIBLE
                         if (h.pb.isIndeterminate) h.pb.isIndeterminate = false
-                        val p = e.progress.toInt().coerceIn(0, 100)
-                        if (h.pb.progress != p) h.pb.progress = p
+                        if (h.pb.progress != pInt) h.pb.progress = pInt
                     } else if (h.pb.visibility != View.GONE) {
                         h.pb.visibility = View.GONE
                     }
@@ -669,21 +726,19 @@ class MainActivity : AppCompatActivity() {
                 else -> if (h.pb.visibility != View.GONE) h.pb.visibility = View.GONE
             }
 
-            val pauseVis =
-                if (e.state == DownloadQueue.State.QUEUED || e.state == DownloadQueue.State.RUNNING) View.VISIBLE
-                else View.GONE
-            val resumeVis = if (e.state == DownloadQueue.State.PAUSED) View.VISIBLE else View.GONE
-            val cancelVis =
-                if (e.state == DownloadQueue.State.DONE || e.state == DownloadQueue.State.FAILED) View.GONE
-                else View.VISIBLE
+            if (stateChanged) {
+                val pauseVis =
+                    if (e.state == DownloadQueue.State.QUEUED || e.state == DownloadQueue.State.RUNNING) View.VISIBLE
+                    else View.GONE
+                val resumeVis = if (e.state == DownloadQueue.State.PAUSED) View.VISIBLE else View.GONE
+                val cancelVis =
+                    if (e.state == DownloadQueue.State.DONE || e.state == DownloadQueue.State.FAILED) View.GONE
+                    else View.VISIBLE
 
-            if (h.pause.visibility != pauseVis) h.pause.visibility = pauseVis
-            if (h.resume.visibility != resumeVis) h.resume.visibility = resumeVis
-            if (h.cancel.visibility != cancelVis) h.cancel.visibility = cancelVis
-        }
-        for (i in b.queueList.childCount - 1 downTo 0) {
-            val h = b.queueList.getChildAt(i).tag as? QueueRowHolder
-            if (h == null || h.id !in activeIds) b.queueList.removeViewAt(i)
+                if (h.pause.visibility != pauseVis) h.pause.visibility = pauseVis
+                if (h.resume.visibility != resumeVis) h.resume.visibility = resumeVis
+                if (h.cancel.visibility != cancelVis) h.cancel.visibility = cancelVis
+            }
         }
     }
 

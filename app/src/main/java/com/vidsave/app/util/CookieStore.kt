@@ -1,7 +1,6 @@
 package com.vidsave.app.util
 
 import android.content.Context
-import android.net.Uri
 import android.webkit.CookieManager
 import java.io.File
 import java.net.URI
@@ -25,6 +24,25 @@ object CookieStore {
         val hasAuthToken: Boolean,
         val domains: Set<String>
     )
+
+    private fun writeAtomically(context: Context, content: String) {
+        val target = file(context)
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "$FILE_NAME.tmp.${System.nanoTime()}")
+        try {
+            tmp.writeText(content)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content)
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        } finally {
+            cachedSummary = null
+            cachedXAuth = null
+        }
+    }
 
     /**
      * 把 api.x.com / api.twitter.com 这类子域统一收敛到主域。
@@ -88,8 +106,9 @@ object CookieStore {
 
         if (count == 0) return ExportResult(0, false, emptySet())
 
-        file(context).writeText(sb.toString())
-        return ExportResult(count, sb.contains("\tauth_token\t"), domains)
+        val content = sb.toString()
+        writeAtomically(context, content)
+        return ExportResult(count, content.contains("\tauth_token\t"), domains)
     }
 
     /**
@@ -102,7 +121,7 @@ object CookieStore {
         if (trimmed.isEmpty()) return ExportResult(0, false, emptySet())
 
         if (trimmed.startsWith("#") || trimmed.contains("\t")) {
-            file(context).writeText(trimmed + "\n")
+            writeAtomically(context, trimmed + "\n")
             val lines = trimmed.lines().count { it.isNotBlank() && !it.startsWith("#") }
             return ExportResult(lines, trimmed.contains("auth_token"), setOf(defaultDomain))
         }
@@ -131,15 +150,14 @@ object CookieStore {
         }
 
         if (count == 0) return ExportResult(0, false, emptySet())
-        file(context).writeText(sb.toString())
-        return ExportResult(count, sb.contains("\tauth_token\t"), setOf(defaultDomain))
+        val content = sb.toString()
+        writeAtomically(context, content)
+        return ExportResult(count, content.contains("\tauth_token\t"), setOf(defaultDomain))
     }
 
     fun clear(context: Context) {
-        cachedSummaryKey = null
-        cachedSummaryVal = null
-        cachedXAuthKey = null
-        cachedXAuthVal = null
+        cachedSummary = null
+        cachedXAuth = null
         runCatching { file(context).delete() }
         runCatching {
             val cm = CookieManager.getInstance()
@@ -149,27 +167,21 @@ object CookieStore {
     }
 
     @Volatile
-    private var cachedSummaryKey: String? = null
-    @Volatile
-    private var cachedSummaryVal: String? = null
+    private var cachedSummary: Pair<String, String>? = null
 
     fun summary(context: Context): String {
         val f = file(context)
         if (!f.isFile) {
-            cachedSummaryKey = null
-            cachedSummaryVal = null
+            cachedSummary = null
             return "未导入"
         }
         val len = f.length()
         if (len == 0L) {
-            cachedSummaryKey = null
-            cachedSummaryVal = null
+            cachedSummary = null
             return "未导入"
         }
         val key = "${f.absolutePath}|${f.lastModified()}|$len"
-        if (cachedSummaryKey == key) {
-            cachedSummaryVal?.let { return it }
-        }
+        cachedSummary?.let { if (it.first == key) return it.second }
 
         val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
         var n = 0
@@ -188,8 +200,7 @@ object CookieStore {
             hasAuth -> "$n 条 · 缺 ct0"
             else -> "$n 条 · 无登录"
         }
-        cachedSummaryKey = key
-        cachedSummaryVal = result
+        cachedSummary = key to result
         return result
     }
 
@@ -200,18 +211,22 @@ object CookieStore {
     )
 
     @Volatile
-    private var cachedXAuthKey: String? = null
-    @Volatile
-    private var cachedXAuthVal: XAuth? = null
+    private var cachedXAuth: Pair<String, XAuth?>? = null
 
     /** 从 cookies.txt 读取 X 登录态（auth_token + ct0），按文件时间戳缓存 */
     fun readXAuth(context: Context): XAuth? {
         val f = file(context)
-        if (!f.isFile) return null
+        if (!f.isFile) {
+            cachedXAuth = null
+            return null
+        }
         val len = f.length()
-        if (len == 0L) return null
+        if (len == 0L) {
+            cachedXAuth = null
+            return null
+        }
         val key = "${f.absolutePath}|${f.lastModified()}|$len"
-        if (cachedXAuthKey == key) return cachedXAuthVal
+        cachedXAuth?.let { if (it.first == key) return it.second }
 
         val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
         var authToken: String? = null
@@ -219,7 +234,7 @@ object CookieStore {
         val pairs = LinkedHashMap<String, String>()
         for (line in lines) {
             if (line.isBlank() || line.startsWith("#")) continue
-            val cols = line.split('	')
+            val cols = line.split('\t')
             if (cols.size < 7) continue
             val domain = cols[0].lowercase(Locale.ROOT)
             if (!domain.contains("x.com") && !domain.contains("twitter.com")) continue
@@ -235,8 +250,7 @@ object CookieStore {
         } else {
             null
         }
-        cachedXAuthKey = key
-        cachedXAuthVal = res
+        cachedXAuth = key to res
         return res
     }
 

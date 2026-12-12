@@ -1,5 +1,6 @@
 package com.vidsave.app.util
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -45,22 +46,95 @@ object DirectDownloader {
 
     data class Meta(val total: Long, val acceptRanges: Boolean, val contentType: String)
 
-    fun probeMeta(url: String, referer: String?, cookie: String?): Meta? {
-        return try {
+    private sealed class ProbeResult {
+        data class Ok(val meta: Meta) : ProbeResult()
+        object RedirectToHls : ProbeResult()
+        data class BadHeader(val reason: String) : ProbeResult()
+        object None : ProbeResult()
+    }
+
+    private fun parseContentRangeTotal(contentRange: String?): Long {
+        if (contentRange.isNullOrBlank()) return -1L
+        val slash = contentRange.lastIndexOf('/')
+        if (slash < 0 || slash >= contentRange.length - 1) return -1L
+        return contentRange.substring(slash + 1).trim().toLongOrNull() ?: -1L
+    }
+
+    private fun readHeadBytes(ins: java.io.InputStream, maxLen: Int): ByteArray {
+        val buf = ByteArray(maxLen)
+        var filled = 0
+        while (filled < maxLen) {
+            val n = ins.read(buf, filled, maxLen - filled)
+            if (n <= 0) break
+            filled += n
+        }
+        return if (filled == maxLen) buf else buf.copyOf(filled)
+    }
+
+    private fun probeMetaInternal(url: String, referer: String?, cookie: String?): ProbeResult {
+        val probeClient = NetClient.withTimeouts(8_000L, 8_000L)
+        val headMeta = try {
             val req = NetClient.browserRequest(url, referer = referer, cookie = cookie)
                 .head()
                 .build()
-            NetClient.withTimeouts(8_000L, 8_000L).newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                val ar = (resp.header("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
-                val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
-                Meta(total, ar, ctype)
+            probeClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    null
+                } else {
+                    val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    val ar = (resp.header("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
+                    val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
+                    Meta(total, ar, ctype)
+                }
             }
         } catch (_: Throwable) {
             null
         }
+        if (headMeta != null) return ProbeResult.Ok(headMeta)
+
+        // HEAD 失败或返回 403/405 时，兜底发 GET Range: bytes=0-0 解析 Content-Range 总长以解锁多路并发
+        return try {
+            val rangeReq = NetClient.browserRequest(url, referer = referer, cookie = cookie)
+                .header("Range", "bytes=0-0")
+                .build()
+            probeClient.newCall(rangeReq).execute().use { resp ->
+                if (!resp.isSuccessful) return ProbeResult.None
+                val ctype = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
+                if (resp.code == 206) {
+                    val total = parseContentRangeTotal(resp.header("Content-Range"))
+                    if (total > 0L) {
+                        return ProbeResult.Ok(Meta(total, true, ctype))
+                    }
+                    return ProbeResult.None
+                }
+                // 服务端忽略 Range 返回 200：顺手校验前 64 字节，命中播放列表或拦截页直接早停
+                val body = resp.body
+                if (body != null) {
+                    val head = body.byteStream().use { readHeadBytes(it, 64) }
+                    if (head.isNotEmpty()) {
+                        val ascii = String(head, Charsets.ISO_8859_1)
+                        if (ascii.startsWith("#EXTM3U")) return ProbeResult.RedirectToHls
+                        if (isTextual(head)) {
+                            return ProbeResult.BadHeader(
+                                "拿到的不是视频而是网页（已拦截）：${ascii.replace(Regex("\\s+"), " ").take(90)}"
+                            )
+                        }
+                        if (!looksLikeMedia(head)) {
+                            return ProbeResult.BadHeader("文件头不认识（${hexOf(head, 12)}），按失败处理")
+                        }
+                    }
+                }
+                val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                val ar = (resp.header("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
+                ProbeResult.Ok(Meta(total, ar, ctype))
+            }
+        } catch (_: Throwable) {
+            ProbeResult.None
+        }
     }
+
+    fun probeMeta(url: String, referer: String?, cookie: String?): Meta? =
+        (probeMetaInternal(url, referer, cookie) as? ProbeResult.Ok)?.meta
 
     suspend fun download(
         url: String,
@@ -72,16 +146,31 @@ object DirectDownloader {
         onProgress: (Float, Long, String?) -> Unit,
         rangeThresholdBytes: Long = RANGE_THRESHOLD_BYTES
     ): Result {
-        val meta = probeMeta(url, referer, cookie)
+        val meta = when (val probed = probeMetaInternal(url, referer, cookie)) {
+            is ProbeResult.Ok -> probed.meta
+            is ProbeResult.RedirectToHls -> {
+                onLog("这个地址返回的是播放列表，改走 HLS")
+                return Result.RedirectToHls
+            }
+            is ProbeResult.BadHeader -> {
+                onLog(probed.reason)
+                return Result.Failed(probed.reason)
+            }
+            ProbeResult.None -> null
+        }
         if (meta != null && meta.acceptRanges && meta.total >= rangeThresholdBytes) {
             val chunkSize = computeChunkSize(meta.total)
             val chunkCount = ((meta.total + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
             val workers = computeWorkers(meta.total, chunkCount)
             val out = File(outDir, "$baseName.${extFor(meta.contentType, url)}")
             onLog("直链支持断点续传（${humanSize(meta.total)}），启用 $workers 路动态抢单并发（${chunkCount} 块）…")
-            val parRes = runCatching {
+            val parRes = try {
                 downloadParallel(url, referer, cookie, out, meta.total, chunkSize, chunkCount, workers, onLog, onProgress)
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
             when (parRes) {
                 is ParallelOutcome.Ok -> {
                     onLog("直链并发下完（${humanSize(out.length())}）")
@@ -263,10 +352,32 @@ object DirectDownloader {
                                             val space = stageBuf.size - staged
                                             val want = minOf(space.toLong(), end - pos + 1).toInt()
                                             val n = ins.read(stageBuf, staged, want)
-                                            if (n <= 0) break
-                                            if (firstChunk) {
+                                            if (n <= 0) {
+                                                if (firstChunk && staged > 0) {
+                                                    firstChunk = false
+                                                    val head = stageBuf.copyOf(minOf(staged, 64))
+                                                    val ascii = String(head, Charsets.ISO_8859_1)
+                                                    when {
+                                                        ascii.startsWith("#EXTM3U") -> headerBadReason.compareAndSet(null, "M3U8")
+                                                        isTextual(head) -> headerBadReason.compareAndSet(
+                                                            null,
+                                                            "拿到的不是视频而是网页（已拦截）：${ascii.replace(Regex("\\s+"), " ").take(90)}"
+                                                        )
+                                                        !looksLikeMedia(head) -> headerBadReason.compareAndSet(
+                                                            null,
+                                                            "文件头不认识（${hexOf(head, 12)}），按失败处理"
+                                                        )
+                                                    }
+                                                    headerChecked.set(true)
+                                                    if (headerBadReason.get() != null) return@use false
+                                                }
+                                                break
+                                            }
+                                            staged += n
+                                            pos += n
+                                            if (firstChunk && (staged >= 64 || pos > end)) {
                                                 firstChunk = false
-                                                val head = stageBuf.copyOf(minOf(n, 64))
+                                                val head = stageBuf.copyOf(minOf(staged, 64))
                                                 val ascii = String(head, Charsets.ISO_8859_1)
                                                 when {
                                                     ascii.startsWith("#EXTM3U") -> headerBadReason.compareAndSet(null, "M3U8")
@@ -282,9 +393,7 @@ object DirectDownloader {
                                                 headerChecked.set(true)
                                                 if (headerBadReason.get() != null) return@use false
                                             }
-                                            staged += n
-                                            pos += n
-                                            if (staged >= stageBuf.size || pos > end) {
+                                            if (!firstChunk && (staged >= stageBuf.size || pos > end)) {
                                                 flushStage()
                                             }
                                             val done = doneBytes.addAndGet(n.toLong())
@@ -315,6 +424,8 @@ object DirectDownloader {
                                     }
                                     pos > end
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (_: Throwable) {
                                 false
                             }
@@ -358,8 +469,12 @@ object DirectDownloader {
             if (outcome is ParallelOutcome.Ok) {
                 if (out.exists()) runCatching { out.delete() }
                 val renamed = partFile.renameTo(out)
-                runCatching { metaFile.delete() }
-                if (renamed) ParallelOutcome.Ok else ParallelOutcome.RetryFallback
+                if (renamed) {
+                    runCatching { metaFile.delete() }
+                    ParallelOutcome.Ok
+                } else {
+                    ParallelOutcome.RetryFallback
+                }
             } else {
                 outcome
             }
@@ -421,11 +536,16 @@ object DirectDownloader {
                     body.byteStream().use { ins ->
                         BufferedOutputStream(FileOutputStream(outFile!!, append), 256 * 1024).use { fos ->
                             while (true) {
-                                val n = ins.read(buf)
-                                if (n <= 0) break
-                                if (first) {
+                                val n = if (first) {
                                     first = false
-                                    val h = buf.copyOf(minOf(n, 64))
+                                    var filled = 0
+                                    while (filled < 64) {
+                                        val r = ins.read(buf, filled, buf.size - filled)
+                                        if (r <= 0) break
+                                        filled += r
+                                    }
+                                    if (filled <= 0) break
+                                    val h = buf.copyOf(minOf(filled, 64))
                                     val ascii = String(h, Charsets.ISO_8859_1)
                                     if (ascii.startsWith("#EXTM3U")) {
                                         redirectedToHls = true
@@ -439,7 +559,11 @@ object DirectDownloader {
                                         earlyReject = "文件头不认识（${hexOf(h, 12)}），按失败处理"
                                         break
                                     }
+                                    filled
+                                } else {
+                                    ins.read(buf)
                                 }
+                                if (n <= 0) break
                                 fos.write(buf, 0, n)
                                 done += n
                                 val now = System.currentTimeMillis()
@@ -486,11 +610,16 @@ object DirectDownloader {
                             delay(RETRY_DELAYS_MS[consecutiveFails.coerceAtMost(RETRY_DELAYS_MS.lastIndex)])
                             continue
                         }
+                        runCatching { f.delete() }
+                        val msg = "直链截断：已下 $done/$total"
+                        onLog(msg)
+                        return Result.Failed(msg)
                     }
                     onLog("直链下完（${humanSize(f.length())}）")
                     return Result.Success(f)
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 NetClient.evictIdleConnections()
                 if (done > beforeAttemptDone) {
                     consecutiveFails = 0
