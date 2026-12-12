@@ -136,6 +136,10 @@ object CookieStore {
     }
 
     fun clear(context: Context) {
+        cachedSummaryKey = null
+        cachedSummaryVal = null
+        cachedXAuthKey = null
+        cachedXAuthVal = null
         runCatching { file(context).delete() }
         runCatching {
             val cm = CookieManager.getInstance()

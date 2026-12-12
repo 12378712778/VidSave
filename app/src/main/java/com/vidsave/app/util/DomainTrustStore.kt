@@ -34,8 +34,8 @@ object DomainTrustStore {
         val existing = readTrustedLocked(context)
         runCatching {
             val doneItems = HistoryStore.all(context).filter { it.status == HistoryStore.STATUS_DONE }
-            for (item in doneItems) {
-                val host = LinkParser.baseHostOf(item.url)
+            for (item in doneItems.asReversed()) {
+                val host = LinkParser.baseHostOf(item.pageUrl.ifBlank { item.url })
                 if (host.isNotBlank() && !LinkParser.isMultiPurposeHost(host) && !LinkParser.isBlacklistedHost(host)) {
                     existing.remove(host)
                     existing.add(0, host)

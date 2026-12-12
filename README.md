@@ -187,10 +187,10 @@ app/src/main/java/com/vidsave/app/
 | Kotlin | 2.3.0 |
 
 ```powershell
-$env:JAVA_HOME = "<LOCAL_PATH>"
-$env:ANDROID_HOME = "<LOCAL_PATH>"
-cd "<LOCAL_PATH>"
-& "<LOCAL_PATH>" assembleRelease --offline --console=plain
+$env:JAVA_HOME = "$env:USERPROFILE/.workspace/binaries/android-toolchain/jdk-17.0.20.1+1"
+$env:ANDROID_HOME = "$env:USERPROFILE/.workspace/binaries/android-toolchain/sdk"
+cd "$env:USERPROFILE/Desktop/vidsave"
+& "$env:USERPROFILE/.workspace/binaries/android-toolchain/gradle-8.13/bin/gradle.bat" assembleRelease --offline --console=plain
 ```
 
 > Windows 下必须调 `gradle.bat`。直接调无扩展名的 `gradle`（POSIX 脚本）在 PowerShell 里会

@@ -14,7 +14,7 @@ import java.nio.ByteBuffer
  * - [mux]：把「只有画面」的 mp4 和「只有声音」的 m4a 拼成一个 mp4；
  * - [remuxToMp4]：把 HLS 下来的 MPEG-TS / fMP4 重封装成通用 mp4。
  *
- * 4.4.2 修复（解决 rouvideo 等 HLS MPEG-TS 下载后卡在 00:00 无法播放）：
+ * 4.4.2 修复（解决 HLS MPEG-TS 下载后卡在 00:00 无法播放）：
  * - 引入 [PtsNormalizer]：统一将非零起始 PTS 归零对齐，自动修复 `#EXT-X-DISCONTINUITY` 导致的
  *   PTS 回退/巨幅跳变，并强制音频轨时间戳严格单调递增，避免 Android MediaMuxer 写出损坏的 stts/elst。
  */
@@ -22,6 +22,7 @@ object Mp4Mux {
 
     private const val TAG = "VidSave"
     private const val BUF_SIZE = 4 shl 20
+    private const val PRE_SCAN_FRAMES = 30
 
     /** 按次申请 4MB 堆外直接缓冲区，封装结束即释放，避免在 IO 线程池中永久滞留堆外内存 */
     private fun allocDirectBuf(): ByteBuffer = ByteBuffer.allocateDirect(BUF_SIZE)
@@ -36,12 +37,16 @@ object Mp4Mux {
 
     /**
      * MPEG-TS → MP4 时间戳归一化器：
-     * 1. 全局起始 PTS 归零（解决 TS 起始时间戳非零导致播放器卡 00:00）；
-     * 2. 检测分片不连续（PTS 回退 > 1s 或前跳 > 10s），平滑平移偏移量，不破坏音画连续性；
+     * 1. 全局起始 PTS 归零（支持由预扫传入 [initialBasePtsUs]，避免首帧锁死导致 B 帧/音频起播被压扁归零）；
+     * 2. 检测分片不连续（视频回退 > 1s 或前跳 > 10s；音频任意回退 < 0 或前跳 > 10s），平滑平移偏移量；
      * 3. 音频轨强制严格单调递增（防止 ExoPlayer 音频时钟死锁）；
-     * 4. 视频轨允许正常 B 帧小幅乱序（< 1s），同时保证不出现负数 PTS。
+     * 4. 视频轨允许正常 B 帧小幅乱序（< 1s），同时保证不出现负数 PTS 或首帧负 PTS 后紧跟正常帧撞成重复 0L。
      */
-    internal class PtsNormalizer(trackCount: Int, private val isVideoTrack: BooleanArray) {
+    internal class PtsNormalizer(
+        trackCount: Int,
+        private val isVideoTrack: BooleanArray,
+        initialBasePtsUs: Long = Long.MIN_VALUE
+    ) {
         companion object {
             private const val BACKWARD_DISCONTINUITY_US = 1_000_000L
             private const val FORWARD_DISCONTINUITY_US = 10_000_000L
@@ -49,7 +54,7 @@ object Mp4Mux {
             private const val DEFAULT_AUDIO_DELTA_US = 23_220L
         }
 
-        private var globalBasePtsUs: Long = Long.MIN_VALUE
+        private var globalBasePtsUs: Long = if (initialBasePtsUs >= 0L) initialBasePtsUs else Long.MIN_VALUE
         private val lastRawPtsUs = LongArray(trackCount) { Long.MIN_VALUE }
         private val lastOutPtsUs = LongArray(trackCount) { Long.MIN_VALUE }
         private val trackShiftUs = LongArray(trackCount) { 0L }
@@ -74,8 +79,20 @@ object Mp4Mux {
 
             if (prevRaw != Long.MIN_VALUE && prevOut != Long.MIN_VALUE) {
                 val rawDelta = rawPtsUs - prevRaw
-                if (rawDelta < -BACKWARD_DISCONTINUITY_US || rawDelta > FORWARD_DISCONTINUITY_US) {
-                    // 命中 #EXT-X-DISCONTINUITY（PTS 归零或巨幅跳变）：从上一帧平滑续接
+                val isDiscontinuous = if (isVideo) {
+                    rawDelta < -BACKWARD_DISCONTINUITY_US || rawDelta > FORWARD_DISCONTINUITY_US
+                } else {
+                    rawDelta < 0L || rawDelta > FORWARD_DISCONTINUITY_US
+                }
+                if (isDiscontinuous) {
+                    // 命中 #EXT-X-DISCONTINUITY（视频回退 > 1s / 前跳 > 10s；音频任意回退 / 前跳 > 10s）：从上一帧平滑续接
+                    val targetOut = prevOut + stepUs
+                    trackShiftUs[trackIndex] = targetOut - (rawPtsUs - globalBasePtsUs)
+                }
+            } else if (prevRaw == Long.MIN_VALUE && prevOut != Long.MIN_VALUE) {
+                // 首帧（或前几帧）rawPtsUs < 0 已占用 [0..prevOut]，首个正常帧若 <= prevOut 会撞成重复 0L，平滑续接
+                val candidate = rawPtsUs - globalBasePtsUs + trackShiftUs[trackIndex]
+                if (candidate <= prevOut) {
                     val targetOut = prevOut + stepUs
                     trackShiftUs[trackIndex] = targetOut - (rawPtsUs - globalBasePtsUs)
                 }
@@ -91,6 +108,36 @@ object Mp4Mux {
             lastRawPtsUs[trackIndex] = rawPtsUs
             lastOutPtsUs[trackIndex] = if (prevOut == Long.MIN_VALUE) outPts else maxOf(prevOut, outPts)
             return outPts
+        }
+    }
+
+    /**
+     * 预扫前 [maxFrames] 帧求出全局最小非负 PTS，并 seek 回到起点。
+     * 防止首帧为高 PTS 的 I/P 帧锁死 globalBasePtsUs，导致后续更早的 B 帧或音频帧被压扁归零。
+     */
+    private fun preScanMinPts(ex: MediaExtractor, maxFrames: Int = PRE_SCAN_FRAMES): Long {
+        var minPts = Long.MAX_VALUE
+        var count = 0
+        while (count < maxFrames) {
+            val pts = ex.sampleTime
+            if (pts < 0L) {
+                if (ex.sampleTrackIndex < 0) break
+            } else if (pts < minPts) {
+                minPts = pts
+            }
+            count++
+            if (!ex.advance()) break
+        }
+        ex.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+        return if (minPts == Long.MAX_VALUE) Long.MIN_VALUE else minPts
+    }
+
+    private fun applyOrientationHint(muxer: MediaMuxer, format: MediaFormat) {
+        if (!format.containsKey(MediaFormat.KEY_ROTATION)) return
+        val raw = runCatching { format.getInteger(MediaFormat.KEY_ROTATION) }.getOrNull() ?: return
+        val normalized = ((raw % 360) + 360) % 360
+        if (normalized == 0 || normalized == 90 || normalized == 180 || normalized == 270) {
+            runCatching { muxer.setOrientationHint(normalized) }
         }
     }
 
@@ -184,19 +231,35 @@ object Mp4Mux {
             vEx.selectTrack(vTrack)
             aEx.selectTrack(aTrack)
 
+            val vMinPts = preScanMinPts(vEx)
+            val aMinPts = preScanMinPts(aEx)
+            val initialBasePtsUs = when {
+                vMinPts >= 0L && aMinPts >= 0L -> minOf(vMinPts, aMinPts)
+                vMinPts >= 0L -> vMinPts
+                aMinPts >= 0L -> aMinPts
+                else -> Long.MIN_VALUE
+            }
+
             out.parentFile?.mkdirs()
             if (out.exists()) out.delete()
 
             val m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = m
-            val vOut = m.addTrack(vEx.getTrackFormat(vTrack))
-            val aOut = m.addTrack(aEx.getTrackFormat(aTrack))
+            val vFormat = vEx.getTrackFormat(vTrack)
+            val aFormat = aEx.getTrackFormat(aTrack)
+            val vOut = m.addTrack(vFormat)
+            val aOut = m.addTrack(aFormat)
+            applyOrientationHint(m, vFormat)
             m.start()
             started = true
 
             val buf = allocDirectBuf()
             val info = MediaCodec.BufferInfo()
-            val normalizer = PtsNormalizer(2, booleanArrayOf(true, false))
+            val normalizer = PtsNormalizer(
+                trackCount = 2,
+                isVideoTrack = booleanArrayOf(true, false),
+                initialBasePtsUs = initialBasePtsUs
+            )
 
             var vTime = vEx.sampleTime
             var aTime = aEx.sampleTime
@@ -298,6 +361,8 @@ object Mp4Mux {
             }
             if (!pickedVideo && !pickedAudio) return Result(false, "文件里没有画面也没有声音轨")
 
+            val initialBasePtsUs = preScanMinPts(ex)
+
             out.parentFile?.mkdirs()
             if (out.exists()) out.delete()
 
@@ -309,7 +374,9 @@ object Mp4Mux {
                 val mime = mimeOf(ex, i)
                 when {
                     !addedVideo && mime.startsWith("video/") -> {
-                        trackMap[i] = m.addTrack(ex.getTrackFormat(i))
+                        val vFormat = ex.getTrackFormat(i)
+                        trackMap[i] = m.addTrack(vFormat)
+                        applyOrientationHint(m, vFormat)
                         addedVideo = true
                     }
                     !addedAudio && mime.startsWith("audio/") -> {
@@ -323,7 +390,11 @@ object Mp4Mux {
 
             val buf = allocDirectBuf()
             val info = MediaCodec.BufferInfo()
-            val normalizer = PtsNormalizer(trackCount, isVideoTrack)
+            val normalizer = PtsNormalizer(
+                trackCount = trackCount,
+                isVideoTrack = isVideoTrack,
+                initialBasePtsUs = initialBasePtsUs
+            )
 
             while (true) {
                 buf.clear()

@@ -1,5 +1,6 @@
 # VidSave R8 优化配置：开启死代码消除、方法内联与资源压缩，同时保留类名与 8 条 DEX 核验探针
 -dontobfuscate
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
 # youtubedl-android / Python / Jackson
 -keep class com.yausername.** { *; }
@@ -12,6 +13,7 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 -keep class com.vidsave.app.SniffActivity$Bridge { *; }
+-keep class com.vidsave.app.util.PagePuller { *; }
 -keep class com.vidsave.app.util.PagePuller$Bridge { *; }
 
 # Media3 / OkHttp / Coroutines 反射安全保护

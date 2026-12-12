@@ -8,6 +8,7 @@ import com.vidsave.app.util.LinkParser
 import com.vidsave.app.util.LinkParser.VideoConfidence
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -56,9 +57,36 @@ class LinkClassifierTest {
     }
 
     @Test
-    fun l4_nicheVideoSites_matchHeuristics() {
-        assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://media-cdn-example.com/v/cmskn9glh0"))
-        assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://unknown-site.org/watch/9988"))
+    fun l3_extendedPlatformsAndSubdomains_matchVideoPaths() {
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://t.me/s/chan/123"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://t.me/c/12345/678"))
+        assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://t.me/c/12345"))
+
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://www.facebook.com/reel/987654321"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://m.facebook.com/watch/?v=123456"))
+        assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://www.facebook.com/groups/123456"))
+
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://weibo.com/tv/show/1034:4987654321"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://video.weibo.com/show?fid=1034:4987654321"))
+        assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://weibo.com/u/123456789"))
+
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://vxtwitter.com/user/status/123456789"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://fxtwitter.com/user/status/123456789"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://fixupx.com/user/status/123456789"))
+        assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://vxtwitter.com/home"))
+
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://clips.twitch.tv/FunnyClipSlug-abc"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://old.reddit.com/r/videos/comments/abc123/title/"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://music.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://player.vimeo.com/video/76979871"))
+    }
+
+    @Test
+    fun l4_nicheVideoSites_matchBalancedHeuristics() {
+        assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://video.example.org/v/cmskn9glh0"))
+        assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://unknown-site.org/watch/9988"))
+        assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://unknown-site.org/watch?v=9988"))
+        assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://myvod.example.org/watch/9988"))
         assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://unknown-blog.org/about/team"))
     }
 
@@ -79,7 +107,7 @@ class LinkClassifierTest {
         assertFalse(DomainTrustStore.trustedHosts(context).contains("x.com"))
 
         // 未知 LIKELY 域名点取消 2 次后自动静默拉黑
-        val noisyUrl = "https://noisy-site.org/watch/123"
+        val noisyUrl = "https://noisy-site.org/video/123"
         assertEquals(VideoConfidence.LIKELY, LinkParser.classify(noisyUrl))
         DomainTrustStore.recordDismiss(context, noisyUrl)
         assertEquals(
@@ -94,24 +122,73 @@ class LinkClassifierTest {
     }
 
     @Test
+    fun urlExtractionAndNormalization_handleChinesePunctuationAndUppercaseScheme() {
+        assertEquals(
+            "https://video.example.org/v/123",
+            LinkParser.firstUrl("看这个（https://video.example.org/v/123）")
+        )
+        assertEquals(
+            listOf("https://video.example.org/v/101", "https://video.example.org/v/102"),
+            LinkParser.allUrls("地址：https://video.example.org/v/101；还有`https://video.example.org/v/102`")
+        )
+
+        assertEquals("https://EXAMPLE.COM/v/abc", LinkParser.normalize("HTTPS://EXAMPLE.COM/v/abc"))
+        assertEquals("http://EXAMPLE.COM/v/abc", LinkParser.normalize("HTTP://EXAMPLE.COM/v/abc"))
+        assertEquals(
+            listOf("https://x.com/user/status/999999"),
+            LinkParser.allUrls("HTTPS://x.com/user/status/999999")
+        )
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("HTTPS://x.com/user/status/999999"))
+    }
+
+    @Test
+    fun dedupKey_preservesGenericQueryIdsAndStripsPlatformTrackingParams() {
+        assertNotEquals(
+            LinkParser.dedupKey("https://video.example.org/watch?t=101"),
+            LinkParser.dedupKey("https://video.example.org/watch?t=102")
+        )
+        assertEquals(
+            2,
+            LinkParser.allUrls(
+                "https://video.example.org/watch?t=101\nhttps://video.example.org/watch?t=102"
+            ).size
+        )
+
+        assertEquals(
+            LinkParser.dedupKey("https://x.com/a/status/1001?s=20&t=abc"),
+            LinkParser.dedupKey("https://x.com/a/status/1001")
+        )
+        assertEquals(
+            LinkParser.dedupKey("https://youtu.be/dQw4w9WgXcQ?t=42&si=xyz"),
+            LinkParser.dedupKey("https://youtu.be/dQw4w9WgXcQ")
+        )
+    }
+
+    @Test
     fun clipboardBatch_filtersNoiseDedupsTrackingAndSuppressesLongArticles() {
         val mixed = """
             https://x.com/a/status/1001?s=20&t=abc
             https://x.com/a/status/1001?utm_source=share
-            https://media-cdn-example.com/v/abc123】快看
+            https://video.example.org/v/abc123】快看
             https://item.taobao.com/item.htm?id=999
             https://x.com/home
         """.trimIndent()
         val batch = LinkParser.classifyClipboard(mixed)
         assertEquals(1, batch.high.size)
         assertEquals(1, batch.likely.size)
-        assertEquals("https://media-cdn-example.com/v/abc123", batch.likely[0])
+        assertEquals("https://video.example.org/v/abc123", batch.likely[0])
         assertEquals(2, batch.ignoredCount)
 
-        // 220 字以上纯新闻长文里夹带 1 条模糊链接 → 自动降噪忽略
+        // 220 字以上纯新闻长文里夹带 1 条含 /video/ 的模糊链接（仅 URL 本身含 video 字样）→ 剥离 URL 后无关键词，降噪忽略
         val longArticle = "今天财经市场发生重大波动，多家机构发布季度研报分析宏观走势。".repeat(12) +
-            " 详情见 https://news-site.org/v/2026-report"
+            " 详情见 https://news-site.org/video/2026-report"
         val articleBatch = LinkParser.classifyClipboard(longArticle)
         assertTrue(articleBatch.isEmpty)
+
+        // 若纯文本本身含视频上下文关键词，则保留
+        val longVideoPost = "今天财经市场发生重大波动，多家机构发布季度研报分析宏观走势。".repeat(12) +
+            " 完整视频回放见 https://news-site.org/video/2026-report"
+        val videoBatch = LinkParser.classifyClipboard(longVideoPost)
+        assertEquals(1, videoBatch.likely.size)
     }
 }

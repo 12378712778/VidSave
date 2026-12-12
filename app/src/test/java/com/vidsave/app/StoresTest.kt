@@ -521,7 +521,8 @@ class StoresTest {
     fun directDownloader_workStealingChunkAndWorkerSizing() {
         assertEquals(2L * 1024 * 1024, DirectDownloader.computeChunkSize(40L * 1024 * 1024))
         assertEquals(12, DirectDownloader.computeWorkers(40L * 1024 * 1024, 20))
-        assertEquals(8, DirectDownloader.computeWorkers(12L * 1024 * 1024, 6).coerceAtMost(6).let { DirectDownloader.computeWorkers(12L * 1024 * 1024, 10) })
+        assertEquals(6, DirectDownloader.computeWorkers(12L * 1024 * 1024, 6))
+        assertEquals(8, DirectDownloader.computeWorkers(12L * 1024 * 1024, 10))
         assertEquals(6, DirectDownloader.computeWorkers(6L * 1024 * 1024, 8))
     }
 }

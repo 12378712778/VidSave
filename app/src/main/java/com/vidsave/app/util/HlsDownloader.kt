@@ -52,13 +52,13 @@ object HlsDownloader {
     private val RESOLUTION_RE = Regex("""RESOLUTION=\d+x(\d+)""")
     private val KEY_METHOD_RE = Regex("""METHOD=([^,]+)""")
     private val KEY_URI_RE = Regex("""URI="([^"]+)"""")
-    private val KEY_IV_RE = Regex("""IV=0x([0-9a-fA-F]+)""")
+    private val KEY_IV_RE = Regex("""IV=0[xX]([0-9a-fA-F]+)""")
     private val WHITESPACE_RE = Regex("""\s+""")
     private val JSON_M3U8_RE = Regex("""https?://[^"'\s<>\\]+?(?:\.m3u8|/hls/)[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
 
     /** 线程复用缓冲池 + AES-128 Cipher 复用：12 路并发下零大数组分配，压低 GC 抖动 */
     private class SegIoBuffers {
-        val headBuf = ByteArray(4096)
+        val headBuf = ByteArray(16384)
         val readBuf = ByteArray(128 * 1024)
         val decBuf = ByteArray(128 * 1024 + 64)
         val writeBuf = ByteArray(256 * 1024)
@@ -246,7 +246,7 @@ object HlsDownloader {
             .distinctBy { it.method to it.uri }
 
         for (k in distinctKeys) {
-            if (!k.method.startsWith("AES-128") || k.uri.isNullOrBlank()) {
+            if (k.method != "AES-128" || k.uri.isNullOrBlank()) {
                 onLog("直连 HLS 暂不支持加密方式 ${k.method}，切换备用通道…")
                 return@withContext null
             }
@@ -375,6 +375,7 @@ object HlsDownloader {
             val workerCount = minOf(maxConcurrencyCap, pendingIndices.size)
             try {
                 coroutineScope {
+                    val scopeJob = coroutineContext[kotlinx.coroutines.Job]
                     (0 until workerCount).map {
                         async {
                             while (!aborted.get()) {
@@ -416,7 +417,7 @@ object HlsDownloader {
                                     if (!res.ok) {
                                         firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")
                                         aborted.set(true)
-                                        coroutineContext.cancelChildren()
+                                        scopeJob?.cancelChildren()
                                         return@async false
                                     }
                                     onSegSuccess(res.bytesWritten)
@@ -460,20 +461,23 @@ object HlsDownloader {
         // 全部 100% 分片就绪：优先零中间文件直封 mp4（彻底省掉 GB 级临时 .ts 磁盘读写）
         val mp4File = File(outDir, "$baseName.mp4")
         val segFiles = (0 until total).map { segFile(it) }
-        val directMuxOk = runCatching {
+        val directMuxRes = runCatching {
             val ds = SegmentedMediaDataSource(initBytes, segFiles)
             try {
                 Mp4Mux.remuxToMp4(ds, mp4File)
             } finally {
                 runCatching { ds.close() }
             }
-        }.getOrNull()?.ok == true
+        }.getOrElse { t ->
+            Mp4Mux.Result(false, "${t.javaClass.simpleName}: ${t.message ?: ""}")
+        }
 
-        if (directMuxOk && mp4File.isFile && mp4File.length() > 0L) {
+        if (directMuxRes.ok && mp4File.isFile && mp4File.length() > 0L) {
             runCatching { cacheDir.deleteRecursively() }
             onLog("直连 HLS 下完并零中转直封 mp4（${humanSize(mp4File.length())}）")
             return@withContext mp4File
         }
+        onLog("直连 HLS 零中转直封 mp4 失败（${directMuxRes.message.ifBlank { "输出为空" }.take(120)}），改走 .ts 合并兜底…")
         runCatching { mp4File.delete() }
 
         // 兜底：若系统 MediaExtractor 不认虚拟流（或 JVM 单测环境），走 FileChannel 零拷贝拼 .ts
@@ -524,6 +528,7 @@ object HlsDownloader {
             onLog("直连 HLS 下完并封装成 mp4（${humanSize(mp4File.length())}）")
             mp4File
         } else {
+            onLog("直连 HLS 封装 mp4 失败（${remux.message.ifBlank { "输出为空" }.take(120)}），保留原始 .ts 文件")
             val directTs = File(outDir, "$baseName.ts")
             if (tsFile.renameTo(directTs)) directTs else tsFile
         }
@@ -595,6 +600,7 @@ object HlsDownloader {
         val needDecrypt = seg.key != null && seg.key.method != "NONE" && !seg.key.uri.isNullOrBlank()
         val existingOffset = if (!needDecrypt && tmp.isFile && tmp.length() > 0L) tmp.length() else 0L
         var deltaThisAttempt = 0L
+        var strippedDiff = 0
 
         return try {
             val reqBuilder = NetClient.browserRequest(seg.uri, referer = referer, cookie = cookie, accept = "*/*")
@@ -618,7 +624,6 @@ object HlsDownloader {
                 val writeBuf = ioBufs.writeBuf
 
                 var written = 0L
-                var strippedDiff = 0
                 if (needDecrypt) {
                     val k = seg.key!!
                     val spec = keyCache[k.uri]
@@ -634,6 +639,9 @@ object HlsDownloader {
                     }
                     // 128KB 大块直调 cipher.update/doFinal，绕过 CipherInputStream 内部 512B 硬编码缓冲（JNI 跨越直降 256 倍）
                     val decBuf = ioBufs.decBuf
+                    val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    var rawReadBytes = 0L
+                    var truncated = false
                     try {
                         body.byteStream().use { rawIn ->
                             FileOutputStream(tmp).use { fos ->
@@ -682,29 +690,44 @@ object HlsDownloader {
                                 while (true) {
                                     val n = rawIn.read(readBuf)
                                     if (n <= 0) break
+                                    rawReadBytes += n
                                     val outLen = cipher.update(readBuf, 0, n, decBuf, 0)
                                     emitDecrypted(decBuf, outLen)
                                 }
-                                val finalLen = cipher.doFinal(decBuf, 0)
-                                emitDecrypted(decBuf, finalLen)
+                                if (contentLen > 0L && rawReadBytes < contentLen) {
+                                    truncated = true
+                                } else {
+                                    val finalLen = cipher.doFinal(decBuf, 0)
+                                    emitDecrypted(decBuf, finalLen)
 
-                                if (!headerFlushed) {
-                                    if (headLen <= 0) return StreamSegResult(ok = false, error = "空分片")
-                                    val skip = if (stripFakeTs) findFakeHeaderOffset(headBuf, headLen) else 0
-                                    strippedDiff = skip
-                                    val cleanLen = headLen - skip
-                                    wPos = writeBuffered(fos, writeBuf, wPos, headBuf, skip, cleanLen)
-                                    written += cleanLen
-                                    deltaThisAttempt += cleanLen
-                                    onChunkBytes(cleanLen.toLong())
+                                    if (!headerFlushed) {
+                                        if (headLen <= 0) return StreamSegResult(ok = false, error = "空分片")
+                                        val skip = if (stripFakeTs) findFakeHeaderOffset(headBuf, headLen) else 0
+                                        strippedDiff = skip
+                                        val cleanLen = headLen - skip
+                                        wPos = writeBuffered(fos, writeBuf, wPos, headBuf, skip, cleanLen)
+                                        written += cleanLen
+                                        deltaThisAttempt += cleanLen
+                                        onChunkBytes(cleanLen.toLong())
+                                    }
+                                    if (wPos > 0) fos.write(writeBuf, 0, wPos)
+                                    if (unflush > 0L) onChunkBytes(unflush)
                                 }
-                                if (wPos > 0) fos.write(writeBuf, 0, wPos)
-                                if (unflush > 0L) onChunkBytes(unflush)
                             }
                         }
                     } catch (e: Throwable) {
                         ioBufs.resetAesCipher()
                         throw e
+                    }
+                    if (truncated) {
+                        ioBufs.resetAesCipher()
+                        runCatching { tmp.delete() }
+                        return StreamSegResult(
+                            ok = false,
+                            bytesWritten = written,
+                            bytesDelta = 0L,
+                            error = "加密分片截断（已收 ${humanSize(rawReadBytes)}/${humanSize(contentLen)}）"
+                        )
                     }
                 } else {
                     val append = existingOffset > 0L && resp.code == 206
@@ -720,7 +743,7 @@ object HlsDownloader {
                         FileOutputStream(tmp, append).use { fos ->
                             var wPos = 0
                             if (!append) {
-                                // 首段先读至多 4KB 做伪 PNG 头对齐（零拷贝切片）
+                                // 首段先读至多 16KB 做伪 PNG 头对齐（零拷贝切片）
                                 var headLen = 0
                                 while (headLen < headBuf.size) {
                                     val n = ins.read(headBuf, headLen, headBuf.size - headLen)
@@ -761,13 +784,17 @@ object HlsDownloader {
                         }
                     }
 
-                    // 校验是否被中途截断（如果服务器声明了 Content-Length 且扣除剥离头后仍未写满，留着 .tmp 交给下次 Range 续传）
+                    // 校验是否被中途截断；若本片剥离过伪图片头，本地偏移与服务端错位，直接删除 .tmp 重下
                     val minExpected = if (expectedTotal > 0L) expectedTotal - strippedDiff else -1L
                     if (minExpected > 0L && written < minExpected) {
+                        if (strippedDiff > 0) {
+                            runCatching { tmp.delete() }
+                        }
                         return StreamSegResult(
                             ok = false,
                             bytesWritten = written,
-                            bytesDelta = deltaThisAttempt,
+                            bytesDelta = if (strippedDiff > 0) 0L else deltaThisAttempt,
+                            strippedDiff = strippedDiff,
                             error = "连接提前关闭（已收 ${humanSize(written)}/${humanSize(minExpected)}）"
                         )
                     }
@@ -791,13 +818,13 @@ object HlsDownloader {
                 )
             }
         } catch (t: Throwable) {
-            // 未加密且已写入部分字节时保留 .tmp 供下次 Range 续传；加密分片或 0 字节则删除
-            if (needDecrypt || !tmp.isFile || tmp.length() <= 0L) {
+            // 未加密、未剥离伪头且已写入部分字节时保留 .tmp 供下次 Range 续传；加密分片、剥离过伪头或 0 字节则删除
+            if (needDecrypt || strippedDiff > 0 || !tmp.isFile || tmp.length() <= 0L) {
                 runCatching { tmp.delete() }
             }
             StreamSegResult(
                 ok = false,
-                bytesDelta = deltaThisAttempt,
+                bytesDelta = if (needDecrypt || strippedDiff > 0) 0L else deltaThisAttempt,
                 error = "${t.javaClass.simpleName}: ${t.message ?: ""}".take(90)
             )
         }
@@ -936,12 +963,12 @@ object HlsDownloader {
 
     /**
      * 部分 CDN 把 MPEG-TS 分片伪装成 `.png`/`.jpg`/`.gif` 并在头部塞入假图片字节。
-     * 若开头已是 0x47 直接原样返回；否则在前 4KB 内扫描连续 188 字节间隔的 0x47 同步头并剥离前置垃圾。
+     * 若开头已是 0x47 直接原样返回；否则在前 16KB 内扫描连续 188 字节间隔的 0x47 同步头并剥离前置垃圾。
      */
     internal fun findFakeHeaderOffset(raw: ByteArray, length: Int = raw.size): Int {
         if (length < 188) return 0
         if (raw[0] == 0x47.toByte()) return 0
-        val limit = minOf(length - 188, 4096)
+        val limit = minOf(length - 188, 16384)
         for (i in 1 until limit) {
             if (raw[i] == 0x47.toByte() && raw[i + 188] == 0x47.toByte()) {
                 if (i + 376 >= length || raw[i + 376] == 0x47.toByte()) {

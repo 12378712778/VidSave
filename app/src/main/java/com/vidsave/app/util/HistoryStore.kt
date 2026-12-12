@@ -129,8 +129,8 @@ object HistoryStore {
             )
         }
         val json = arr.toString()
-        cache = CacheSnapshot(json, trimmed, buildIndex(trimmed))
         prefs(context).edit().putString(KEY, json).apply()
+        cache = CacheSnapshot(json, trimmed, buildIndex(trimmed))
     }
 
     /** 记录一条，同 URL 覆盖（保留原来的下载状态） */
@@ -226,7 +226,6 @@ object HistoryStore {
         write(context, merged)
     }
 
-    @Synchronized
     fun markStatus(
         context: Context,
         url: String,
@@ -234,33 +233,40 @@ object HistoryStore {
         fileName: String = "",
         sizeBytes: Long = 0L
     ) {
-        val list = all(context).toMutableList()
-        val idx = list.indexOfFirst { it.url == url }
-        if (idx < 0) {
-            // 直接粘链接下载的，顺手补一条记录
-            list.add(
-                0,
-                Item(
-                    url = url,
-                    title = tailOf(url),
-                    pageUrl = "",
-                    kind = kindOfUrl(url),
-                    host = hostOf(url),
-                    foundAt = System.currentTimeMillis(),
-                    status = status,
-                    fileName = fileName,
-                    sizeBytes = sizeBytes
+        val pageUrlForTrust = synchronized(this) {
+            val list = all(context).toMutableList()
+            val idx = list.indexOfFirst { it.url == url }
+            val existingPageUrl = if (idx >= 0) list[idx].pageUrl else ""
+            if (idx < 0) {
+                // 直接粘链接下载的，顺手补一条记录
+                list.add(
+                    0,
+                    Item(
+                        url = url,
+                        title = tailOf(url),
+                        pageUrl = "",
+                        kind = kindOfUrl(url),
+                        host = hostOf(url),
+                        foundAt = System.currentTimeMillis(),
+                        status = status,
+                        fileName = fileName,
+                        sizeBytes = sizeBytes
+                    )
                 )
-            )
-        } else {
-            list[idx] = list[idx].copy(
-                status = status,
-                fileName = fileName.ifBlank { list[idx].fileName },
-                sizeBytes = if (sizeBytes > 0) sizeBytes else list[idx].sizeBytes
-            )
+            } else {
+                list[idx] = list[idx].copy(
+                    status = status,
+                    fileName = fileName.ifBlank { list[idx].fileName },
+                    sizeBytes = if (sizeBytes > 0) sizeBytes else list[idx].sizeBytes
+                )
+            }
+            write(context, list)
+            existingPageUrl
         }
-        write(context, list)
         if (status == STATUS_DONE) {
+            if (pageUrlForTrust.isNotBlank()) {
+                runCatching { DomainTrustStore.recordSuccess(context, pageUrlForTrust) }
+            }
             runCatching { DomainTrustStore.recordSuccess(context, url) }
         }
     }
@@ -292,8 +298,8 @@ object HistoryStore {
 
     @Synchronized
     fun clear(context: Context) {
-        cache = null
         prefs(context).edit().remove(KEY).apply()
+        cache = null
     }
 
     // ---------------------------------------------------------------- 小工具

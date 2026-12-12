@@ -14,9 +14,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.abs
 
 /**
  * 分块加密格式（VSE2），专治大文件。
@@ -597,6 +599,8 @@ object VaultChunked {
 
         private val lruCache = LinkedHashMap<Int, ByteArray>(cacheSlots * 2, 0.75f, true)
         private val prefetchInFlight = HashMap<Int, Future<ByteArray?>>()
+        private val failedChunks = HashSet<Int>()
+        private var lastRequestedIndex: Int = -1
 
         @Volatile
         private var closed = false
@@ -639,8 +643,16 @@ object VaultChunked {
         }
 
         private fun chunkOf(index: Int): ByteArray? {
+            if (closed) return null
+
             val inFlight: Future<ByteArray?>?
             synchronized(cacheLock) {
+                if (closed) return null
+                if (lastRequestedIndex >= 0 && (index < lastRequestedIndex || index > lastRequestedIndex + 1)) {
+                    cancelStalePrefetchLocked(index)
+                }
+                lastRequestedIndex = index
+
                 lruCache[index]?.let { hit ->
                     schedulePrefetchLocked(index + 1)
                     schedulePrefetchLocked(index + 2)
@@ -650,7 +662,16 @@ object VaultChunked {
             }
 
             if (inFlight != null) {
-                val waited = runCatching { inFlight.get() }.getOrNull()
+                if (closed) return null
+                val waited = try {
+                    inFlight.get()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                } catch (_: Throwable) {
+                    null
+                }
+                if (closed) return null
                 if (waited != null) {
                     synchronized(cacheLock) {
                         if (!closed) {
@@ -663,7 +684,9 @@ object VaultChunked {
                 }
             }
 
+            if (closed) return null
             val bytes = synchronized(mainLock) {
+                if (closed) return null
                 val f = raf ?: return null
                 decryptChunkReusable(f, header, index, key, mainCipher, mainEncBuf)
             } ?: return null
@@ -678,6 +701,17 @@ object VaultChunked {
             return bytes
         }
 
+        private fun cancelStalePrefetchLocked(currentIndex: Int) {
+            val it = prefetchInFlight.entries.iterator()
+            while (it.hasNext()) {
+                val (chunkIdx, future) = it.next()
+                if (abs(chunkIdx - currentIndex) > 2) {
+                    runCatching { future.cancel(false) }
+                    it.remove()
+                }
+            }
+        }
+
         private fun putCacheLocked(index: Int, data: ByteArray) {
             lruCache[index] = data
             while (lruCache.size > cacheSlots) {
@@ -688,9 +722,11 @@ object VaultChunked {
 
         private fun schedulePrefetchLocked(nextIndex: Int) {
             if (closed || nextIndex < 0 || nextIndex >= header.chunkCount) return
+            if (failedChunks.contains(nextIndex)) return
             if (lruCache.containsKey(nextIndex) || prefetchInFlight.containsKey(nextIndex)) return
 
             runCatching {
+                val futRef = AtomicReference<Future<ByteArray?>?>(null)
                 val fut = prefetchExecutor.submit(Callable<ByteArray?> {
                     try {
                         if (closed) return@Callable null
@@ -708,12 +744,22 @@ object VaultChunked {
                             synchronized(cacheLock) {
                                 if (!closed) putCacheLocked(nextIndex, data)
                             }
+                        } else if (!closed && !Thread.currentThread().isInterrupted && futRef.get()?.isCancelled != true) {
+                            synchronized(cacheLock) {
+                                if (!closed) failedChunks.add(nextIndex)
+                            }
                         }
                         data
                     } finally {
-                        synchronized(cacheLock) { prefetchInFlight.remove(nextIndex) }
+                        synchronized(cacheLock) {
+                            val current = futRef.get()
+                            if (current == null || prefetchInFlight[nextIndex] === current) {
+                                prefetchInFlight.remove(nextIndex)
+                            }
+                        }
                     }
                 })
+                futRef.set(fut)
                 prefetchInFlight[nextIndex] = fut
             }.onFailure {
                 prefetchInFlight.remove(nextIndex)
@@ -721,18 +767,19 @@ object VaultChunked {
         }
 
         override fun close() {
-            closed = true
-            runCatching { prefetchExecutor.shutdownNow() }
             synchronized(mainLock) {
+                closed = true
                 runCatching { raf?.close() }
                 raf = null
             }
+            runCatching { prefetchExecutor.shutdownNow() }
             openedPrefetchRafs.forEach { runCatching { it.close() } }
             openedPrefetchRafs.clear()
             synchronized(cacheLock) {
                 prefetchInFlight.values.forEach { runCatching { it.cancel(true) } }
                 lruCache.clear()
                 prefetchInFlight.clear()
+                failedChunks.clear()
             }
         }
     }

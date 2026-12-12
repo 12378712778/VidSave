@@ -13,12 +13,14 @@ import android.util.LruCache
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.SeekBar
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -238,28 +240,43 @@ class VaultPlayerActivity : AppCompatActivity() {
             handleGesture(ev)
         }
 
-        // 顶部/底部控制栏避让系统状态栏、挖孔与手势条，防止标题和关闭按钮与状态栏文字重叠
-        val topPadInit = b.topBar.paddingTop
-        val botPadInit = b.bottomBar.paddingBottom
+        // 顶部/底部控制栏及预览框避让系统栏、挖孔与横屏左右安全区
+        val topLeftInit = b.topBar.paddingLeft
+        val topTopInit = b.topBar.paddingTop
+        val topRightInit = b.topBar.paddingRight
+        val topBottomInit = b.topBar.paddingBottom
+        val botLeftInit = b.bottomBar.paddingLeft
+        val botTopInit = b.bottomBar.paddingTop
+        val botRightInit = b.bottomBar.paddingRight
+        val botBottomInit = b.bottomBar.paddingBottom
+        val previewTopMarginInit =
+            (b.previewBox.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin ?: 0
         ViewCompat.setOnApplyWindowInsetsListener(b.root) { _, insets ->
-            val topInset = insets.getInsets(
-                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
-            ).top
-            val botInset = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
             b.topBar.setPadding(
-                b.topBar.paddingLeft,
-                topPadInit + topInset,
-                b.topBar.paddingRight,
-                b.topBar.paddingBottom
+                topLeftInit + safe.left,
+                topTopInit + safe.top,
+                topRightInit + safe.right,
+                topBottomInit
             )
             b.bottomBar.setPadding(
-                b.bottomBar.paddingLeft,
-                b.bottomBar.paddingTop,
-                b.bottomBar.paddingRight,
-                botPadInit + botInset
+                botLeftInit + safe.left,
+                botTopInit,
+                botRightInit + safe.right,
+                botBottomInit + safe.bottom
             )
+            (b.previewBox.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                val targetTop = previewTopMarginInit + safe.top
+                if (lp.topMargin != targetTop) {
+                    lp.topMargin = targetTop
+                    b.previewBox.layoutParams = lp
+                }
+            }
             insets
         }
+        ViewCompat.requestApplyInsets(b.root)
         hideSystemBars()
         syncRotateLabel()
 
@@ -302,13 +319,26 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     override fun onPause() {
         saveCurrentPosition()
+        runCatching { player?.pause() }
+        if (::b.isInitialized) {
+            b.btnPlay.text = "播放"
+        }
+        handler.removeCallbacks(tickRunnable)
         super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         syncRotateLabel()
         hideSystemBars()
+        if (::b.isInitialized) {
+            ViewCompat.requestApplyInsets(b.root)
+        }
     }
 
     override fun onDestroy() {
@@ -480,12 +510,15 @@ class VaultPlayerActivity : AppCompatActivity() {
                 )
                 return@launch
             }
+            tempPath = out.absolutePath
             val info = withContext(previewContext) { inspectAndWarmPreview(out.absolutePath) }
             if (!info.ok) {
-                fail("解密出来了但 ExoPlayer 仍读不了：${hexHead(out)}")
+                val head = hexHead(out)
+                deleteTempAsync(tempPath)
+                tempPath = null
+                fail("解密出来了但 ExoPlayer 仍读不了：$head")
                 return@launch
             }
-            tempPath = out.absolutePath
             startPlayer(info, out.absolutePath)
         }
     }
@@ -722,6 +755,7 @@ class VaultPlayerActivity : AppCompatActivity() {
                 if (boosting) {
                     boosting = false
                     applySpeed(speeds[speedIndex])
+                    fadeOutHint()
                 }
 
                 if (touchMode != TOUCH_NONE) fadeOutHint()
@@ -766,6 +800,8 @@ class VaultPlayerActivity : AppCompatActivity() {
                 p.play()
                 applySpeed(speeds[speedIndex])
                 b.btnPlay.text = "暂停"
+                handler.removeCallbacks(tickRunnable)
+                tick()
             }
         }
     }
@@ -1034,13 +1070,9 @@ class VaultPlayerActivity : AppCompatActivity() {
     }
 
     private fun hideSystemBars() {
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_FULLSCREEN
-            )
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 }

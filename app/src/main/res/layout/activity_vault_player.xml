@@ -40,33 +40,6 @@
         android:textStyle="bold"
         android:visibility="gone" />
 
-    <!-- 拖动进度条时的画面预览 -->
-    <LinearLayout
-        android:id="@+id/previewBox"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="78dp"
-        android:gravity="center"
-        android:orientation="vertical"
-        android:visibility="gone">
-
-        <ImageView
-            android:id="@+id/ivPreview"
-            android:layout_width="156dp"
-            android:layout_height="88dp"
-            android:background="#222222"
-            android:scaleType="centerCrop" />
-
-        <TextView
-            android:id="@+id/tvPreviewTime"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="3dp"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp" />
-    </LinearLayout>
-
     <!-- 顶部栏 -->
     <LinearLayout
         android:id="@+id/topBar"
@@ -115,6 +88,33 @@
             android:text="横屏"
             android:textColor="#FFFFFF"
             android:textSize="12.5sp" />
+    </LinearLayout>
+
+    <!-- 拖动进度条时的画面预览 -->
+    <LinearLayout
+        android:id="@+id/previewBox"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="78dp"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/ivPreview"
+            android:layout_width="156dp"
+            android:layout_height="88dp"
+            android:background="#222222"
+            android:scaleType="centerCrop" />
+
+        <TextView
+            android:id="@+id/tvPreviewTime"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp" />
     </LinearLayout>
 
     <!-- 底部控制栏 -->

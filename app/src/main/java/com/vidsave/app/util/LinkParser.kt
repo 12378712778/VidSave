@@ -25,7 +25,7 @@ object LinkParser {
     }
 
     private val URL_RE =
-        Regex("""https?://[^\s"'<>，。！？、）】」》”’]+""", RegexOption.IGNORE_CASE)
+        Regex("""https?://[^\s"'<>`，。！？、（）【】「」《》“”‘’；：]+""", RegexOption.IGNORE_CASE)
 
     private val NON_VIDEO_EXTS = setOf(
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif",
@@ -42,7 +42,7 @@ object LinkParser {
         // 办公文档与网盘文档
         "feishu.cn", "larksuite.com", "docs.qq.com", "shimo.im", "notion.so",
         "notion.site", "yuque.com", "docs.google.com", "drive.google.com", "kdocs.cn",
-        // 公众号 / 搜素 / 纯文章 / 代码托管
+        // 公众号 / 搜索 / 纯文章 / 代码托管
         "mp.weixin.qq.com", "weixin.qq.com", "baidu.com", "google.com", "bing.com",
         "github.com", "gitlab.com", "stackoverflow.com", "zhuanlan.zhihu.com",
         "jianshu.com", "csdn.net", "juejin.cn", "wikipedia.org", "baike.baidu.com"
@@ -50,7 +50,8 @@ object LinkParser {
 
     /** 多形态大站：禁止写入 L2 域名级白名单，防止首页/搜索页日后被误判为视频 */
     private val MULTI_PURPOSE_HOSTS = setOf(
-        "x.com", "twitter.com", "t.co", "t.me", "telegram.me",
+        "x.com", "twitter.com", "vxtwitter.com", "fxtwitter.com", "fixupx.com",
+        "t.co", "t.me", "telegram.me",
         "youtube.com", "youtu.be", "bilibili.com", "b23.tv",
         "douyin.com", "v.douyin.com", "iesdouyin.com",
         "tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
@@ -66,26 +67,30 @@ object LinkParser {
     )
 
     private val DEDICATED_VIDEO_HOSTS = setOf(
-        "videohost-a.com", "videohost-b.com", "xnxx.com", "videohost-c.com", "videohost-c.ws",
-        "videohost-c.ai", "videohost-d.tv", "avgle.com", "videohost-e1.me", "iwara.tv",
         "rumble.com", "dailymotion.com", "nicovideo.jp", "acfun.cn"
     )
 
     private val X_STATUS_RE = Regex("""/(?:[^/]+|i)/status/\d+""", RegexOption.IGNORE_CASE)
-    private val TG_POST_RE = Regex("""^/(?:c/\d+/)?[a-z0-9_]+/\d+""", RegexOption.IGNORE_CASE)
-    private val VIMEO_VIDEO_RE = Regex("""^/(?:\d+|channels/[^/]+/\d+)""", RegexOption.IGNORE_CASE)
-    private val LIKELY_PATH_RE = Regex(
-        """/(?:v|video|videos|watch|play|player|embed|e|vod|av|movie|clip|media|stream|hls)(?:/|$|\.)""",
+    private val TG_POST_RE =
+        Regex("""^/(?:c/\d+/\d+|s/[a-z0-9_]+/\d+|[a-z0-9_]{3,}/\d+)(?:/|$)""", RegexOption.IGNORE_CASE)
+    private val VIMEO_VIDEO_RE =
+        Regex("""^/(?:\d+|video/\d+|channels/[^/]+/\d+)""", RegexOption.IGNORE_CASE)
+    private val STRONG_VIDEO_PATH_RE = Regex(
+        """/(?:v|video|videos|embed|vod|hls)(?:/|$|\.)""",
         RegexOption.IGNORE_CASE
     )
-    private val LIKELY_HOST_TOKENS = listOf("vod", "tube", "video", "jav", "rou", "stream", "flix", "clip")
+    private val GENERIC_VIDEO_PATH_RE = Regex(
+        """/(?:watch|play|player|e|movie|clip|media|stream)(?:/|$|\.)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val LIKELY_HOST_TOKENS = listOf("vod", "tube", "video", "stream", "flix", "clip")
     private val LIKELY_QUERY_RE = Regex("""(?:^|&)(?:vid|video_id|v|play)=[^&]+""", RegexOption.IGNORE_CASE)
     private val VIDEO_CONTEXT_CUES = listOf(
         "视频", "播放", "高清", "合集", "下载", "分享", "观看", "原画",
         "video", "watch", "clip", "mp4", "m3u8", "reel"
     )
     private val TRACKING_PARAM_PREFIXES = listOf("utm_")
-    private val TRACKING_PARAM_KEYS = setOf("spm", "s", "t", "si", "fbclid", "igshid", "ref", "feature", "from")
+    private val GLOBAL_TRACKING_PARAM_KEYS = setOf("spm", "fbclid", "igshid", "si", "feature")
 
     /** 从一段文本（比如分享出来的整段话）里抠出第一个链接 */
     fun firstUrl(text: String?): String? {
@@ -141,10 +146,10 @@ object LinkParser {
             }
         }
 
-        // 上下文降噪：超过 220 字的长文里只夹了 1 条模糊链接且无视频关键词，99% 是普通文章引用
+        // 上下文降噪：超过 220 字的长文里只夹了 1 条模糊链接且剩余纯文本无视频关键词，99% 是普通文章引用
         if (high.isEmpty() && likely.size == 1 && raw.length > 220) {
-            val lowerRaw = raw.lowercase(Locale.ROOT)
-            val hasCue = VIDEO_CONTEXT_CUES.any { lowerRaw.contains(it) }
+            val plainText = URL_RE.replace(raw, " ").lowercase(Locale.ROOT)
+            val hasCue = VIDEO_CONTEXT_CUES.any { plainText.contains(it) }
             if (!hasCue) {
                 likely.clear()
                 ignored++
@@ -190,13 +195,13 @@ object LinkParser {
         }
 
         when (baseHost) {
-            "x.com", "twitter.com" -> {
+            "x.com", "twitter.com", "vxtwitter.com", "fxtwitter.com", "fixupx.com" -> {
                 return if (X_STATUS_RE.containsMatchIn(path)) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
             "t.me", "telegram.me" -> {
                 return if (TG_POST_RE.containsMatchIn(path)) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
-            "youtube.com" -> {
+            "youtube.com", "music.youtube.com" -> {
                 val ok = path.startsWith("/watch") || path.startsWith("/shorts/") ||
                     path.startsWith("/live/") || path.startsWith("/embed/")
                 return if (ok) VideoConfidence.HIGH else VideoConfidence.IGNORE
@@ -215,6 +220,17 @@ object LinkParser {
                     path.startsWith("/p/") || path.startsWith("/tv/")
                 return if (ok) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
+            "facebook.com" -> {
+                val ok = path.startsWith("/reel/") || path.startsWith("/reels/") ||
+                    path.startsWith("/watch") || path.contains("/videos/")
+                return if (ok) VideoConfidence.HIGH else VideoConfidence.IGNORE
+            }
+            "weibo.com" -> {
+                return if (path.startsWith("/tv/show/")) VideoConfidence.HIGH else VideoConfidence.IGNORE
+            }
+            "video.weibo.com" -> {
+                return if (path.length > 1 || query.isNotEmpty()) VideoConfidence.HIGH else VideoConfidence.IGNORE
+            }
             "xiaohongshu.com" -> {
                 val ok = path.startsWith("/explore/") || path.startsWith("/discovery/item/")
                 return if (ok) VideoConfidence.HIGH else VideoConfidence.IGNORE
@@ -223,14 +239,17 @@ object LinkParser {
                 val ok = path.startsWith("/short-video/") || path.startsWith("/f/")
                 return if (ok) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
-            "vimeo.com" -> {
+            "vimeo.com", "player.vimeo.com" -> {
                 return if (VIMEO_VIDEO_RE.containsMatchIn(path)) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
             "twitch.tv" -> {
                 val ok = path.contains("/videos/") || path.contains("/clip/")
                 return if (ok) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
-            "reddit.com" -> {
+            "clips.twitch.tv" -> {
+                return if (path.length > 1) VideoConfidence.HIGH else VideoConfidence.IGNORE
+            }
+            "reddit.com", "old.reddit.com" -> {
                 return if (path.contains("/comments/")) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
         }
@@ -240,17 +259,22 @@ object LinkParser {
 
         // L4：路径 / 域名 / 参数启发式打分（>=2 分为 LIKELY，否则 IGNORE）
         var score = 0
-        if (LIKELY_PATH_RE.containsMatchIn(path)) score += 2
+        if (STRONG_VIDEO_PATH_RE.containsMatchIn(path)) {
+            score += 2
+        } else if (GENERIC_VIDEO_PATH_RE.containsMatchIn(path)) {
+            score += 1
+        }
         if (LIKELY_HOST_TOKENS.any { baseHost.contains(it) }) score += 1
         if (LIKELY_QUERY_RE.containsMatchIn(query)) score += 1
         return if (score >= 2) VideoConfidence.LIKELY else VideoConfidence.IGNORE
     }
 
-    /** 补全协议：//host → https://host；裸域名 → https://裸域名 */
+    /** 补全协议：//host → https://host；裸域名 → https://裸域名；协议头统一小写 */
     fun normalize(url: String): String {
         val u = url.trim()
         return when {
-            u.startsWith("https://") || u.startsWith("http://") -> u
+            u.startsWith("https://", ignoreCase = true) -> "https://" + u.substring(8)
+            u.startsWith("http://", ignoreCase = true) -> "http://" + u.substring(7)
             u.startsWith("//") -> "https:$u"
             u.contains(".") && !u.contains(" ") -> "https://$u"
             else -> u
@@ -272,17 +296,26 @@ object LinkParser {
         return BLACKLIST_HOSTS.any { h == it || h.endsWith(".$it") }
     }
 
-    /** 剥离追踪参数生成去重键，避免同一视频带不同 utm/spm/s 参数反复弹窗 */
+    /** 剥离追踪参数生成去重键，避免同一视频带不同 utm/spm 等参数反复弹窗，同时不误伤普通站点视频 ID 参数 */
     fun dedupKey(url: String): String {
         val uri = runCatching { URI(normalize(url)) }.getOrNull() ?: return url.lowercase(Locale.ROOT)
         val host = (uri.host ?: "").lowercase(Locale.ROOT)
+        val baseHost = stripHostPrefix(host)
+        val isXHost = baseHost == "x.com" || baseHost.endsWith(".x.com") ||
+            baseHost == "twitter.com" || baseHost.endsWith(".twitter.com") ||
+            baseHost == "vxtwitter.com" || baseHost == "fxtwitter.com" || baseHost == "fixupx.com"
+        val isYouTubeHost = baseHost == "youtube.com" || baseHost.endsWith(".youtube.com") ||
+            baseHost == "youtu.be"
         val path = (uri.rawPath ?: "").trimEnd('/')
         val keptParams = (uri.rawQuery ?: "")
             .split('&')
             .filter { it.isNotBlank() }
             .filterNot { kv ->
                 val k = kv.substringBefore('=').lowercase(Locale.ROOT)
-                k in TRACKING_PARAM_KEYS || TRACKING_PARAM_PREFIXES.any { k.startsWith(it) }
+                k in GLOBAL_TRACKING_PARAM_KEYS ||
+                    TRACKING_PARAM_PREFIXES.any { k.startsWith(it) } ||
+                    (isXHost && (k == "s" || k == "t")) ||
+                    (isYouTubeHost && k == "t")
             }
             .sorted()
             .joinToString("&")

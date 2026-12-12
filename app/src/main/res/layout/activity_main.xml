@@ -98,7 +98,7 @@
             android:minHeight="36dp" />
     </LinearLayout>
 
-    <!-- 并发队列卡片区（超出 3 条自动限高滚动，永不挤压底部工具栏和日志框） -->
+    <!-- 并发队列卡片区（按窗口可用高度动态限高滚动，小屏与弹键盘时保底留足底部快捷栏与日志框） -->
     <LinearLayout
         android:id="@+id/queueBox"
         android:layout_width="match_parent"
@@ -157,6 +157,7 @@
 
     <!-- 极简快捷文字栏（原位） -->
     <LinearLayout
+        android:id="@+id/quickBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
@@ -240,7 +241,7 @@
         android:layout_height="0dp"
         android:layout_marginTop="8dp"
         android:layout_weight="1"
-        android:minHeight="100dp"
+        android:minHeight="80dp"
         android:background="@drawable/bg_log"
         android:padding="12dp">
 
