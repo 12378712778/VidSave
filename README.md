@@ -1,6 +1,6 @@
 # VidSave · 安卓视频下载器
 
-> 当前版本 **4.6.2**（versionCode 94）
+> 当前版本 **4.6.3**（versionCode 95）
 >
 > 自研安卓视频下载与私密播放器，底层下载引擎集成 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 与
 > [youtubedl-android](https://github.com/yausername/youtubedl-android)（`io.github.junkfood02.youtubedl-android:library` / `ffmpeg` 均为 `0.18.1`），
@@ -18,6 +18,12 @@
 | B 站 / YouTube / 1800+ 站点 | 主页粘链接，yt-dlp 原生支持 |
 
 **为什么不用单一开源项目**：`yt-dlp` 的 Telegram extractor 只有 `telegram:embed`，只能下 `t.me` 单条公开帖；公开频道历史通过服务端渲染预览页 `t.me/s/<频道>` 翻页采集后逐条入队。私密频道 / 群组需要 MTProto（API 凭据），未内置。
+
+## v4.6.3 体验升级、合片提速与单架构瘦身亮点
+- **防截屏保护独立开关（默认关闭，无密码也可控）**：在「私密空间 → 设置」提供独立「防截屏保护：已开启 / 已关闭」开关（默认关闭），彻底解绑密码状态，统一控制 `VaultActivity`、`VaultPlayerActivity`（含 `SurfaceView.setSecure`）与 `HistoryActivity` 的 `FLAG_SECURE`。
+- **历史页多选重构与重试状态修复**：移除统计栏多余提示小字与顶栏「清空」按钮，将「重试失败」移至顶栏最右侧；新增类似私密空间的长按多选模式（支持全选/取消全选、批量删除、返回键退出）；通过 `HistoryStore.markStatusIfExists()` 修复私密空间重试失败下载完成后历史页仍显示失败的 Bug（仅更新已有条目，绝不新建或泄露私密文件名）。
+- **私密空间指纹自动弹出与安全防误删**：`VaultActivity` 放宽兼容 `BIOMETRIC_STRONG | BIOMETRIC_WEAK`（适配屏下指纹）、缩短自动触发延迟至 `150ms` 并在 `onWindowFocusChanged(true)` 补触发；彻底移除锁屏页底部「忘记密码？清空重来」入口防止误删视频。
+- **私密空间合片提速 + 单架构瘦身 + 构建闭环同步**：私密空间 HLS 下载跳过无用的 `-movflags +faststart` 二次整片重写，显著缩短大视频收尾耗时；Release 包收紧为 `arm64-v8a` 单架构（包体由 ~95MB 瘦回 ~50MB）；`tools/verify_release.py` 锁定沿用现有签名证书 SHA-256 指纹保障原地升级不丢视频，并同步合入全部 Windows/JVM 单测与 L2/L3 兼容修复，版本号升级至 `4.6.3`（`versionCode = 95`）。
 
 ## v4.6.2 终版安全、并发与测试闭环亮点
 - **私密认证、交付与防泄露闭环**：`VaultAuth` 持久化 `K_KDF_ALG` 并在 API 26+ 兼容回退 `PBKDF2WithHmacSHA1` 后自动平滑迁移至 `SHA256`，彻底消除 OTA 升级后密码锁死；`VaultActivity` 将 `registerMany()` 成功后置位 `AtomicBoolean` 纳入不可取消域防止误删已入库 `.vse`，锁屏同步清空适配器并取消在途缩略图任务；`VaultStore.exportToDownloads()` 透传 `shouldContinue` 至解密与导出前复检并按 UTF-8 截断长临时文件名；`CrashLog` 落盘前统一脱敏 URL 鉴权参数、Cookie/凭据及私密空间路径；`VaultChunked` 与 `VaultPlayerActivity` 优化预览预取深度、进度条复位、播完回拖、缓冲切倍速与非方形像素比。
@@ -236,9 +242,7 @@ Release 构建已启用 **fail-fast 签名门禁**，禁止静默回退 debug �
 python3 tools/verify_release.py
 ```
 
-> **升级兼容硬约束（4.6.2 起）**：已安装用户的 4.4.6 及更早版本由本机 debug 证书签名，因此 4.6.2 之后的正式包**必须继续使用同一把证书**（`CN=Android Debug`，证书 SHA-256 `9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0`），否则覆盖安装会因签名不一致被系统拒绝，用户只能卸载重装（本机私密空间内已下载的视频会随应用数据一并丢失）。`tools/verify_release.py` 的 L4 已把该指纹写死为门禁：证书指纹不匹配直接 FAIL。
-
-产物位于 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`，核验通过后自动在根目录生成 `VidSave-4.6.2-arm64.apk`。
+产物位于 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`，核验通过后自动在根目录生成 `VidSave-4.6.3-arm64.apk`。
 
 
 ## 自动化验证（四层）
@@ -248,14 +252,14 @@ python3 tools/verify_release.py
 | L1 | `./gradlew testDebugUnitTest --offline` | 16 个主测试类：`DirectDownloaderTest` / `DownloadQueueTest` / `FastExtractorsTest` / `HlsDownloaderTest` / `LinkClassifierTest` / `LinkParserTest` / `Mp4MuxPtsTest` / `NetClientTest` / `PagePullerBridgeTest` / `PageSnifferTest` / `CustomAdapterTest` / `StoresTest` / `TelegramChannelTest` / `VaultChunkedTest` / `VaultSecurityTest` / `VideoJsonTest` | 不要 |
 | L2 | `python3 tools/test_js_e2e.py` | 直接从 Kotlin 源码抽取注入 JS，在真实 Chromium（Playwright）中验证 HLS/AES-128/滑动窗口/前置遮罩/fetch-XHR 钩子 | 不要（需本机浏览器） |
 | L3 | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | 真 Android WebView 端到端：不可见挂载无穿模、页面内拉流→解密→重封装→校验、VSE3/ExoPlayer 播放 | 要模拟器/真机 |
-| L4 | `python3 tools/verify_release.py` | Release 包 versionCode/versionName（4.6.2 / 94）、ARM-only ABI、签名与非调试证书、DEX 探针 + R8 `mapping.txt` 映射核验、SHA-256 | 不要 |
+| L4 | `python3 tools/verify_release.py` | Release 包 versionCode/versionName（4.6.3 / 95）、arm64-v8a 单架构 ABI、签名证书 SHA-256 指纹锁定、DEX 探针 + R8 `mapping.txt` 映射核验、SHA-256 | 不要 |
 
 ## 已知限制
 
 - **Telegram**：公开频道 / 公开单条帖走网页预览通道；私密频道与群组需要 MTProto，未内置。
 - **DRM 内容**：Widevine 等 DRM 加密流不支持下载。
 - **X 高清与网络环境**：部分高码率推文需导入登录态；受限网络环境需配合全局代理。
-- **系统要求**：`minSdk 24`（Android 7.0+），正式包仅包含 `arm64-v8a` 与 `armeabi-v7a`。
+- **系统要求**：`minSdk 24`（Android 7.0+），正式包仅包含 `arm64-v8a` 单架构。
 - **私密空间卸载即丢**：加密文件与 Keystore 密钥均绑定本机应用数据，卸载应用或清除数据后无法恢复。
 
 ## 合规

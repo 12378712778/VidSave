@@ -8,10 +8,8 @@ import android.content.MutableContextWrapper
 import android.os.Build
 import android.os.Bundle
 import android.view.ContextThemeWrapper
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.widget.FrameLayout
 import com.vidsave.app.R
 import java.lang.ref.WeakReference
 import java.util.Collections
@@ -41,10 +39,6 @@ object WindowSniffer {
     private var hostRef: WeakReference<Activity>? = null
 
     private val mountedViews = WeakHashMap<Activity, MutableSet<View>>()
-
-    private class TouchTransparentContainer(context: Context) : FrameLayout(context) {
-        override fun dispatchTouchEvent(ev: MotionEvent?): Boolean = false
-    }
 
     private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -104,7 +98,7 @@ object WindowSniffer {
             mountedViews.remove(activity)?.toList().orEmpty()
         }
         for (v in toRemove) {
-            detachViewAndContainer(v)
+            detachView(v)
             resetContext(v)
         }
     }
@@ -118,7 +112,7 @@ object WindowSniffer {
             val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
             // 完全透明：用户看不见，但 view 仍然 VISIBLE + attached，
             // document.visibilityState / IntersectionObserver 照常工作。
-            // 不抢焦点、不吃触摸，免得挡住上层界面。
+            // 不抢焦点、不吃触摸，直接挂在 android.R.id.content 最底层（保持 view.parent == content）。
             view.alpha = 0f
             view.isFocusable = false
             view.isClickable = false
@@ -127,8 +121,6 @@ object WindowSniffer {
                 view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             }
             if (view.parent == null) {
-                // 铁律：必须直接挂在 android.R.id.content 的 index 0（最底层、被不透明界面盖住），
-                // 不能包一层容器，否则 L3 结构断言与 document.visibilityState 同时失效。
                 root.addView(
                     view,
                     0,
@@ -156,19 +148,13 @@ object WindowSniffer {
                 if (set.isEmpty()) it.remove()
             }
         }
-        detachViewAndContainer(view)
+        detachView(view)
         resetContext(view)
     }
 
-    private fun detachViewAndContainer(view: View) {
+    private fun detachView(view: View) {
         runCatching {
-            val parent = view.parent as? ViewGroup
-            if (parent is TouchTransparentContainer) {
-                parent.removeView(view)
-                (parent.parent as? ViewGroup)?.removeView(parent)
-            } else {
-                parent?.removeView(view)
-            }
+            (view.parent as? ViewGroup)?.removeView(view)
         }
     }
 

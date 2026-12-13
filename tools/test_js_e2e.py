@@ -110,16 +110,33 @@ def fill_list(js: str, urls: list[str]) -> str:
     return js.replace("[$arr]", arr)
 
 
+def read_js_max_unacked_msg_bytes() -> int:
+    """从 PagePuller.kt 动态解析 JS_MAX_UNACKED_MSG_BYTES（回退 36 MiB）。"""
+    default_val = 36 * 1024 * 1024
+    try:
+        src = read_src(PAGE_PULLER)
+        m = re.search(r"JS_MAX_UNACKED_MSG_BYTES\s*=\s*([0-9L_\s*]+)", src)
+        if m:
+            parts = [int(p.strip().rstrip("Ll").replace("_", "")) for p in m.group(1).split("*") if p.strip()]
+            if parts:
+                val = 1
+                for p in parts:
+                    val *= p
+                return val
+    except Exception:
+        pass
+    return default_val
+
+
 def fill_pull(js: str, urls: list[str], nonce: str = TEST_NONCE) -> str:
-    """把源码里的 Kotlin 插值占位 `[$arr]` 与 `"$nonce"` 换成真实 URL 数组与测试 nonce。"""
+    """把源码里的 Kotlin 插值占位 `[$arr]`、`"$nonce"` 与 `$JS_MAX_UNACKED_MSG_BYTES` 换成真实值。"""
     out = fill_list(js, urls)
     if '"$nonce"' not in out:
         raise RuntimeError('pullJs 里没有找到 Kotlin 插值占位 "$nonce"')
     out = out.replace('"$nonce"', js_quote(nonce))
-    # Kotlin 编译期常量插值：JS_MAX_UNACKED_MSG_BYTES = 36L * 1024 * 1024（PagePuller.kt:71）
-    out = out.replace("$JS_MAX_UNACKED_MSG_BYTES", str(36 * 1024 * 1024))
-    if "$JS_MAX_UNACKED_MSG_BYTES" in out:
-        raise RuntimeError("pullJs 里仍有未替换的 Kotlin 常量插值")
+    max_unacked = str(read_js_max_unacked_msg_bytes())
+    out = out.replace("${JS_MAX_UNACKED_MSG_BYTES}", max_unacked)
+    out = out.replace("$JS_MAX_UNACKED_MSG_BYTES", max_unacked)
     return out
 
 

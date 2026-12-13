@@ -1,13 +1,16 @@
 package com.vidsave.app
 
+import android.graphics.Color
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -23,7 +26,7 @@ import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
 import com.vidsave.app.util.MediaExport
 import com.vidsave.app.util.MotionFx
-import com.vidsave.app.util.VaultAuth
+import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.WindowSniffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,7 +37,7 @@ import kotlinx.coroutines.withContext
 /**
  * 抓取历史。X 官方不给观看记录，这里存的是本应用自己抓到过的媒体地址。
  *
- * 支持搜索、按状态筛选、失败一键全重试、已完成公开视频点击直播，以及下载中条目的实时进度条。
+ * 支持搜索、按状态筛选、失败一键全重试、已完成公开视频点击直播、长按多选批量删除，以及下载中条目的实时进度条。
  */
 class HistoryActivity : AppCompatActivity() {
 
@@ -57,12 +60,25 @@ class HistoryActivity : AppCompatActivity() {
     private var activeDialog: AlertDialog? = null
     private val missedProgressReloaded = HashSet<String>()
 
+    private var selectMode = false
+    private val selectedMap = LinkedHashMap<String, String>()
+    private var selectedBgColor: Int = Color.TRANSPARENT
+
+    private val backPressedCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            exitSelectMode()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         b = ActivityHistoryBinding.inflate(layoutInflater)
         setContentView(b.root)
         EdgeToEdgeHelper.applySystemBarPadding(b.root)
         syncSecureFlag()
+
+        selectedBgColor = ContextCompat.getColor(this, R.color.brand_light)
+        onBackPressedDispatcher.addCallback(this, backPressedCallback)
 
         adapter = Adapter()
         b.list.layoutManager = LinearLayoutManager(this)
@@ -71,10 +87,14 @@ class HistoryActivity : AppCompatActivity() {
         (b.list.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
         b.list.adapter = adapter
 
-        b.tvBack.setOnClickListener { finish() }
-        b.tvClearAll.setOnClickListener { confirmClear() }
+        b.tvBack.setOnClickListener {
+            if (selectMode) exitSelectMode() else finish()
+        }
         b.tvRetryFailed.setOnClickListener { confirmRetryFailed() }
         b.tvFilter.setOnClickListener { cycleFilter() }
+        b.tvSelectAll.setOnClickListener { toggleSelectAll() }
+        b.tvDeleteSelected.setOnClickListener { confirmDeleteSelected() }
+        b.tvCancelSelect.setOnClickListener { exitSelectMode() }
         MotionFx.attachPressScale(b.tvFilter, 0.95f)
         MotionFx.attachPressScale(b.tvRetryFailed, 0.95f)
 
@@ -120,7 +140,7 @@ class HistoryActivity : AppCompatActivity() {
     }
 
     private fun syncSecureFlag() {
-        if (VaultAuth.isConfigured(this)) {
+        if (Prefs.vaultPrivacyMask(this)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -181,7 +201,17 @@ class HistoryActivity : AppCompatActivity() {
                 "X 官方不给观看记录，这里留着你自己抓到过的"
             } else {
                 val failPart = if (failed > 0) " · 失败 $failed 条" else ""
-                "共 ${allItems.size} 条 · 已下载 $done 条$failPart · 点已下载项播放 · 长按删一条"
+                "共 ${allItems.size} 条 · 已下载 $done 条$failPart"
+            }
+
+            if (selectMode) {
+                val existingKeys = allItems.mapTo(HashSet(allItems.size * 2 + 4)) {
+                    LinkParser.dedupKey(it.url)
+                }
+                selectedMap.keys.retainAll(existingKeys)
+                if (allItems.isEmpty()) {
+                    exitSelectMode()
+                }
             }
 
             applyFilter()
@@ -236,6 +266,9 @@ class HistoryActivity : AppCompatActivity() {
             }
 
             adapter.applyDiff(filtered, diff)
+            if (selectMode) {
+                updateSelectUi()
+            }
             if (!hasPlayedCascade && filtered.isNotEmpty()) {
                 hasPlayedCascade = true
                 MotionFx.runStaggerCascade(b.list)
@@ -294,35 +327,87 @@ class HistoryActivity : AppCompatActivity() {
         )
     }
 
-    private fun confirmClear() {
-        if (allItems.isEmpty()) {
-            toast("本来就是空的")
+    private fun enterSelectMode(item: HistoryStore.Item) {
+        if (!selectMode) {
+            selectMode = true
+            selectedMap.clear()
+            backPressedCallback.isEnabled = true
+        }
+        selectedMap[LinkParser.dedupKey(item.url)] = item.url
+        updateSelectUi()
+        adapter.notifySelectionChanged()
+    }
+
+    private fun toggleSelect(item: HistoryStore.Item) {
+        val key = LinkParser.dedupKey(item.url)
+        if (selectedMap.containsKey(key)) {
+            selectedMap.remove(key)
+        } else {
+            selectedMap[key] = item.url
+        }
+        updateSelectUi()
+        adapter.notifySelectionChanged()
+    }
+
+    private fun isAllVisibleSelected(): Boolean {
+        val visible = adapter.currentItems()
+        if (visible.isEmpty()) return false
+        return visible.all { selectedMap.containsKey(LinkParser.dedupKey(it.url)) }
+    }
+
+    private fun toggleSelectAll() {
+        val visible = adapter.currentItems()
+        if (visible.isEmpty()) return
+        if (isAllVisibleSelected()) {
+            for (item in visible) {
+                selectedMap.remove(LinkParser.dedupKey(item.url))
+            }
+        } else {
+            for (item in visible) {
+                selectedMap[LinkParser.dedupKey(item.url)] = item.url
+            }
+        }
+        updateSelectUi()
+        adapter.notifySelectionChanged()
+    }
+
+    private fun exitSelectMode() {
+        if (!selectMode) return
+        selectMode = false
+        selectedMap.clear()
+        backPressedCallback.isEnabled = false
+        updateSelectUi()
+        adapter.notifySelectionChanged()
+    }
+
+    private fun updateSelectUi() {
+        b.selectBar.visibility = if (selectMode) View.VISIBLE else View.GONE
+        if (!selectMode) return
+        val count = selectedMap.size
+        b.tvSelectCount.text = "已选 $count 项"
+        b.tvSelectAll.text = if (isAllVisibleSelected()) "取消全选" else "全选"
+        b.tvDeleteSelected.isEnabled = count > 0
+        b.tvDeleteSelected.alpha = if (count > 0) 1f else 0.4f
+    }
+
+    private fun confirmDeleteSelected() {
+        val urls = selectedMap.values.toList()
+        if (urls.isEmpty()) {
+            toast("请先选择要删除的记录")
             return
         }
         showManagedDialog(
             AlertDialog.Builder(this)
-                .setTitle("清空历史？")
-                .setMessage("只删记录，不动已经存进私密空间的视频。")
-                .setPositiveButton("清空") { _, _ ->
-                    lifecycleScope.launch {
-                        withContext(Dispatchers.IO) { HistoryStore.clear(this@HistoryActivity) }
-                        reload()
-                        toast("已清空")
-                    }
-                }
-                .setNegativeButton("取消", null)
-        )
-    }
-
-    private fun confirmDelete(item: HistoryStore.Item) {
-        showManagedDialog(
-            AlertDialog.Builder(this)
-                .setTitle("删掉这条记录？")
-                .setMessage(item.title)
+                .setTitle("删除所选记录？")
+                .setMessage("将删除已选的 ${urls.size} 条历史记录，不动已保存的视频文件。")
                 .setPositiveButton("删除") { _, _ ->
                     lifecycleScope.launch {
-                        withContext(Dispatchers.IO) { HistoryStore.delete(this@HistoryActivity, item.url) }
+                        val removed = withContext(Dispatchers.IO) {
+                            HistoryStore.deleteMany(this@HistoryActivity, urls)
+                        }
+                        exitSelectMode()
                         reload()
+                        toast("已删除 $removed 条记录")
                     }
                 }
                 .setNegativeButton("取消", null)
@@ -360,6 +445,7 @@ class HistoryActivity : AppCompatActivity() {
 
         // inner class 里不能有 companion object，用实例字段
         private val payloadProgress = "payload_progress"
+        private val payloadSelect = "payload_select"
 
         private val data = ArrayList<HistoryStore.Item>()
         private val keyToIndex = HashMap<String, Int>()
@@ -369,6 +455,12 @@ class HistoryActivity : AppCompatActivity() {
         private val progressMap = HashMap<String, Int>()
 
         fun currentItems(): List<HistoryStore.Item> = ArrayList(data)
+
+        fun notifySelectionChanged() {
+            if (data.isNotEmpty()) {
+                notifyItemRangeChanged(0, data.size, payloadSelect)
+            }
+        }
 
         fun applyDiff(items: List<HistoryStore.Item>, diff: DiffUtil.DiffResult) {
             data.clear()
@@ -447,19 +539,34 @@ class HistoryActivity : AppCompatActivity() {
                 }
 
                 v.btnAction.setOnClickListener { download(item) }
-                v.root.setOnClickListener(
-                    if (item.status == HistoryStore.STATUS_DONE) {
-                        View.OnClickListener { openPublicDownload(item) }
-                    } else {
-                        null
-                    }
-                )
                 v.root.setOnLongClickListener {
-                    confirmDelete(item)
+                    if (!selectMode) {
+                        enterSelectMode(item)
+                    } else {
+                        toggleSelect(item)
+                    }
                     true
                 }
 
+                bindSelection(item)
                 bindProgress(item.status, progress)
+            }
+
+            fun bindSelection(item: HistoryStore.Item) {
+                val isSelected = selectMode && selectedMap.containsKey(LinkParser.dedupKey(item.url))
+                v.cbSelect.visibility = if (selectMode) View.VISIBLE else View.GONE
+                v.cbSelect.isChecked = isSelected
+                v.btnAction.visibility = if (selectMode) View.GONE else View.VISIBLE
+                v.root.setBackgroundColor(if (isSelected) selectedBgColor else Color.TRANSPARENT)
+
+                if (selectMode) {
+                    v.root.setOnClickListener { toggleSelect(item) }
+                } else if (item.status == HistoryStore.STATUS_DONE) {
+                    v.root.setOnClickListener { openPublicDownload(item) }
+                } else {
+                    v.root.setOnClickListener(null)
+                    v.root.isClickable = false
+                }
             }
 
             fun bindProgress(status: String, progress: Int?) {
@@ -501,10 +608,18 @@ class HistoryActivity : AppCompatActivity() {
             position: Int,
             payloads: MutableList<Any>
         ) {
-            if (payloads.contains(payloadProgress)) {
+            if (payloads.isNotEmpty()) {
                 val item = data[position]
-                holder.bindProgress(item.status, progressMap[LinkParser.dedupKey(item.url)])
-                return
+                var handled = false
+                if (payloads.contains(payloadProgress)) {
+                    holder.bindProgress(item.status, progressMap[LinkParser.dedupKey(item.url)])
+                    handled = true
+                }
+                if (payloads.contains(payloadSelect)) {
+                    holder.bindSelection(item)
+                    handled = true
+                }
+                if (handled) return
             }
             super.onBindViewHolder(holder, position, payloads)
         }

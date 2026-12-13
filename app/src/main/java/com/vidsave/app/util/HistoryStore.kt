@@ -147,7 +147,6 @@ object HistoryStore {
                 }
             )
         }
-        // Android org.json 会把 “/” 转义成 “\/”，落盘文件里保留原始 URL 更利于排查，且仍是合法 JSON
         return arr.toString().replace("\\/", "/")
     }
 
@@ -404,6 +403,52 @@ object HistoryStore {
     }
 
     /**
+     * 仅当历史表中已经存在匹配 [url]（或非空 [pageUrl]）的记录时才更新其状态并返回 true；
+     * 若不存在则什么也不做直接返回 false（绝不新建条目，也不泄露私密文件名）。
+     */
+    fun markStatusIfExists(
+        context: Context,
+        url: String,
+        status: String,
+        pageUrl: String? = null,
+        fileName: String? = null,
+        sizeBytes: Long? = null
+    ): Boolean {
+        val cleanUrl = url.trim()
+        val cleanPage = pageUrl?.trim().orEmpty()
+        if (cleanUrl.isBlank() && cleanPage.isBlank()) return false
+        val targetKey = if (cleanUrl.isNotBlank()) LinkParser.dedupKey(cleanUrl) else ""
+        val pageKey = if (cleanPage.isNotBlank()) LinkParser.dedupKey(cleanPage) else ""
+        val matchedPageUrl = synchronized(lock) {
+            val list = snapshotLocked(context).items.toMutableList()
+            val idx = list.indexOfFirst { item ->
+                (cleanUrl.isNotBlank() && matchesUrlOrKey(item, cleanUrl, targetKey)) ||
+                    (cleanPage.isNotBlank() && matchesUrlOrKey(item, cleanPage, pageKey))
+            }
+            if (idx < 0) return@synchronized null
+            val old = list[idx]
+            list[idx] = old.copy(
+                status = status,
+                fileName = fileName?.takeIf { it.isNotBlank() } ?: old.fileName,
+                sizeBytes = sizeBytes?.takeIf { it > 0L } ?: old.sizeBytes
+            )
+            writeLocked(context, list)
+            old.pageUrl
+        } ?: return false
+
+        if (status == STATUS_DONE) {
+            val trustPage = matchedPageUrl.ifBlank { cleanPage }
+            if (trustPage.isNotBlank()) {
+                runCatching { DomainTrustStore.recordSuccess(context, trustPage) }
+            }
+            if (cleanUrl.isNotBlank()) {
+                runCatching { DomainTrustStore.recordSuccess(context, cleanUrl) }
+            }
+        }
+        return true
+    }
+
+    /**
      * 把进程重启或异常中断后遗留的「下载中…」重置成「失败」，避免历史页永远卡在「排队中」点不动。
      * [activeUrls] 里的 URL 正在当前队列中运行、排队或待恢复，保持不动。
      */
@@ -433,6 +478,28 @@ object HistoryStore {
         synchronized(lock) {
             val list = snapshotLocked(context).items
             writeLocked(context, list.filterNot { matchesUrlOrKey(it, url, targetKey) })
+        }
+    }
+
+    /** 批量删除指定 URL 集合的历史条目（按 dedupKey 匹配，一次原子落盘），返回实际删除条数 */
+    fun deleteMany(context: Context, urls: Collection<String>): Int {
+        val targets = urls.mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+        if (targets.isEmpty()) return 0
+        val targetSet = targets.toHashSet()
+        val targetKeys = targets.mapTo(HashSet(targets.size * 2 + 4)) { LinkParser.dedupKey(it) }
+        return synchronized(lock) {
+            val list = snapshotLocked(context).items
+            val kept = list.filterNot { item ->
+                item.url in targetSet ||
+                    LinkParser.dedupKey(item.url) in targetKeys ||
+                    (item.pageUrl.isNotBlank() &&
+                        (item.pageUrl in targetSet || LinkParser.dedupKey(item.pageUrl) in targetKeys))
+            }
+            val removed = list.size - kept.size
+            if (removed > 0) {
+                writeLocked(context, kept)
+            }
+            removed
         }
     }
 

@@ -150,6 +150,8 @@ class DownloadEngine(
             host.log("目标：${task.hint ?: FormatUtil.redactUrl(url)}")
             if (vaultId == null) {
                 HistoryStore.markStatus(context, url, HistoryStore.STATUS_DOWNLOADING)
+            } else {
+                HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_DOWNLOADING, pageUrl = task.referer)
             }
 
             // 每个阶段都写日志 + 刷新通知，避免卡住时只剩一句「准备中…」
@@ -307,6 +309,8 @@ class DownloadEngine(
                 host.failed(message)
                 if (vaultId == null) {
                     HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                } else {
+                    HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
                 }
                 queue.markFailed(task.id, message)
                 return@withContext
@@ -333,6 +337,8 @@ class DownloadEngine(
                 pausedCleanupMeta.remove(task.id)
                 if (vaultId == null) {
                     HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                } else {
+                    HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
                 }
                 host.log("已取消，未完成的残片已清理")
             } else {
@@ -350,6 +356,8 @@ class DownloadEngine(
             pausedCleanupMeta.remove(task.id)
             if (vaultId == null) {
                 HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+            } else {
+                HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
             }
             val message = runner.friendlyError(e.message ?: e.javaClass.simpleName, useCookies)
             queue.markFailed(task.id, message)
@@ -378,6 +386,8 @@ class DownloadEngine(
             pausedCleanupMeta.remove(task.id)
             if (vaultId == null) {
                 HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+            } else {
+                HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
             }
             host.log("任务已取消，已中止交付并清理残片")
             return@withContext false
@@ -404,6 +414,7 @@ class DownloadEngine(
             queue.markDone(task.id)
             queue.clearCancelled(task.id)
             pausedCleanupMeta.remove(task.id)
+            HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_DONE, pageUrl = task.referer)
 
             host.log("已存入私密空间（${item.sizeText()}）")
             host.log("这里看不到：去左下角「🔒 私密」")
@@ -490,6 +501,8 @@ class DownloadEngine(
         )
         if (vaultId == null) {
             HistoryStore.markStatus(context, task.url, HistoryStore.STATUS_FAILED)
+        } else {
+            HistoryStore.markStatusIfExists(context, task.url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
         }
     }
 
@@ -690,6 +703,8 @@ class DownloadEngine(
             val msg = "这个频道列不出帖子（私密频道、关了网页预览，或者没挂代理）"
             if (!privateMode) {
                 HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
+            } else {
+                HistoryStore.markStatusIfExists(context, originalUrl, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
             }
             queue.markFailed(task.id, msg)
             host.failed(msg)
@@ -705,6 +720,8 @@ class DownloadEngine(
             val msg = "这个频道最近的帖子里没有视频"
             if (!privateMode) {
                 HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
+            } else {
+                HistoryStore.markStatusIfExists(context, originalUrl, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
             }
             queue.markFailed(task.id, msg)
             host.failed(msg)
@@ -713,6 +730,8 @@ class DownloadEngine(
 
         if (!privateMode) {
             HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
+        } else {
+            HistoryStore.markStatusIfExists(context, originalUrl, HistoryStore.STATUS_DONE, pageUrl = task.referer)
         }
         host.launchWorkers()
         return true
@@ -954,7 +973,8 @@ class DownloadEngine(
                 onProgress = onLine,
                 qualityPref = Prefs.qualityPref(context),
                 sourceKey = sourceKey,
-                context = context
+                context = context,
+                faststart = (vaultId == null)
             )
         } catch (e: HlsDownloader.SecurityBlockedException) {
             Log.w(TAG, "HLS download blocked by security policy: ${e.message}")

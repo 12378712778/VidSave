@@ -10,7 +10,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -400,7 +399,8 @@ object HlsDownloader {
         onProgress: (Float, Long, String?) -> Unit,
         qualityPref: String = Prefs.QUALITY_BEST,
         sourceKey: String? = null,
-        context: Context? = null
+        context: Context? = null,
+        faststart: Boolean = true
     ): File? = withContext(Dispatchers.IO) {
         if (!isAllowedDerivedUrl(playlistUrl, playlistUrl)) {
             val msg = "直连 HLS 播放列表地址非法或非公网地址，已拒绝下载"
@@ -801,8 +801,6 @@ object HlsDownloader {
                                         if (!res.ok) {
                                             firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")
                                             aborted.set(true)
-                                            // 不再立刻 cancelChildren：让正在写的分片写完落盘，
-                                            // 否则已下分片会被取消掉，断点续传承诺失效（其余 worker 下一轮循环即退出）
                                             return@async false
                                         }
                                         onSegSuccess(res.bytesWritten)
@@ -888,12 +886,7 @@ object HlsDownloader {
 
             val totalSegBytes = mediaFiles.sumOf { if (it.isFile) it.length() else 0L } +
                 (if (!multiInitLayout) singleInitBytes?.size?.toLong() ?: 0L else 0L)
-            // JVM 单测里 StatFs 走 android.jar 默认值（0），此时回退到 File.usableSpace，真机行为不变
-            val availableBytes = runCatching { StatFs(outDir.absolutePath).availableBytes }
-                .getOrDefault(0L)
-                .takeIf { it > 0L }
-                ?: outDir.usableSpace.takeIf { it > 0L }
-                ?: Long.MAX_VALUE
+            val availableBytes = availableBytesOf(outDir)
             val enoughForFfmpegFaststart = availableBytes >= totalSegBytes * 2L + 64L * 1024L * 1024L
             val enoughForFfmpeg = availableBytes >= totalSegBytes + 64L * 1024L * 1024L
             val enoughForTsRelay = availableBytes >= totalSegBytes * 2L + 64L * 1024L * 1024L
@@ -998,8 +991,8 @@ object HlsDownloader {
 
                         if (concatReady) {
                             onProgress(99.8f, -1L, "正在无损封装 MP4…")
-                            val useFaststart = enoughForFfmpegFaststart
-                            if (!useFaststart) {
+                            val useFaststart = faststart && enoughForFfmpegFaststart
+                            if (faststart && !enoughForFfmpegFaststart) {
                                 onLog("磁盘剩余空间较紧，ffmpeg 跳过 faststart 以节省峰值空间…")
                             }
                             val ffRes = try {
@@ -1130,8 +1123,8 @@ object HlsDownloader {
                     runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
                 }?.usable == true
                 if (canFfmpegSingle) {
-                    val availNow = runCatching { StatFs(outDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
-                    val useFaststart = availNow >= totalSegBytes * 2L + 64L * 1024L * 1024L
+                    val availNow = availableBytesOf(outDir)
+                    val useFaststart = faststart && availNow >= totalSegBytes * 2L + 64L * 1024L * 1024L
                     val ffRes = try {
                         remuxWithFfmpeg(
                             context = context,
@@ -1217,6 +1210,11 @@ object HlsDownloader {
             }
         }
     }
+
+    private fun availableBytesOf(dir: File): Long =
+        runCatching { StatFs(dir.absolutePath).availableBytes.takeIf { it > 0L } }.getOrNull()
+            ?: dir.usableSpace.takeIf { it > 0L }
+            ?: Long.MAX_VALUE
 
     /** 使用 FileChannel.transferTo 零拷贝合并分片，绕过 JVM 堆拷贝，大视频合片提速数倍 */
     private suspend fun mergeMediaFilesToTs(

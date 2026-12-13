@@ -89,8 +89,8 @@ object NetClient {
         override fun intercept(chain: Interceptor.Chain): Response {
             var request = chain.request()
             val initialHost = request.url.host
-            // IP 字面量不会走 Dns.lookup：入口补一道零 DNS 校验，防止 127.0.0.1 / 内网 IP 直连绕过 SSRF 拦截
-            if (isPrivateOrLocalHost(initialHost) &&
+            if (blockPrivateRedirect &&
+                isPrivateOrLocalHost(initialHost) &&
                 !(allowLoopbackForTest && isLoopbackHostname(initialHost))
             ) {
                 throw UnknownHostException("Blocked non-public address for host: $initialHost")
@@ -357,14 +357,14 @@ object NetClient {
         val call = customClient.newCall(req)
         val resp = executeCallCancellable(call, customClient)
         val handle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-            // 只在协程被取消（cause 非空）时中断底层 Call；正常完成时由 finally 里的 dispose 注销
-            if (cause == null) return@invokeOnCompletion
-            runCatching {
-                customClient.dispatcher.executorService.execute {
+            if (cause != null) {
+                runCatching {
+                    customClient.dispatcher.executorService.execute {
+                        runCatching { call.cancel() }
+                    }
+                }.onFailure {
                     runCatching { call.cancel() }
                 }
-            }.onFailure {
-                runCatching { call.cancel() }
             }
         }
         return try {

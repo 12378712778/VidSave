@@ -71,9 +71,9 @@ object Prefs {
         p(context).edit().putBoolean(K_SAVE_TO_VAULT, value).apply()
     }
 
-    /** 私密空间与播放器是否开启防窥（FLAG_SECURE：禁截屏、多任务切后台黑屏）。默认开启 */
+    /** 是否开启防截屏保护（FLAG_SECURE：禁止截屏、录屏及多任务切后台模糊/黑屏），统一作用于私密空间、播放器与历史页，不依赖密码状态。默认关闭 */
     fun vaultPrivacyMask(context: Context): Boolean =
-        p(context).getBoolean(K_VAULT_PRIVACY_MASK, true)
+        p(context).getBoolean(K_VAULT_PRIVACY_MASK, false)
 
     fun setVaultPrivacyMask(context: Context, value: Boolean) {
         p(context).edit().putBoolean(K_VAULT_PRIVACY_MASK, value).apply()

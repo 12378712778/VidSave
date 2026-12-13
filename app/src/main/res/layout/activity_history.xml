@@ -45,26 +45,80 @@
             android:background="?android:attr/selectableItemBackground"
             android:paddingStart="10dp"
             android:paddingTop="8dp"
-            android:paddingEnd="10dp"
+            android:paddingEnd="2dp"
             android:paddingBottom="8dp"
             android:text="重试失败"
             android:textColor="@color/brand"
             android:textSize="12.5sp"
             android:textStyle="bold"
             android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- 多选批量操作条 -->
+    <LinearLayout
+        android:id="@+id/selectBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/brand_light"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="16dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="4dp"
+        android:visibility="gone">
 
         <TextView
-            android:id="@+id/tvClearAll"
+            android:id="@+id/tvSelectCount"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="已选 0 项"
+            android:textColor="@color/brand_dark"
+            android:textSize="12.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvSelectAll"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:background="?android:attr/selectableItemBackground"
-            android:paddingStart="10dp"
-            android:paddingTop="8dp"
+            android:paddingStart="8dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="6dp"
+            android:text="全选"
+            android:textColor="@color/brand"
+            android:textSize="12.5sp" />
+
+        <TextView
+            android:id="@+id/tvDeleteSelected"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="?android:attr/selectableItemBackground"
+            android:paddingStart="8dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="6dp"
+            android:text="删除所选"
+            android:textColor="#D32F2F"
+            android:textSize="12.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvCancelSelect"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="?android:attr/selectableItemBackground"
+            android:paddingStart="8dp"
+            android:paddingTop="6dp"
             android:paddingEnd="2dp"
-            android:paddingBottom="8dp"
-            android:text="清空"
-            android:textSize="12sp"
-            android:textColor="?android:attr/textColorSecondary" />
+            android:paddingBottom="6dp"
+            android:text="取消"
+            android:textColor="?android:attr/textColorSecondary"
+            android:textSize="12.5sp" />
     </LinearLayout>
 
     <TextView

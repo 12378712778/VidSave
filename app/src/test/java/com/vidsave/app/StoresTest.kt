@@ -531,10 +531,11 @@ class StoresTest {
 
     @Test
     fun prefs_privacySortAndPlaybackPosition() {
-        assertTrue(Prefs.vaultPrivacyMask(context))
-        Prefs.setVaultPrivacyMask(context, false)
+        // 4.6.3 起防截屏保护改为独立开关，默认关闭（与密码状态解绑）
         assertFalse(Prefs.vaultPrivacyMask(context))
         Prefs.setVaultPrivacyMask(context, true)
+        assertTrue(Prefs.vaultPrivacyMask(context))
+        Prefs.setVaultPrivacyMask(context, false)
 
         assertEquals(Prefs.SORT_TIME, Prefs.vaultSortMode(context))
         Prefs.setVaultSortMode(context, Prefs.SORT_SIZE)

@@ -141,7 +141,7 @@ class VaultChunkedDataSource private constructor(
      * 让 ExoPlayer 的多次 open/close/seek 全部共享热缓存；播放结束时调用 [release] 统一释放。
      */
     @UnstableApi
-    class Factory private constructor(
+    class Factory internal constructor(
         private val file: File,
         private val header: VaultChunked.Header,
         private val kekOverride: SecretKey?

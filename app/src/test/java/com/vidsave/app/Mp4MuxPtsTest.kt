@@ -74,7 +74,7 @@ class Mp4MuxPtsTest {
         // 音频重复 PTS 保持严格递增
         assertEquals(0L, norm.normalize(1, 1_000_000L))
         assertEquals(1L, norm.normalize(1, 1_000_000L))
-        // 4.6.0 起：< 50ms 的音频微抖动按单轨 +1us 钳位（避免 0.5ms 抖动污染视频轨同步基准）
+        // 音频 < 50ms 微抖动走 +1us 钳位
         assertEquals(2L, norm.normalize(1, 999_500L))
 
         // 视频允许 B 帧小幅乱序（< 1s），且保持非负

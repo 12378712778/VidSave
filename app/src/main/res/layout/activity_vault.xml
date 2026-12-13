@@ -100,22 +100,10 @@
                 android:visibility="gone" />
 
             <TextView
-                android:id="@+id/tvForgot"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="22dp"
-                android:background="?android:attr/selectableItemBackground"
-                android:padding="8dp"
-                android:text="忘记密码？清空重来"
-                android:textColor="?android:attr/textColorSecondary"
-                android:textSize="12sp"
-                android:visibility="gone" />
-
-            <TextView
                 android:id="@+id/tvLockBack"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="22dp"
                 android:background="?android:attr/selectableItemBackground"
                 android:padding="8dp"
                 android:text="← 返回"

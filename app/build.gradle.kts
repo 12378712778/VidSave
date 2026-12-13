@@ -15,7 +15,7 @@ kotlin {
 /**
  * 模拟器联调开关。
  *
- * 正式发包（assembleRelease）永远只带 ARM 两个 ABI；只有本地跑 x86_64 模拟器时
+ * 正式发包（assembleRelease）永远只带 arm64-v8a；只有本地跑 x86_64 模拟器时
  * 才用 `-Pvidsave.emu=true` 临时给 debug 构建放开 x86_64 —— 这样模拟器能装，
  * 而 release 包里绝不会混进 x86_64。
  */
@@ -85,10 +85,10 @@ android {
         applicationId = "com.vidsave.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 94
-        versionName = "4.6.2"
+        versionCode = 95
+        versionName = "4.6.3"
 
-        // ABI 过滤下沉到各 buildType：release 固定 ARM，debug 才可能临时带 x86_64
+        // ABI 过滤下沉到各 buildType：release 固定 arm64-v8a，debug 才可能临时带 x86_64
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -117,19 +117,19 @@ android {
                 null
             }
 
-            // 铁律：正式包只允许 arm64-v8a / armeabi-v7a
+            // 铁律：正式包只允许 arm64-v8a（去掉 32 位 armeabi-v7a 瘦身）
             ndk {
-                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+                abiFilters += listOf("arm64-v8a")
             }
         }
 
         debug {
-            // 本地 x86_64 模拟器联调时才放开；平时与 release 保持同一组 ARM ABI
+            // 本地 x86_64 模拟器联调时才放开；平时与 release 保持同一组 arm64-v8a
             ndk {
                 abiFilters += if (emuBuild) {
                     listOf("x86_64", "arm64-v8a")
                 } else {
-                    listOf("arm64-v8a", "armeabi-v7a")
+                    listOf("arm64-v8a")
                 }
             }
         }

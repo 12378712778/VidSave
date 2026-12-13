@@ -312,7 +312,7 @@ class VaultPlayerActivity : AppCompatActivity() {
     }
 
     private fun syncSecureFlag() {
-        val secure = VaultAuth.isConfigured(this) || Prefs.vaultPrivacyMask(this)
+        val secure = Prefs.vaultPrivacyMask(this)
         if (secure) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {

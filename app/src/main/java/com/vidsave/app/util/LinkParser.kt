@@ -95,7 +95,7 @@ object LinkParser {
     )
     private val GLOBAL_TRACKING_PARAM_KEYS = hashSetOf("spm", "fbclid", "igshid", "si", "feature")
     private val WEB_HLS_SITE_RE = Regex("""^(?:[a-z0-9-]+\.)?example-media\.[a-z]{2,10}$""", RegexOption.IGNORE_CASE)
-    private val VIDEO_CODE_RE = Regex("""(?<![a-z0-9])([a-z]{2,8}[0-9]{0,3}-(?:ppv-)?\d{3,8})(?![a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val VIDEO_CODE_RE = Regex("""(?<![a-z0-9])([a-z][a-z0-9]{1,7}(?:-[a-z]{2,6})?-\d{3,8})(?![a-z0-9])""", RegexOption.IGNORE_CASE)
 
     /** 从一段文本（比如分享出来的整段话）里抠出第一个链接 */
     fun firstUrl(text: String?): String? {

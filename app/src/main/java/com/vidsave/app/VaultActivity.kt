@@ -200,7 +200,6 @@ class VaultActivity : AppCompatActivity() {
         b.tvSubNovaPickCancel.setOnClickListener { exitPickForSubNovaMode() }
         b.btnUnlock.setOnClickListener { onPrimary() }
         b.btnFingerprint.setOnClickListener { askFingerprint() }
-        b.tvForgot.setOnClickListener { confirmWipe() }
 
         val ime = android.widget.TextView.OnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_DONE) {
@@ -302,6 +301,13 @@ class VaultActivity : AppCompatActivity() {
         if (unlocked) {
             refresh()
         } else if (configured && VaultAuth.hasPassword(this)) {
+            maybeScheduleAutoFingerprint()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !unlocked && configured && VaultAuth.hasPassword(this)) {
             maybeScheduleAutoFingerprint()
         }
     }
@@ -421,7 +427,7 @@ class VaultActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 设置菜单（防窥 / 缩略图 / 密码）
 
     private fun applyPrivacyMask() {
-        if (VaultAuth.isConfigured(this) || Prefs.vaultPrivacyMask(this)) {
+        if (Prefs.vaultPrivacyMask(this)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -445,7 +451,7 @@ class VaultActivity : AppCompatActivity() {
             "导入本地视频" to { startImportVideos() },
             "导字幕（发送到 SubNova）" to { showSendToSubNovaPicker() },
             "列表缩略图：${if (thumbOn) "已开启" else "已关闭"}" to { toggleThumbnails() },
-            "防窥模糊：${if (privacyOn) "已开启" else "已关闭"}" to { togglePrivacyMask() },
+            "防截屏保护：${if (privacyOn) "已开启" else "已关闭"}" to { togglePrivacyMask() },
             (if (hasPwd) "修改密码" else "设置密码") to { showChangePasswordDialog() }
         )
         val opts = items.map { it.first }.toTypedArray()
@@ -463,7 +469,10 @@ class VaultActivity : AppCompatActivity() {
         val next = !Prefs.vaultPrivacyMask(this)
         Prefs.setVaultPrivacyMask(this, next)
         applyPrivacyMask()
-        toast(if (next) "已开启防窥模糊（禁止截屏与后台预览）" else "已关闭防窥模糊")
+        toast(
+            if (next) "已开启防截屏保护（私密空间、播放器与历史页将禁止截屏与后台预览）"
+            else "已关闭防截屏保护（私密空间、播放器与历史页已允许截屏）"
+        )
     }
 
     private fun makePasswordInput(hintText: String): EditText = EditText(this).apply {
@@ -726,23 +735,28 @@ class VaultActivity : AppCompatActivity() {
                 BiometricManager.BIOMETRIC_SUCCESS
 
     private fun canBiometric(): Boolean =
-        canStrongBiometric()
+        BiometricManager.from(this)
+            .canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+            ) == BiometricManager.BIOMETRIC_SUCCESS
 
     private fun canAuthenticateForLegacyUpgrade(): Boolean =
         canStrongBiometric() || canDeviceCredentialFallback()
 
     private fun maybeScheduleAutoFingerprint() {
         if (!::b.isInitialized) return
-        b.root.removeCallbacks(autoFingerprintRunnable)
-        if (!unlocked &&
-            biometricOk &&
-            !autoPrompted &&
-            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-            VaultAuth.cooldownRemainingMs(this) <= 0L
+        if (unlocked ||
+            !biometricOk ||
+            autoPrompted ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+            VaultAuth.cooldownRemainingMs(this) > 0L
         ) {
-            autoPrompted = true
-            b.root.postDelayed(autoFingerprintRunnable, 450)
+            return
         }
+        autoPrompted = true
+        b.root.removeCallbacks(autoFingerprintRunnable)
+        b.root.postDelayed(autoFingerprintRunnable, 150)
     }
 
     private fun showLockScreen() {
@@ -766,7 +780,6 @@ class VaultActivity : AppCompatActivity() {
             b.btnFingerprint.visibility = View.GONE
             b.layoutPwd.visibility = View.GONE
             b.layoutPwd2.visibility = View.GONE
-            b.tvForgot.visibility = View.GONE
             return
         }
 
@@ -783,13 +796,11 @@ class VaultActivity : AppCompatActivity() {
     private fun renderSetup(upgrading: Boolean) {
         if (upgrading && !canAuthenticateForLegacyUpgrade()) {
             b.tvLockTitle.text = "无法验证旧保险库"
-            b.tvLockHint.text = "当前设备没有可用的生物识别或锁屏凭据，无法验证原身份以补设密码。请先恢复系统生物识别/锁屏，或清空重来。"
+            b.tvLockHint.text = "当前设备没有可用的生物识别或锁屏凭据，无法验证原身份以补设密码。请先在系统设置中恢复指纹或锁屏凭据。"
             b.layoutPwd.visibility = View.GONE
             b.layoutPwd2.visibility = View.GONE
             b.btnUnlock.visibility = View.GONE
             b.btnFingerprint.visibility = View.GONE
-            b.tvForgot.text = "清空重来"
-            b.tvForgot.visibility = View.VISIBLE
             return
         }
         b.tvLockTitle.text = if (upgrading) "补一个密码" else "设置密码保护"
@@ -803,12 +814,6 @@ class VaultActivity : AppCompatActivity() {
         b.btnUnlock.visibility = View.VISIBLE
         b.btnUnlock.text = if (upgrading) "保存密码" else "设置密码"
         b.btnFingerprint.visibility = View.GONE
-        if (upgrading) {
-            b.tvForgot.text = "清空重来"
-            b.tvForgot.visibility = View.VISIBLE
-        } else {
-            b.tvForgot.visibility = View.GONE
-        }
     }
 
     /** 已经建过：密码框 + 指纹按钮，两条路都摆在明面上 */
@@ -825,8 +830,6 @@ class VaultActivity : AppCompatActivity() {
         b.btnUnlock.visibility = View.VISIBLE
         b.btnUnlock.text = "用密码解锁"
         b.btnFingerprint.visibility = if (biometricOk) View.VISIBLE else View.GONE
-        b.tvForgot.text = "清空重来"
-        b.tvForgot.visibility = View.VISIBLE
 
         maybeScheduleAutoFingerprint()
     }
@@ -860,7 +863,7 @@ class VaultActivity : AppCompatActivity() {
         val upgradingLegacy = configured && !VaultAuth.hasPassword(this)
         if (upgradingLegacy) {
             if (!canAuthenticateForLegacyUpgrade()) {
-                toast("当前设备无可用生物识别或锁屏凭据，无法免认证接管，请清空重来")
+                toast("请先在系统设置中恢复指纹或锁屏凭据")
                 renderSetup(true)
                 return
             }
@@ -881,7 +884,7 @@ class VaultActivity : AppCompatActivity() {
                 }
                 configured = true
                 applyPrivacyMask()
-                toast(if (upgrading) "密码已保存。请记牢，忘了只能清空" else "已创建。密码记牢，忘了只能清空")
+                toast(if (upgrading) "密码已保存，请妥善保管" else "密码已设置，请妥善保管")
                 enterVault()
             } finally {
                 authBusy = false
@@ -894,7 +897,7 @@ class VaultActivity : AppCompatActivity() {
         val useStrong = canStrongBiometric()
         val useCredential = canDeviceCredentialFallback()
         if (!useStrong && !useCredential) {
-            toast("当前设备无可用生物识别或锁屏凭据，无法免认证接管，请清空重来")
+            toast("请先在系统设置中恢复指纹或锁屏凭据")
             renderSetup(true)
             return
         }
@@ -1018,10 +1021,10 @@ class VaultActivity : AppCompatActivity() {
             }
         )
 
-        if (!canStrongBiometric()) {
+        if (!canBiometric()) {
             biometricOk = false
             b.btnFingerprint.visibility = View.GONE
-            toast("这台设备没有可用的强生物识别，请使用密码解锁")
+            toast("这台设备没有可用的指纹，请使用密码解锁")
             return
         }
         val infoBuilder = BiometricPrompt.PromptInfo.Builder()
@@ -1029,7 +1032,10 @@ class VaultActivity : AppCompatActivity() {
             .setSubtitle("也可以取消，改用密码")
             .setNegativeButtonText("用密码")
             .setConfirmationRequired(false)
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+            )
 
         runCatching { prompt.authenticate(infoBuilder.build()) }
             .onFailure { toast("生物识别不可用：" + (it.message ?: "")) }
@@ -1087,30 +1093,6 @@ class VaultActivity : AppCompatActivity() {
         showLockScreen()
     }
 
-    private fun confirmWipe() {
-        showManagedDialog(
-            AlertDialog.Builder(this)
-                .setTitle("清空私密空间？")
-                .setMessage(
-                    "会删掉里面所有视频，并且一并清掉密码和（如果有的话）遗留的加密密钥。\n\n" +
-                        "这一步不可恢复。"
-                )
-                .setPositiveButton("确定清空") { _, _ ->
-                    lifecycleScope.launch {
-                        withContext(Dispatchers.IO) {
-                            VaultStore.wipeEverything(this@VaultActivity)
-                        }
-                        pendingImportUris = null
-                        configured = false
-                        autoPrompted = false
-                        showLockScreen()
-                        toast("已清空")
-                    }
-                }
-                .setNegativeButton("取消", null)
-                .create()
-        )
-    }
 
     // ---------------------------------------------------------------- 列表 / 搜索 / 排序 / 缓存
 

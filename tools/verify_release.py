@@ -5,10 +5,11 @@ L4：正式发布包的二进制核验。
 
 不改包、不猜，全部按字节查：
   1. output-metadata.json 的 versionCode / versionName（与 app/build.gradle.kts 对齐）
-  2. `lib/` 下只允许 arm64-v8a 与 armeabi-v7a（出现 x86_64 直接判死）
-  3. `classes*.dex` 里能搜到本轮/上轮的关键字符串探针，并支持可选读取 R8 `mapping.txt`
+  2. `lib/` 下只允许 arm64-v8a（出现 x86_64 或 armeabi-v7a 直接判死）
+  3. 签名证书 SHA-256 指纹锁定（防止误换签名导致无法原地覆盖升级）
+  4. `classes*.dex` 里能搜到本轮/上轮的关键字符串探针，并支持可选读取 R8 `mapping.txt`
      配合核验混淆后的核心类符号（兼容开启全量混淆的 Release APK）
-  4. 算 SHA-256，并把包复制成工作区根目录的 `VidSave-<version>-arm64.apk`
+  5. 算 SHA-256，并把包复制成工作区根目录的 `VidSave-<version>-arm64.apk`
 
 跑法：python tools/verify_release.py [版本号] [--mapping <mapping.txt路径>]
 """
@@ -31,18 +32,15 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.2"
-DEFAULT_VERSION_CODE = 94
-ALLOWED_ABI = {"arm64-v8a", "armeabi-v7a"}
-
-# 4.4.6 及更早版本的签名证书（本机 debug 证书，CN=Android Debug）指纹：
-# 4.6.2 起必须继续用同一把证书，否则已安装用户无法原地覆盖升级（只能卸载，视频全丢）。
-EXPECTED_SIGNER_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
+DEFAULT_VERSION_NAME = "4.6.3"
+DEFAULT_VERSION_CODE = 95
+ALLOWED_ABI = {"arm64-v8a"}
+EXPECTED_CERT_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
 
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
 PROBES = [
     "直连快通道命中",               # 2.4.6：X/Telegram 纯 Kotlin 直连快通道
-    "直连 HLS 密钥数超过上限",       # 4.6.2：多密钥播放列表按分片各自取密钥（旧 2.4.5 文案已下线）
+    "直连 HLS 密钥数超过上限",       # 4.6.3：EXT-X-KEY 密钥数上限校验
     "已删除未完成的临时文件",       # 2.4.4：失败清残片
     "滑动窗口新增",                 # 2.4.4：无 ENDLIST 追片
     "分片序号不连续",               # 2.4.4：序号连续性校验
@@ -69,6 +67,7 @@ MAPPING_SYMBOL_PROBES = [
 ]
 
 CLASS_MAP_RE = re.compile(r"^([A-Za-z0-9_.$]+)\s+->\s+([A-Za-z0-9_.$]+):$")
+CERT_SHA256_RE = re.compile(r"certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F:]+)", re.IGNORECASE)
 
 fails: list[str] = []
 
@@ -147,7 +146,7 @@ def find_apksigner() -> str | None:
 
 
 def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None) -> None:
-    """核验 Release APK 已签名，且签名证书指纹与既有安装包(4.4.6)完全一致（保证原地覆盖升级）。"""
+    """核验 Release APK 已签名且证书 SHA-256 指纹与锁定指纹一致（fail-closed，必须通过 apksigner）。"""
     apksigner = find_apksigner()
     if not apksigner:
         ok(
@@ -164,16 +163,14 @@ def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None) -> N
     )
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     ok(proc.returncode == 0, "apksigner 签名完整性校验通过", output.strip().splitlines()[-1] if output.strip() else "exit != 0")
-    signer_sha = None
-    for line in output.splitlines():
-        if "Signer #1 certificate SHA-256 digest" in line:
-            signer_sha = line.split(":", 1)[1].strip().replace(":", "").lower()
-            break
-    ok(
-        signer_sha == EXPECTED_SIGNER_SHA256,
-        "签名证书指纹与既有安装包一致（可原地覆盖升级）",
-        f"期望 {EXPECTED_SIGNER_SHA256}，实际 {signer_sha}",
+    digests = [m.replace(":", "").lower() for m in CERT_SHA256_RE.findall(output)]
+    cert_matched = bool(digests) and all(d == EXPECTED_CERT_SHA256 for d in digests)
+    detail = (
+        f"实际={digests} 期望={EXPECTED_CERT_SHA256}"
+        if digests
+        else "未从 apksigner 输出中解析到证书 SHA-256 指纹"
     )
+    ok(cert_matched, f"Release APK 证书 SHA-256 指纹锁定匹配 ({EXPECTED_CERT_SHA256[:12]}...)", detail)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -227,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         ok(len(dexes) > 0, "APK 里有 dex", str(dexes))
         blob = b"".join(z.read(d) for d in dexes)
 
-    # ---------- 2.5 签名与证书指纹核验（必须与 4.4.6 同一把证书）
+    # ---------- 2.5 签名与证书 SHA-256 指纹锁定核验
     verify_apk_signature(APK, names)
 
     # ---------- 3. 强制读取 R8 mapping.txt 辅助核验混淆后的核心类
