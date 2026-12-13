@@ -739,6 +739,23 @@ class YtDlpRunner(private val context: Context) {
 
         val dst = File(outDir, "$base.mp4")
         log("HLS 落的是 TS 分片，正在重封装成 mp4…")
+        if (HlsDownloader.remuxSingleTsWithFfmpeg(
+                context = context,
+                srcTs = f,
+                dstMp4 = dst,
+                faststart = false,
+                onLog = log,
+                isCancelled = isCancelled
+            )
+        ) {
+            log("重封装完成（ffmpeg 无损，${FormatUtil.humanSize(dst.length())}）")
+            runCatching { f.delete() }
+            return dst
+        }
+        if (isCancelled()) {
+            runCatching { dst.delete() }
+            return f
+        }
         val r = Mp4Mux.remuxToMp4(f, dst, isCancelled)
         return if (r.ok) {
             log("重封装完成（${FormatUtil.humanSize(dst.length())}）")

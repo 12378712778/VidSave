@@ -959,7 +959,7 @@ object HlsDownloader {
 
             // 1. 优先使用内置 ffmpeg concat demuxer 无损直封（零 .ts 中转，省 2x 磁盘，绕开系统 MediaMuxer 写坏 TS->MP4 AAC 音轨的问题）
             val ffmpegUsable = if (context != null && !multiInitLayout && singleInitBytes == null) {
-                withTimeoutOrNull(3_000L) {
+                withTimeoutOrNull(12_000L) {
                     runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
                 }?.usable == true
             } else {
@@ -1119,7 +1119,7 @@ object HlsDownloader {
 
             // 3a. 单 EXT-X-MAP fMP4 落入 Path 3 后，若 ffmpeg 可用，先尝试单文件无损转封装
             if (singleInitBytes != null && context != null) {
-                val canFfmpegSingle = withTimeoutOrNull(3_000L) {
+                val canFfmpegSingle = withTimeoutOrNull(12_000L) {
                     runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
                 }?.usable == true
                 if (canFfmpegSingle) {
@@ -1291,34 +1291,6 @@ object HlsDownloader {
 
         var lastErrLog = ""
 
-        fun shouldRetryWithoutAdtsFilter(errLog: String): Boolean {
-            if (errLog.isBlank()) return false
-            val lower = errLog.lowercase(Locale.ROOT)
-            val forbidden = listOf(
-                "enospc",
-                "no space left on device",
-                "磁盘空间不足",
-                "转封装超时",
-                "启动 ffmpeg 失败",
-                "error parsing adts",
-                "malformed aac",
-                "invalid data found",
-                "packet too small",
-                "error applying bitstream filters",
-                "failed to send packet to filter"
-            )
-            if (forbidden.any { lower.contains(it) }) return false
-            val retryable = listOf(
-                "does not contain any stream",
-                "matches no streams",
-                "not supported",
-                "invalid argument",
-                "not applicable",
-                "incompatible"
-            )
-            return retryable.any { lower.contains(it) }
-        }
-
         fun runOnce(withAdtsFilter: Boolean): Mp4Mux.Result {
             lastErrLog = ""
             runCatching { outFile.delete() }
@@ -1407,6 +1379,180 @@ object HlsDownloader {
         if (first.ok) return first
         if (!shouldRetryWithoutAdtsFilter(lastErrLog)) return first
         return runOnce(withAdtsFilter = false)
+    }
+
+    private fun shouldRetryWithoutAdtsFilter(errLog: String): Boolean {
+        if (errLog.isBlank()) return false
+        val lower = errLog.lowercase(Locale.ROOT)
+        val forbidden = listOf(
+            "enospc",
+            "no space left on device",
+            "磁盘空间不足",
+            "转封装超时",
+            "启动 ffmpeg 失败",
+            "error parsing adts",
+            "malformed aac",
+            "invalid data found",
+            "packet too small",
+            "error applying bitstream filters",
+            "failed to send packet to filter"
+        )
+        if (forbidden.any { lower.contains(it) }) return false
+        val retryable = listOf(
+            "does not contain any stream",
+            "matches no streams",
+            "not supported",
+            "invalid argument",
+            "not applicable",
+            "incompatible"
+        )
+        return retryable.any { lower.contains(it) }
+    }
+
+    private fun looksLikeValidMp4File(file: File): Boolean {
+        if (!file.isFile || file.length() <= 1024L) return false
+        val head = ByteArray(12)
+        val n = runCatching {
+            FileInputStream(file).use { it.read(head) }
+        }.getOrDefault(-1)
+        if (n < 8) return false
+        val box = ((head[4].toInt() and 0xFF) shl 24) or
+            ((head[5].toInt() and 0xFF) shl 16) or
+            ((head[6].toInt() and 0xFF) shl 8) or
+            (head[7].toInt() and 0xFF)
+        return box == 0x66747970 || // ftyp
+            box == 0x6D6F6F76 ||    // moov
+            box == 0x6D646174 ||    // mdat
+            box == 0x66726565 ||    // free
+            box == 0x77696465       // wide
+    }
+
+    /**
+     * 公开单文件 TS 无损转 MP4 方法（供 [YtDlpRunner.maybeRemuxTs] 等调用）：
+     * - 优先使用内置 ffmpeg 无损封装，附带 `-bsf:a aac_adtstoasc`；
+     * - 输出先写入同目录临时 `.mp4`，校验有效后再原子替换到 [dstMp4]；
+     * - 若因非 AAC 音轨触发可重试错误，去掉 `-bsf:a aac_adtstoasc` 重试一次。
+     */
+    fun remuxSingleTsWithFfmpeg(
+        context: Context,
+        srcTs: File,
+        dstMp4: File,
+        faststart: Boolean = false,
+        onLog: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false }
+    ): Boolean {
+        if (!srcTs.isFile || srcTs.length() <= 0L) return false
+        val status = runCatching { FfmpegCheck.status(context) }.getOrNull()
+        if (status?.usable != true) return false
+        val bin = FfmpegCheck.ffmpegBinary(context)
+        if (!bin.isFile || bin.length() <= 0L) return false
+        val ldPath = FfmpegCheck.ldLibraryPath(context)
+
+        val parentDir = dstMp4.parentFile ?: srcTs.parentFile
+        val tmpMp4 = File(parentDir, "${dstMp4.nameWithoutExtension}.ffmpeg_tmp.mp4")
+        var lastErrLog = ""
+
+        fun runOnce(withAdtsFilter: Boolean): Boolean {
+            lastErrLog = ""
+            runCatching { tmpMp4.delete() }
+            val cmd = ArrayList<String>(18).apply {
+                add(bin.absolutePath)
+                add("-y")
+                add("-fflags")
+                add("+genpts")
+                add("-i")
+                add(srcTs.absolutePath)
+                add("-c")
+                add("copy")
+                if (withAdtsFilter) {
+                    add("-bsf:a")
+                    add("aac_adtstoasc")
+                }
+                if (faststart) {
+                    add("-movflags")
+                    add("+faststart")
+                }
+                add(tmpMp4.absolutePath)
+            }
+            val pb = ProcessBuilder(cmd)
+            pb.environment()["LD_LIBRARY_PATH"] = ldPath
+            pb.redirectErrorStream(true)
+            val proc = try {
+                pb.start()
+            } catch (t: Throwable) {
+                lastErrLog = "启动 ffmpeg 失败: ${t.message ?: t.javaClass.simpleName}"
+                return false
+            }
+            val errTail = StringBuilder()
+            val reader = Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader().forEachLine { line ->
+                        if (errTail.length > 2000) errTail.delete(0, 1000)
+                        errTail.append(line).append('\n')
+                    }
+                }
+            }, "vidsave-ffmpeg-single-mux").apply {
+                isDaemon = true
+                start()
+            }
+            val deadlineNs = System.nanoTime() + TimeUnit.MINUTES.toNanos(5)
+            try {
+                while (true) {
+                    if (isCancelled()) {
+                        runCatching { proc.destroyForcibly() }
+                        runCatching { tmpMp4.delete() }
+                        lastErrLog = "ffmpeg 转封装已取消"
+                        return false
+                    }
+                    if (proc.waitFor(200, TimeUnit.MILLISECONDS)) {
+                        break
+                    }
+                    if (System.nanoTime() > deadlineNs) {
+                        runCatching { proc.destroyForcibly() }
+                        runCatching { tmpMp4.delete() }
+                        lastErrLog = "ffmpeg 转封装超时"
+                        return false
+                    }
+                }
+            } finally {
+                runCatching { reader.join(500) }
+            }
+            val exit = proc.exitValue()
+            if (exit == 0 && looksLikeValidMp4File(tmpMp4)) {
+                return true
+            }
+            runCatching { tmpMp4.delete() }
+            lastErrLog = errTail.toString()
+            return false
+        }
+
+        try {
+            var ok = runOnce(withAdtsFilter = true)
+            if (!ok && !isCancelled() && shouldRetryWithoutAdtsFilter(lastErrLog)) {
+                ok = runOnce(withAdtsFilter = false)
+            }
+            if (!ok) {
+                if (lastErrLog.isNotBlank() && !isCancelled()) {
+                    val tail = lastErrLog.trim().lines().lastOrNull().orEmpty().take(120)
+                    onLog("ffmpeg 无损转封装未成功（$tail），尝试系统封装…")
+                }
+                runCatching { tmpMp4.delete() }
+                return false
+            }
+            if (!FormatUtil.atomicMove(tmpMp4, dstMp4)) {
+                runCatching { tmpMp4.delete() }
+                return false
+            }
+            if (dstMp4.exists() && dstMp4.length() > 1024L && looksLikeValidMp4File(dstMp4)) {
+                return true
+            }
+            runCatching { dstMp4.delete() }
+            return false
+        } catch (t: Throwable) {
+            runCatching { tmpMp4.delete() }
+            onLog("ffmpeg 无损转封装异常（${t.message ?: t.javaClass.simpleName}），尝试系统封装…")
+            return false
+        }
     }
 
     private suspend fun downloadSegToFileRetry(
@@ -2368,6 +2514,23 @@ object HlsDownloader {
             if (tryProbe(off)) return off
         }
         return 0
+    }
+
+    /**
+     * 公开外层假图片头剥离助手（供 [PagePuller] 等在 AES-128 解密前剥离外层伪装图片头）。
+     */
+    internal fun stripOuterImageHeaderIfEncrypted(raw: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
+        if (raw.size < 64 || key.isEmpty() || iv.size != 16) return raw
+        if (!startsWithImageMagic(raw, minOf(raw.size, 64))) return raw
+        val offset = detectOuterImageHeaderOffset(
+            prefix = raw,
+            prefixLen = minOf(raw.size, FAKE_HEADER_SCAN_LIMIT),
+            contentLen = raw.size.toLong(),
+            eofReached = raw.size <= FAKE_HEADER_SCAN_LIMIT,
+            spec = SecretKeySpec(key, "AES"),
+            iv = iv
+        )
+        return if (offset in 1 until raw.size) raw.copyOfRange(offset, raw.size) else raw
     }
 
     internal fun extractJsonM3u8(raw: String): String? {

@@ -421,7 +421,14 @@ object PagePuller {
                         }
                     }
                     val raw = Base64.decode(b64, Base64.DEFAULT)
-                    val decoded = if (key == null || keyMethod == "NONE") raw else decrypt(raw, seq)
+                    val k = key
+                    val decoded = if (k == null || keyMethod == "NONE") {
+                        raw
+                    } else {
+                        val ivBytes = keyIv ?: seqToIv(seq)
+                        val encrypted = HlsDownloader.stripOuterImageHeaderIfEncrypted(raw, k, ivBytes)
+                        decrypt(encrypted, seq)
+                    }
                     val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
                     write(plain)
                     nextSeq = seq + 1
@@ -1118,7 +1125,10 @@ object PagePuller {
       if (c === 0xFEFF || c === 0x20 || c === 0x09 || c === 0x0A || c === 0x0D) { i++; continue; }
       break;
     }
-    return s.substring(i);
+    var trimmed = s.substring(i);
+    if (trimmed.indexOf('#EXTM3U') === 0) return trimmed;
+    var idx = s.indexOf('#EXTM3U');
+    return (idx > 0 && idx <= 4096) ? s.substring(idx) : trimmed;
   }
   function wait(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
   function fetchFlex(u){

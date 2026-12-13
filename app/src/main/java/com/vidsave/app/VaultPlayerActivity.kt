@@ -32,10 +32,13 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.vidsave.app.databinding.ActivityVaultPlayerBinding
 import com.vidsave.app.util.CrashLog
 import com.vidsave.app.util.Prefs
@@ -96,6 +99,10 @@ class VaultPlayerActivity : AppCompatActivity() {
 
         /** 控制栏无操作自动隐藏时长 */
         private const val CONTROLS_AUTO_HIDE_MS = 3_000L
+
+        /** 卡帧自救看门狗轮询间隔与触发阈值 */
+        private const val WATCHDOG_INTERVAL_MS = 400L
+        private const val STUCK_RESCUE_THRESHOLD_MS = 1_800L
     }
 
     private data class ChunkedSource(val file: File, val header: VaultChunked.Header)
@@ -124,7 +131,9 @@ class VaultPlayerActivity : AppCompatActivity() {
     private var releasedOnStop = false
     private var resumePlayWhenReady = true
     private var tickCount = 0
-    private var zeroPosStuckSinceMs = 0L
+    private var lastWatchdogPosMs = -1L
+    private var posStuckSinceMs = 0L
+    private var watchdogScheduled = false
     private var audioMutedForStuck = false
     private var lastRenderedSec = -1L
     private var lastDurationSec = -1L
@@ -359,6 +368,7 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     private fun resetPlayback(releasePlayer: Boolean) {
         handler.removeCallbacksAndMessages(null)
+        stopWatchdog()
         resetGestureAndPreviewUi()
         loadJob?.cancel()
         loadJob = null
@@ -422,6 +432,7 @@ class VaultPlayerActivity : AppCompatActivity() {
         }
         handler.removeCallbacks(tickRunnable)
         handler.removeCallbacks(hideControlsRunnable)
+        stopWatchdog()
         super.onPause()
     }
 
@@ -677,11 +688,11 @@ class VaultPlayerActivity : AppCompatActivity() {
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
             val exo = player ?: return
+            syncLoadingUi(exo)
+            syncPlayButtonUi(exo)
             if (state == Player.STATE_READY && !playbackStarted) {
                 playbackStarted = true
-                b.pbLoading.visibility = View.GONE
                 applySpeed(speeds[speedIndex])
-                b.btnPlay.text = if (exo.isPlaying || exo.playWhenReady) "暂停" else "播放"
 
                 val id = currentMediaId
                 val dur = exo.duration
@@ -706,7 +717,8 @@ class VaultPlayerActivity : AppCompatActivity() {
                 updateProgressUi(force = true)
                 val shouldAutoPlay = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && resumePlayWhenReady
                 exo.playWhenReady = shouldAutoPlay
-                b.btnPlay.text = if (shouldAutoPlay) "暂停" else "播放"
+                syncPlayButtonUi(exo)
+                syncLoadingUi(exo)
                 if (shouldAutoPlay) {
                     scheduleControlsAutoHide()
                 } else {
@@ -715,8 +727,18 @@ class VaultPlayerActivity : AppCompatActivity() {
                 prewarmNext()
             }
             if (state == Player.STATE_ENDED) {
+                val hasAudio = runCatching { exo.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO) }.getOrDefault(false)
+                val dur = runCatching { exo.duration }.getOrDefault(0L)
+                val pos = runCatching { exo.currentPosition }.getOrDefault(0L)
+                if (!audioMutedForStuck && hasAudio && dur > 5_000L && pos < 1_000L) {
+                    rescueStuckAudio(exo, 0L)
+                    syncPlayButtonUi(exo)
+                    syncLoadingUi(exo)
+                    return
+                }
                 handler.removeCallbacks(tickRunnable)
                 handler.removeCallbacks(hideControlsRunnable)
+                stopWatchdog()
                 currentMediaId?.let { Prefs.clearPlaybackPosition(this@VaultPlayerActivity, it) }
                 lastSavedPosMs = 0L
                 resumedFromSavedMs = 0L
@@ -726,14 +748,28 @@ class VaultPlayerActivity : AppCompatActivity() {
                 } else {
                     resumePlayWhenReady = false
                     exo.playWhenReady = false
-                    b.btnPlay.text = "播放"
+                    syncPlayButtonUi(exo)
                     setControlsVisible(true, autoHide = false)
                 }
+                return
+            }
+            syncWatchdog(resetCounters = state == Player.STATE_IDLE)
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            val exo = player ?: return
+            syncPlayButtonUi(exo)
+            syncLoadingUi(exo)
+            if (playWhenReady) {
+                syncWatchdog(resetCounters = true)
+            } else {
+                stopWatchdog()
+                handler.removeCallbacks(hideControlsRunnable)
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            b.btnPlay.text = if (isPlaying) "暂停" else "播放"
+            syncPlayButtonUi(player)
             if (isPlaying) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             } else {
@@ -744,9 +780,9 @@ class VaultPlayerActivity : AppCompatActivity() {
                 tick()
                 scheduleControlsAutoHide()
             } else {
-                zeroPosStuckSinceMs = 0L
                 handler.removeCallbacks(hideControlsRunnable)
             }
+            syncWatchdog(resetCounters = false)
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -796,13 +832,13 @@ class VaultPlayerActivity : AppCompatActivity() {
         currentPath = path
         playbackStarted = false
         tickCount = 0
-        zeroPosStuckSinceMs = 0L
         audioMutedForStuck = false
         lastRenderedSec = -1L
         lastDurationSec = -1L
         lastSavedPosMs = -1L
         resumedFromSavedMs = 0L
         handler.removeCallbacks(tickRunnable)
+        stopWatchdog()
 
         if (path == null && chunked == null) {
             fail("没有可播放的媒体源")
@@ -823,14 +859,26 @@ class VaultPlayerActivity : AppCompatActivity() {
             b.surface.setVideoSize(info.width, info.height)
         }
 
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            )
+            .setConstantBitrateSeekingEnabled(true)
+            .setTsExtractorTimestampSearchBytes(600 * 1024)
+
         if (chunked != null) {
             val factory = VaultChunkedDataSource.Factory(chunked.file, chunked.header)
             chunkedFactory = factory
             val mediaItem = MediaItem.fromUri(Uri.parse("vse2://vault/${chunked.header.plainSize}"))
-            val source = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItem)
+            val source = ProgressiveMediaSource.Factory(factory, extractorsFactory)
+                .createMediaSource(mediaItem)
             exo.setMediaSource(source)
         } else {
-            exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(path!!))))
+            val mediaItem = MediaItem.fromUri(Uri.fromFile(File(path!!)))
+            val source = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this), extractorsFactory)
+                .createMediaSource(mediaItem)
+            exo.setMediaSource(source)
         }
 
         // 续播定位提前至 prepare() 之前，直接从断点起播避免首帧二次解码
@@ -843,6 +891,9 @@ class VaultPlayerActivity : AppCompatActivity() {
         runCatching {
             exo.prepare()
             exo.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && resumePlayWhenReady
+            syncPlayButtonUi(exo)
+            syncLoadingUi(exo)
+            syncWatchdog(resetCounters = true)
         }.onFailure {
             fail("打开失败：${it.javaClass.simpleName} — ${it.message}")
         }
@@ -978,10 +1029,13 @@ class VaultPlayerActivity : AppCompatActivity() {
     private fun togglePlay() {
         val p = player ?: return
         runCatching {
-            if (p.isPlaying) {
+            if (p.playWhenReady && p.playbackState != Player.STATE_ENDED) {
+                resumePlayWhenReady = false
                 p.pause()
                 saveCurrentPosition()
-                b.btnPlay.text = "播放"
+                stopWatchdog()
+                syncPlayButtonUi(p)
+                syncLoadingUi(p)
                 handler.removeCallbacks(hideControlsRunnable)
             } else {
                 if (p.playbackState == Player.STATE_ENDED) {
@@ -991,7 +1045,9 @@ class VaultPlayerActivity : AppCompatActivity() {
                 resumePlayWhenReady = true
                 p.play()
                 applySpeed(speeds[speedIndex])
-                b.btnPlay.text = "暂停"
+                syncPlayButtonUi(p)
+                syncLoadingUi(p)
+                syncWatchdog(resetCounters = true)
                 scheduleControlsAutoHide()
             }
         }
@@ -1091,6 +1147,108 @@ class VaultPlayerActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 进度 & 预览
 
     private val tickRunnable = Runnable { tick() }
+    private val stuckWatchdogRunnable = Runnable { runStuckWatchdog() }
+
+    private fun syncPlayButtonUi(exo: ExoPlayer? = player) {
+        if (!::b.isInitialized) return
+        val p = exo ?: run {
+            b.btnPlay.text = "播放"
+            return
+        }
+        val state = p.playbackState
+        b.btnPlay.text = if (!p.playWhenReady || state == Player.STATE_ENDED) "播放" else "暂停"
+    }
+
+    private fun syncLoadingUi(exo: ExoPlayer? = player) {
+        if (!::b.isInitialized) return
+        val p = exo ?: return
+        b.pbLoading.visibility = if (p.playbackState == Player.STATE_BUFFERING && p.playWhenReady) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+    }
+
+    private fun resetWatchdogCounters() {
+        lastWatchdogPosMs = -1L
+        posStuckSinceMs = 0L
+    }
+
+    private fun stopWatchdog() {
+        handler.removeCallbacks(stuckWatchdogRunnable)
+        watchdogScheduled = false
+        resetWatchdogCounters()
+    }
+
+    private fun syncWatchdog(resetCounters: Boolean = false) {
+        if (resetCounters) resetWatchdogCounters()
+        val p = player ?: run {
+            stopWatchdog()
+            return
+        }
+        val state = p.playbackState
+        val shouldRun = !audioMutedForStuck &&
+            p.playWhenReady &&
+            state != Player.STATE_IDLE &&
+            state != Player.STATE_ENDED
+        if (!shouldRun) {
+            stopWatchdog()
+            return
+        }
+        if (!watchdogScheduled) {
+            watchdogScheduled = true
+            handler.postDelayed(stuckWatchdogRunnable, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    private fun rescueStuckAudio(p: ExoPlayer, seekPosMs: Long) {
+        audioMutedForStuck = true
+        stopWatchdog()
+        runCatching {
+            p.trackSelectionParameters = p.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .build()
+            p.seekTo(seekPosMs.coerceAtLeast(0L))
+            p.play()
+        }
+        flashHint("音轨异常，已切换静音播放")
+    }
+
+    private fun runStuckWatchdog() {
+        watchdogScheduled = false
+        val p = player ?: run {
+            resetWatchdogCounters()
+            return
+        }
+        val state = p.playbackState
+        if (!p.playWhenReady || state == Player.STATE_IDLE || state == Player.STATE_ENDED || audioMutedForStuck) {
+            resetWatchdogCounters()
+            return
+        }
+
+        val pos = runCatching { p.currentPosition }.getOrDefault(0L)
+        val dur = runCatching { p.duration }.getOrDefault(0L)
+        val hasAudio = runCatching { p.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO) }.getOrDefault(false)
+
+        if (seeking || dur <= 0L || !hasAudio) {
+            resetWatchdogCounters()
+        } else if (lastWatchdogPosMs >= 0L && pos == lastWatchdogPosMs) {
+            val now = SystemClock.elapsedRealtime()
+            if (posStuckSinceMs == 0L) {
+                posStuckSinceMs = now
+            } else if (now - posStuckSinceMs >= STUCK_RESCUE_THRESHOLD_MS) {
+                rescueStuckAudio(p, pos)
+                return
+            }
+        } else {
+            lastWatchdogPosMs = pos
+            posStuckSinceMs = SystemClock.elapsedRealtime()
+        }
+
+        watchdogScheduled = true
+        handler.postDelayed(stuckWatchdogRunnable, WATCHDOG_INTERVAL_MS)
+    }
 
     private fun updateProgressUi(force: Boolean) {
         val p = player ?: return
@@ -1121,28 +1279,6 @@ class VaultPlayerActivity : AppCompatActivity() {
             tickCount++
             if (tickCount % 12 == 0) {
                 saveCurrentPosition()
-            }
-            if (p.isPlaying && !audioMutedForStuck && p.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) {
-                val pos = p.currentPosition
-                val dur = p.duration
-                if (pos <= 0L && dur > 0L) {
-                    val now = SystemClock.elapsedRealtime()
-                    if (zeroPosStuckSinceMs == 0L) {
-                        zeroPosStuckSinceMs = now
-                    } else if (now - zeroPosStuckSinceMs >= 2_000L) {
-                        audioMutedForStuck = true
-                        zeroPosStuckSinceMs = 0L
-                        runCatching {
-                            p.trackSelectionParameters = p.trackSelectionParameters
-                                .buildUpon()
-                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-                                .build()
-                        }
-                        flashHint("音轨异常，已切换静音播放")
-                    }
-                } else if (pos > 0L) {
-                    zeroPosStuckSinceMs = 0L
-                }
             }
         }
         if (p.isPlaying) {

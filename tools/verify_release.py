@@ -32,8 +32,8 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.3"
-DEFAULT_VERSION_CODE = 95
+DEFAULT_VERSION_NAME = "4.6.4"
+DEFAULT_VERSION_CODE = 96
 ALLOWED_ABI = {"arm64-v8a"}
 EXPECTED_CERT_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
 
