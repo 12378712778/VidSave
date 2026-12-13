@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
+import android.os.Build
 import android.view.View
+import android.view.WindowManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -24,17 +26,27 @@ object EdgeToEdgeHelper {
 
         applySystemBarAppearance(root)
 
+        val adjustMode = root.context.findActivity()?.window?.attributes?.softInputMode
+            ?.and(WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)
+        val hasAdjustResize = adjustMode == WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        // API 35+ 强制 edge-to-edge，系统不再通过 adjustResize 缩小窗口，需要自行合并 IME insets；
+        // API < 35 且窗口已配置 adjustResize 时由系统自动压缩高度，避免叠加 Type.ime() 造成双重底部留白。
+        val includeImeInsets = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM || !hasAdjustResize
+
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or
-                    WindowInsetsCompat.Type.displayCutout() or
-                    WindowInsetsCompat.Type.ime()
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
+            val imeBottom = if (includeImeInsets) {
+                insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            } else {
+                0
+            }
             v.setPadding(
                 padL + bars.left,
                 padT + bars.top,
                 padR + bars.right,
-                padB + bars.bottom
+                padB + maxOf(bars.bottom, imeBottom)
             )
             insets
         }

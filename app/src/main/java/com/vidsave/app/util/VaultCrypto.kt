@@ -29,6 +29,7 @@ object VaultCrypto {
 
     private const val TAG = "VidSave"
     private const val KEY_ALIAS = "vidsave_vault_v1"
+    private const val COOKIE_KEY_ALIAS = "vidsave_cookie_v1"
     private const val TRANSFORM = "AES/GCM/NoPadding"
     private const val TAG_BITS = 128
     private const val BUF = 256 * 1024
@@ -46,61 +47,64 @@ object VaultCrypto {
     private var cachedKey: SecretKey? = null
     private val keyLock = Any()
 
+    @Volatile
+    private var cachedCookieKey: SecretKey? = null
+    private val cookieKeyLock = Any()
+
     fun isAvailable(): Boolean = runCatching { obtainKey() }.isSuccess
+
+    private fun loadOrCreateKey(alias: String): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+        if (existing != null) return existing
+
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                alias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+        )
+        return gen.generateKey()
+    }
 
     /** 供 [VaultChunked] 复用同一把 Keystore 密钥（内存缓存，避免每块都走 Binder IPC） */
     internal fun obtainKey(): SecretKey {
         cachedKey?.let { return it }
         synchronized(keyLock) {
             cachedKey?.let { return it }
-            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            val existing = (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-            if (existing != null) {
-                cachedKey = existing
-                return existing
-            }
-
-            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            gen.init(
-                KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-                )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .setRandomizedEncryptionRequired(true)
-                    .build()
-            )
-            return gen.generateKey().also { cachedKey = it }
+            return loadOrCreateKey(KEY_ALIAS).also { cachedKey = it }
         }
     }
 
-    /** 加密。失败会清掉半成品 */
-    fun encrypt(src: File, dst: File): Boolean {
-        if (!src.isFile || src.length() == 0L) return false
-        dst.parentFile?.mkdirs()
+    /** 供 [CookieStore] 使用的独立 Keystore 密钥，与保险箱 KEK 解耦，清空保险箱时不会销毁 */
+    internal fun obtainCookieKey(): SecretKey {
+        cachedCookieKey?.let { return it }
+        synchronized(cookieKeyLock) {
+            cachedCookieKey?.let { return it }
+            return loadOrCreateKey(COOKIE_KEY_ALIAS).also { cachedCookieKey = it }
+        }
+    }
 
-        return try {
-            val cipher = Cipher.getInstance(TRANSFORM)
-            cipher.init(Cipher.ENCRYPT_MODE, obtainKey())
-            val iv = cipher.iv
-            require(iv.size in 1..32) { "unexpected iv size ${iv.size}" }
-
-            FileOutputStream(dst).use { raw ->
-                val out = raw.buffered(BUF)
-                out.write(iv.size)
-                out.write(iv)
-
-                FileInputStream(src).use { input ->
-                    pump(input, out, cipher)
-                }
-            }
-            true
-        } catch (e: Throwable) {
-            Log.e(TAG, "encrypt failed: ${src.name}", e)
-            runCatching { dst.delete() }
-            false
+    /**
+     * 仅查询已存在的旧保险箱 KEK（不自动新建），供 [CookieStore] 迁移旧版 cookies.enc 使用。
+     *
+     * 仅在 Keystore 确认不存在该别名时返回 `null`；Keystore 瞬态/I/O/权限异常直接向上抛出，
+     * 避免调用方将瞬态错误误判为“无旧密钥”而误删旧库。
+     */
+    internal fun obtainExistingVaultKey(): SecretKey? {
+        cachedKey?.let { return it }
+        return synchronized(keyLock) {
+            cachedKey?.let { return@synchronized it }
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (!ks.containsAlias(KEY_ALIAS)) return@synchronized null
+            val entry = ks.getEntry(KEY_ALIAS, null)
+            (entry as? KeyStore.SecretKeyEntry)?.secretKey?.also { cachedKey = it }
         }
     }
 
@@ -144,8 +148,7 @@ object VaultCrypto {
             }
             if (isCancelled()) throw DecryptCancelledException()
             if (tmp.length() == 0L) throw IllegalStateException("empty output")
-            if (dst.exists()) runCatching { dst.delete() }
-            if (!tmp.renameTo(dst)) {
+            if (!FormatUtil.atomicMove(tmp, dst)) {
                 throw IllegalStateException("atomic rename failed: ${tmp.name} -> ${dst.name}")
             }
             true
@@ -171,22 +174,27 @@ object VaultCrypto {
         isCancelled: () -> Boolean = { false }
     ) {
         val bufs = THREAD_BUFFERS.get()!!
-        val buf = bufs.inBuf
+        val inBuf = bufs.inBuf
         val need = maxOf(BUF + 32, cipher.getOutputSize(BUF) + 32)
         if (bufs.outBuf.size < need) bufs.outBuf = ByteArray(need)
         val outBuf = bufs.outBuf
-        while (true) {
+        try {
+            while (true) {
+                if (isCancelled()) throw DecryptCancelledException()
+                val n = input.read(inBuf)
+                if (n < 0) break
+                if (n == 0) continue
+                val produced = cipher.update(inBuf, 0, n, outBuf, 0)
+                if (produced > 0) out.write(outBuf, 0, produced)
+            }
             if (isCancelled()) throw DecryptCancelledException()
-            val n = input.read(buf)
-            if (n < 0) break
-            if (n == 0) continue
-            val produced = cipher.update(buf, 0, n, outBuf, 0)
-            if (produced > 0) out.write(outBuf, 0, produced)
+            val tailLen = cipher.doFinal(outBuf, 0)
+            if (tailLen > 0) out.write(outBuf, 0, tailLen)
+            out.flush()
+        } finally {
+            inBuf.fill(0)
+            outBuf.fill(0)
         }
-        if (isCancelled()) throw DecryptCancelledException()
-        val tailLen = cipher.doFinal(outBuf, 0)
-        if (tailLen > 0) out.write(outBuf, 0, tailLen)
-        out.flush()
     }
 
     private fun readFully(input: InputStream, target: ByteArray) {

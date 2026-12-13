@@ -36,7 +36,7 @@
             android:id="@+id/etUrl"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:inputType="textUri"
+            android:inputType="textUri|textMultiLine"
             android:maxLines="5"
             android:textSize="14sp" />
     </com.google.android.material.textfield.TextInputLayout>

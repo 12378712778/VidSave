@@ -5,7 +5,9 @@ import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
@@ -16,24 +18,65 @@ import kotlin.math.abs
  * - [mux]：把「只有画面」的 mp4 和「只有声音」的 m4a 拼成一个 mp4；
  * - [remuxToMp4]：把 HLS 下来的 MPEG-TS / fMP4 重封装成通用 mp4。
  *
- * 4.4.5 修复（彻底消除对无索引 MPEG-TS 的 seekTo(0) 破坏并校验关键帧）：
- * - 引入 [PtsNormalizer]：统一将非零起始 PTS 归零对齐，自动修复 `#EXT-X-DISCONTINUITY` 导致的
- *   PTS 回退/巨幅跳变与不连续后 B 帧倒退跌破前段时间戳，并强制音频轨严格单调递增；
- * - 零 `seekTo` 内存缓冲预读：顺序预读首段样本算出最小非负起始 PTS 后直接写出再续读，避免
- *   Android `MPEG2TSExtractor` 回跳丢 IDR/SPS/PPS 或直接 EOF；
+ * 4.5.0 增强：
+ * - 引入 [PtsNormalizer]：统一将非零起始 PTS 归零对齐，修复异源时间基不连续时的净偏移计算，
+ *   自动修复 `#EXT-X-DISCONTINUITY` 导致的 PTS 回退/巨幅跳变与 B 帧倒退，并强制音频轨严格单调递增；
+ * - 样本拷贝循环支持 `isCancelled` 协作取消（及时抛出 [CancellationException] 并清理未完成输出）；
+ * - 帧缓冲区支持 4MB → 32MB 按需动态扩容，防止 4K 高码率 IDR 帧触发容量不足崩溃；
  * - 校验视频帧与关键帧写出数量，防止输出无法播放的空壳 mp4。
  */
 object Mp4Mux {
 
     private const val TAG = "VidSave"
     private const val BUF_SIZE = 4 shl 20
+    private const val MAX_BUF_SIZE = 32 shl 20
     private const val PRE_SCAN_FRAMES = 30
+    private const val PRE_SCAN_MAX_BYTES = 16L * 1024L * 1024L
     private const val REMUX_PRE_SCAN_MAX_FRAMES = 120
     private const val REMUX_PRE_SCAN_MIN_BOTH_FRAMES = 30
     private const val REMUX_PRE_SCAN_MAX_BYTES = 12 * 1024 * 1024
 
-    /** 按次申请 4MB 堆外直接缓冲区，封装结束即释放，避免在 IO 线程池中永久滞留堆外内存 */
-    private fun allocDirectBuf(): ByteBuffer = ByteBuffer.allocateDirect(BUF_SIZE)
+    /**
+     * 按需动态扩容的堆外直接缓冲区（起始 4MB，遇 >4MB 4K IDR 帧自动倍增至上限 32MB）。
+     * 封装结束即随局部引用释放，避免在 IO 线程池中永久滞留堆外内存。
+     */
+    internal class GrowableDirectBuf(initialCapacity: Int = BUF_SIZE) {
+        var buf: ByteBuffer = ByteBuffer.allocateDirect(initialCapacity)
+            private set
+
+        private fun ensureCapacity(needed: Int) {
+            if (needed <= buf.capacity()) return
+            if (needed > MAX_BUF_SIZE) {
+                throw IllegalStateException("单帧体积 ${needed}B 超过缓冲区上限 ${MAX_BUF_SIZE}B")
+            }
+            var nextCap = buf.capacity()
+            while (nextCap < needed && nextCap < MAX_BUF_SIZE) {
+                nextCap = minOf(MAX_BUF_SIZE, nextCap * 2)
+            }
+            buf = ByteBuffer.allocateDirect(nextCap)
+        }
+
+        fun readSample(ex: MediaExtractor): Int {
+            val hintSize = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { ex.sampleSize }.getOrDefault(-1L)
+            } else {
+                -1L
+            }
+            if (hintSize > buf.capacity()) {
+                ensureCapacity(hintSize.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            }
+            while (true) {
+                buf.clear()
+                try {
+                    return ex.readSampleData(buf, 0)
+                } catch (e: IllegalArgumentException) {
+                    if (buf.capacity() >= MAX_BUF_SIZE) throw e
+                    val nextCap = minOf(MAX_BUF_SIZE, buf.capacity() * 2)
+                    buf = ByteBuffer.allocateDirect(nextCap)
+                }
+            }
+        }
+    }
 
     class Result(val ok: Boolean, val message: String = "")
 
@@ -53,10 +96,12 @@ object Mp4Mux {
     /**
      * MPEG-TS → MP4 时间戳归一化器：
      * 1. 全局起始 PTS 归零（支持由预扫传入 [initialBasePtsUs]，避免首帧锁死导致 B 帧/音频起播被压扁归零）；
-     * 2. 检测分片不连续（视频回退 > 1s 或前跳 > 10s；音频任意回退 < 0 或前跳 > 10s），平滑平移偏移量并锁定下界，
+     * 2. 检测分片不连续（视频回退 > 1s 或前跳 > 10s；音频回退 >= 50ms 或前跳 > 10s，轻微负抖动仅单轨单调钳位不触发跨轨 epoch），平滑平移偏移量并锁定下界，
      *    防止不连续后紧跟的 B 帧时间戳跌破前一段 `prevOut`；
-     * 3. 音频轨强制严格单调递增（防止 ExoPlayer 音频时钟死锁）；
-     * 4. 视频轨允许正常 B 帧小幅乱序（< 1s），同时保证不出现负数 PTS 或首帧负 PTS 后紧跟正常帧撞成重复 0L。
+     * 3. 跨轨同步不连续偏移时以净偏移 `sharedDiscNetOffsetUs = targetOut - rawPtsUs` 换算，
+     *    避免异源时间基（[trackInitialBasePtsUs] 不同）下错误混入另一轨的 `basePtsUs`；
+     * 4. 音频轨强制严格单调递增（防止 ExoPlayer 音频时钟死锁）；
+     * 5. 视频轨允许正常 B 帧小幅乱序（< 1s），同时保证不出现负数 PTS 或首帧负 PTS 后紧跟正常帧撞成重复 0L。
      */
     internal class PtsNormalizer(
         trackCount: Int,
@@ -67,6 +112,7 @@ object Mp4Mux {
         companion object {
             private const val BACKWARD_DISCONTINUITY_US = 1_000_000L
             private const val FORWARD_DISCONTINUITY_US = 10_000_000L
+            private const val AUDIO_MINOR_JITTER_US = 50_000L
             private const val DEFAULT_VIDEO_DELTA_US = 33_333L
             private const val DEFAULT_AUDIO_DELTA_US = 23_220L
         }
@@ -80,7 +126,8 @@ object Mp4Mux {
         private val discWindowEndUs = LongArray(trackCount) { Long.MIN_VALUE }
         private val trackDiscEpoch = IntArray(trackCount) { 0 }
         private var sharedDiscEpoch: Int = 0
-        private var sharedDiscShiftUs: Long = 0L
+        /** 记录不含 basePtsUs 的净偏移（targetOut - rawPtsUs），避免异源时间基跨轨复用时串入另一轨 basePtsUs */
+        private var sharedDiscNetOffsetUs: Long = 0L
         private var sharedDiscRawPtsUs: Long = Long.MIN_VALUE
         private var sharedDiscFromPrimary: Boolean = false
 
@@ -108,11 +155,11 @@ object Mp4Mux {
                 val isDiscontinuous = if (isVideo) {
                     rawDelta < -BACKWARD_DISCONTINUITY_US || rawDelta > FORWARD_DISCONTINUITY_US
                 } else {
-                    rawDelta < 0L || rawDelta > FORWARD_DISCONTINUITY_US
+                    rawDelta <= -AUDIO_MINOR_JITTER_US || rawDelta > FORWARD_DISCONTINUITY_US
                 }
                 if (isDiscontinuous) {
-                    // 命中 #EXT-X-DISCONTINUITY（视频回退 > 1s / 前跳 > 10s；音频任意回退 / 前跳 > 10s）：
-                    // 多轨不连续时优先复用主参考轨（视频轨）或首个触发不连续轨的同步 shift，减少音画漂移累积；
+                    // 命中 #EXT-X-DISCONTINUITY（视频回退 > 1s / 前跳 > 10s；音频回退 >= 50ms / 前跳 > 10s，轻微负抖动仅做单轨单调钳位）：
+                    // 多轨不连续时优先复用主参考轨（视频轨）或首个触发不连续轨的同步净偏移，减少音画漂移累积；
                     // 若同步后的时间戳不满足单调递增或跳变过大，则回退当前轨平滑续接，并锁定输出下界与 B 帧重排窗口。
                     val canAdoptShared = trackDiscEpoch[trackIndex] < sharedDiscEpoch &&
                         sharedDiscRawPtsUs != Long.MIN_VALUE &&
@@ -121,9 +168,9 @@ object Mp4Mux {
                     var adopted = false
                     var discAnchorOut = prevOut + stepUs
                     if (canAdoptShared) {
-                        val syncedOut = rawPtsUs - basePtsUs + sharedDiscShiftUs
+                        val syncedOut = rawPtsUs + sharedDiscNetOffsetUs
                         if (syncedOut > prevOut && syncedOut - prevOut <= BACKWARD_DISCONTINUITY_US) {
-                            trackShiftUs[trackIndex] = sharedDiscShiftUs
+                            trackShiftUs[trackIndex] = sharedDiscNetOffsetUs + basePtsUs
                             trackDiscEpoch[trackIndex] = sharedDiscEpoch
                             discAnchorOut = syncedOut
                             adopted = true
@@ -131,12 +178,12 @@ object Mp4Mux {
                     }
                     if (!adopted) {
                         val targetOut = prevOut + stepUs
-                        val newShift = targetOut - (rawPtsUs - basePtsUs)
-                        trackShiftUs[trackIndex] = newShift
+                        val netOffset = targetOut - rawPtsUs
+                        trackShiftUs[trackIndex] = netOffset + basePtsUs
                         discAnchorOut = targetOut
                         if (trackIndex == primaryTrackIndex || trackDiscEpoch[trackIndex] >= sharedDiscEpoch) {
                             sharedDiscEpoch++
-                            sharedDiscShiftUs = newShift
+                            sharedDiscNetOffsetUs = netOffset
                             sharedDiscRawPtsUs = rawPtsUs
                             sharedDiscFromPrimary = (trackIndex == primaryTrackIndex)
                             trackDiscEpoch[trackIndex] = sharedDiscEpoch
@@ -182,31 +229,39 @@ object Mp4Mux {
     }
 
     /**
-     * 顺序预读最多 [maxFrames] 帧到内存队列（零 seekTo），同时求出最小非负 PTS。
+     * 顺序预读最多 [maxFrames] 帧（且累计不超过 [maxBytes] 字节）到内存队列（零 seekTo），同时求出最小非负 PTS。
      */
     private fun bufferPreScan(
         ex: MediaExtractor,
-        buf: ByteBuffer,
-        maxFrames: Int = PRE_SCAN_FRAMES
+        growBuf: GrowableDirectBuf,
+        maxFrames: Int = PRE_SCAN_FRAMES,
+        maxBytes: Long = PRE_SCAN_MAX_BYTES,
+        isCancelled: () -> Boolean = { false }
     ): Pair<ArrayDeque<BufferedSample>, Long> {
         val queue = ArrayDeque<BufferedSample>(maxFrames)
         var minPts = Long.MAX_VALUE
         var count = 0
-        while (count < maxFrames) {
-            buf.clear()
-            val size = ex.readSampleData(buf, 0)
+        var totalBytes = 0L
+        while (count < maxFrames && totalBytes < maxBytes) {
+            if (isCancelled()) throw CancellationException("合流已取消")
+            val size = growBuf.readSample(ex)
             if (size < 0) break
             val srcTrack = ex.sampleTrackIndex
             val pts = ex.sampleTime
             val flags = ex.sampleFlags
             if (size > 0) {
-                val bytes = ByteArray(size)
-                buf.position(0)
-                buf.get(bytes)
-                queue.addLast(BufferedSample(srcTrack, pts, flags, bytes))
                 if (pts >= 0L && pts < minPts) {
                     minPts = pts
                 }
+                if (totalBytes + size.toLong() > maxBytes) {
+                    // 超出预扫累计字节上限：保留 extractor 指向当前帧，安全停止预扫并交由主循环流式写出，防止异常流触发 OOM
+                    break
+                }
+                val bytes = ByteArray(size)
+                growBuf.buf.position(0)
+                growBuf.buf.get(bytes)
+                queue.addLast(BufferedSample(srcTrack, pts, flags, bytes))
+                totalBytes += size.toLong()
             }
             count++
             if (!ex.advance()) break
@@ -214,7 +269,7 @@ object Mp4Mux {
         return queue to (if (minPts == Long.MAX_VALUE) Long.MIN_VALUE else minPts)
     }
 
-    private fun applyOrientationHint(muxer: MediaMuxer, format: MediaFormat) {
+    internal fun applyOrientationHint(muxer: MediaMuxer, format: MediaFormat) {
         if (!format.containsKey(MediaFormat.KEY_ROTATION)) return
         val raw = runCatching { format.getInteger(MediaFormat.KEY_ROTATION) }.getOrNull() ?: return
         val normalized = ((raw % 360) + 360) % 360
@@ -239,10 +294,15 @@ object Mp4Mux {
     }
 
     /** 单次打开 MediaExtractor 同时读取视频轨、音频轨与时长，避免多次解析容器 */
-    fun inspect(file: File): MediaInfo {
+    fun inspect(file: File): MediaInfo = inspectWithSetup { it.setDataSource(file.absolutePath) }
+
+    /** 从 [MediaDataSource] 单次读取视频轨、音频轨与时长 */
+    fun inspect(ds: MediaDataSource): MediaInfo = inspectWithSetup { it.setDataSource(ds) }
+
+    private fun inspectWithSetup(attach: (MediaExtractor) -> Unit): MediaInfo {
         val ex = MediaExtractor()
         return try {
-            ex.setDataSource(file.absolutePath)
+            attach(ex)
             var hasVideo = false
             var hasAudio = false
             var bestUs = -1L
@@ -292,9 +352,14 @@ object Mp4Mux {
     /**
      * 把 [video] 的画面轨和 [audio] 的声音轨合成 [out]。
      *
-     * @return 成功与否，失败时 [Result.message] 是原因
+     * @return 成功与否，失败时 [Result.message] 是原因；若 [isCancelled] 返回 true 则抛出 [CancellationException]
      */
-    fun mux(video: File, audio: File, out: File): Result {
+    fun mux(
+        video: File,
+        audio: File,
+        out: File,
+        isCancelled: () -> Boolean = { false }
+    ): Result {
         val vEx = MediaExtractor()
         val aEx = MediaExtractor()
         var muxer: MediaMuxer? = null
@@ -302,6 +367,7 @@ object Mp4Mux {
         var ok = false
 
         try {
+            if (isCancelled()) throw CancellationException("合流已取消")
             vEx.setDataSource(video.absolutePath)
             aEx.setDataSource(audio.absolutePath)
 
@@ -313,9 +379,9 @@ object Mp4Mux {
             vEx.selectTrack(vTrack)
             aEx.selectTrack(aTrack)
 
-            val buf = allocDirectBuf()
-            val (vQueue, vMinPts) = bufferPreScan(vEx, buf)
-            val (aQueue, aMinPts) = bufferPreScan(aEx, buf)
+            val growBuf = GrowableDirectBuf()
+            val (vQueue, vMinPts) = bufferPreScan(vEx, growBuf, isCancelled = isCancelled)
+            val (aQueue, aMinPts) = bufferPreScan(aEx, growBuf, isCancelled = isCancelled)
             // 同源时间基（差值 <= 1s）共享最小起始 PTS 保留音画对齐；异源时间基各自独立归零，避免交错错乱
             val sameTimeBase = vMinPts >= 0L && aMinPts >= 0L && abs(vMinPts - aMinPts) <= 1_000_000L
             val vBasePtsUs = if (sameTimeBase) minOf(vMinPts, aMinPts) else vMinPts
@@ -365,10 +431,31 @@ object Mp4Mux {
                 }
             }
 
+            fun writeFrame(
+                track: Int,
+                isVideo: Boolean,
+                outPts: Long,
+                sampleFlags: Int,
+                dataBuf: ByteBuffer,
+                size: Int
+            ) {
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = outPts
+                val isSync = (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                info.flags = if (isSync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                m.writeSampleData(track, dataBuf, info)
+                if (isVideo) {
+                    videoFramesWritten++
+                    if (isSync) syncFramesWritten++
+                }
+            }
+
             primeHead(isVideo = true)
             primeHead(isVideo = false)
 
             while (!vEof || !aEof) {
+                if (isCancelled()) throw CancellationException("合流已取消")
                 // 按归一化后的时间戳交替写，修复异源时间基合流错乱，输出严格交错
                 val takeVideo = when {
                     vEof -> false
@@ -382,38 +469,19 @@ object Mp4Mux {
 
                 val buffered = queue.pollFirst()
                 if (buffered != null) {
-                    info.offset = 0
-                    info.size = buffered.data.size
-                    info.presentationTimeUs = outPts
-                    val isSync = (buffered.flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
-                    info.flags = if (isSync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    m.writeSampleData(track, ByteBuffer.wrap(buffered.data), info)
-                    if (takeVideo) {
-                        videoFramesWritten++
-                        if (isSync) syncFramesWritten++
-                    }
+                    writeFrame(track, takeVideo, outPts, buffered.flags, ByteBuffer.wrap(buffered.data), buffered.data.size)
                     primeHead(takeVideo)
                     continue
                 }
 
-                buf.clear()
-                val size = ex.readSampleData(buf, 0)
+                val size = growBuf.readSample(ex)
                 if (size < 0) {
                     if (takeVideo) vEof = true else aEof = true
                     continue
                 }
 
                 if (size > 0) {
-                    info.offset = 0
-                    info.size = size
-                    info.presentationTimeUs = outPts
-                    val isSync = (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
-                    info.flags = if (isSync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    m.writeSampleData(track, buf, info)
-                    if (takeVideo) {
-                        videoFramesWritten++
-                        if (isSync) syncFramesWritten++
-                    }
+                    writeFrame(track, takeVideo, outPts, ex.sampleFlags, growBuf.buf, size)
                 }
 
                 if (ex.advance()) {
@@ -431,6 +499,8 @@ object Mp4Mux {
             }
             ok = out.length() > 0L
             return if (ok) Result(true) else Result(false, "合并出来的文件是空的")
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             Log.w(TAG, "mux failed", t)
             return Result(false, "${t.javaClass.simpleName}: ${t.message ?: ""}")
@@ -447,48 +517,83 @@ object Mp4Mux {
      * 零中间文件直封：直接从 [MediaDataSource]（如 [SegmentedMediaDataSource]）读取多片 TS/fMP4
      * 并封装成单个 mp4，彻底省去 GB 级临时 .ts 文件的磁盘读写。
      */
-    fun remuxToMp4(dataSource: MediaDataSource, out: File): Result {
-        return remuxWithSetup(out) { ex -> ex.setDataSource(dataSource) }
+    fun remuxToMp4(
+        dataSource: MediaDataSource,
+        out: File,
+        isCancelled: () -> Boolean = { false }
+    ): Result {
+        return remuxWithSetup(out, isCancelled) { ex -> ex.setDataSource(dataSource) }
     }
 
-    fun remuxToMp4(src: File, out: File): Result {
-        return remuxWithSetup(out) { ex -> ex.setDataSource(src.absolutePath) }
+    fun remuxToMp4(
+        src: File,
+        out: File,
+        isCancelled: () -> Boolean = { false }
+    ): Result {
+        return remuxWithSetup(out, isCancelled) { ex -> ex.setDataSource(src.absolutePath) }
     }
 
-    private fun remuxWithSetup(out: File, attach: (MediaExtractor) -> Unit): Result {
+    private fun remuxWithSetup(
+        out: File,
+        isCancelled: () -> Boolean = { false },
+        attach: (MediaExtractor) -> Unit
+    ): Result {
         val ex = MediaExtractor()
         var muxer: MediaMuxer? = null
         var started = false
         var ok = false
         try {
+            if (isCancelled()) throw CancellationException("重封装已取消")
             attach(ex)
             val trackCount = ex.trackCount
             val trackMap = IntArray(trackCount) { -1 }
             val isVideoTrack = BooleanArray(trackCount)
-            var pickedVideo = false
-            var pickedAudio = false
+            var videoTrackIdx = -1
+            var audioTrackIdx = -1
+            var videoFormat: MediaFormat? = null
+            var audioFormat: MediaFormat? = null
+            var videoMime = ""
 
-            // 最多选 1 条主视频轨 + 1 条主音频轨，避免异常副轨/字幕轨拖垮 MediaMuxer
+            // 单次遍历最多选 1 条主视频轨 + 1 条主音频轨，并将 ADTS/csd-0 校验前置到预读之前
             for (i in 0 until trackCount) {
-                val mime = mimeOf(ex, i)
+                val fmt = try {
+                    ex.getTrackFormat(i)
+                } catch (_: Throwable) {
+                    continue
+                }
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
                 when {
-                    !pickedVideo && mime.startsWith("video/") -> {
+                    videoTrackIdx < 0 && mime.startsWith("video/") -> {
                         ex.selectTrack(i)
                         isVideoTrack[i] = true
-                        pickedVideo = true
+                        videoTrackIdx = i
+                        videoFormat = fmt
+                        videoMime = mime
                     }
-                    !pickedAudio && mime.startsWith("audio/") -> {
+                    audioTrackIdx < 0 && mime.startsWith("audio/") -> {
+                        val isAdts = fmt.containsKey(MediaFormat.KEY_IS_ADTS) &&
+                            runCatching { fmt.getInteger(MediaFormat.KEY_IS_ADTS) }.getOrDefault(0) == 1
+                        val csd0 = runCatching { fmt.getByteBuffer("csd-0") }.getOrNull()
+                        val isAac = mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true) ||
+                            mime.contains("aac", ignoreCase = true) ||
+                            mime.contains("mp4a", ignoreCase = true)
+                        if (isAdts || (isAac && (csd0 == null || !csd0.hasRemaining()))) {
+                            return Result(false, "音频轨含未剥离 ADTS/缺 csd-0，不适合 MediaMuxer 封装")
+                        }
                         ex.selectTrack(i)
                         isVideoTrack[i] = false
-                        pickedAudio = true
+                        audioTrackIdx = i
+                        audioFormat = fmt
                     }
                 }
             }
+            val pickedVideo = videoTrackIdx >= 0
+            val pickedAudio = audioTrackIdx >= 0
             if (!pickedVideo && !pickedAudio) return Result(false, "文件里没有画面也没有声音轨")
 
             // 零 seekTo 预读：顺序预读最多 120 帧到内存，求出最小非负 PTS 后再顺序写出，
             // 彻底规避 MPEG2TSExtractor 对无索引 TS 执行 seekTo(0) 导致丢 IDR/SPS/PPS 或直接 EOF
-            val buf = allocDirectBuf()
+            val growBuf = GrowableDirectBuf()
             val preRead = ArrayList<BufferedSample>(REMUX_PRE_SCAN_MAX_FRAMES)
             var preReadBytes = 0
             var minPtsUs = Long.MAX_VALUE
@@ -497,8 +602,8 @@ object Mp4Mux {
             var eofDuringPreRead = false
 
             while (preRead.size < REMUX_PRE_SCAN_MAX_FRAMES && preReadBytes < REMUX_PRE_SCAN_MAX_BYTES) {
-                buf.clear()
-                val size = ex.readSampleData(buf, 0)
+                if (isCancelled()) throw CancellationException("重封装已取消")
+                val size = growBuf.readSample(ex)
                 if (size < 0) {
                     eofDuringPreRead = true
                     break
@@ -507,14 +612,18 @@ object Mp4Mux {
                 val pts = ex.sampleTime
                 val flags = ex.sampleFlags
                 if (srcTrack in 0 until trackCount && size > 0) {
-                    val bytes = ByteArray(size)
-                    buf.position(0)
-                    buf.get(bytes)
-                    preRead.add(BufferedSample(srcTrack, pts, flags, bytes))
-                    preReadBytes += size
                     if (pts >= 0L && pts < minPtsUs) {
                         minPtsUs = pts
                     }
+                    if (preReadBytes.toLong() + size.toLong() > REMUX_PRE_SCAN_MAX_BYTES.toLong()) {
+                        // 单帧或累计体积即将超过预读字节上限：不推进 extractor，安全停止预读交由主循环流式写出
+                        break
+                    }
+                    val bytes = ByteArray(size)
+                    growBuf.buf.position(0)
+                    growBuf.buf.get(bytes)
+                    preRead.add(BufferedSample(srcTrack, pts, flags, bytes))
+                    preReadBytes += size
                     if (isVideoTrack[srcTrack]) seenVideo = true else seenAudio = true
                 }
                 if (!ex.advance()) {
@@ -533,22 +642,13 @@ object Mp4Mux {
 
             val m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = m
-            var addedVideo = false
-            var addedAudio = false
-            for (i in 0 until trackCount) {
-                val mime = mimeOf(ex, i)
-                when {
-                    !addedVideo && mime.startsWith("video/") -> {
-                        val vFormat = ex.getTrackFormat(i)
-                        trackMap[i] = m.addTrack(vFormat)
-                        applyOrientationHint(m, vFormat)
-                        addedVideo = true
-                    }
-                    !addedAudio && mime.startsWith("audio/") -> {
-                        trackMap[i] = m.addTrack(ex.getTrackFormat(i))
-                        addedAudio = true
-                    }
-                }
+            if (pickedVideo) {
+                val vFormat = videoFormat!!
+                trackMap[videoTrackIdx] = m.addTrack(vFormat)
+                applyOrientationHint(m, vFormat)
+            }
+            if (pickedAudio) {
+                trackMap[audioTrackIdx] = m.addTrack(audioFormat!!)
             }
             m.start()
             started = true
@@ -560,6 +660,10 @@ object Mp4Mux {
                 initialBasePtsUs = initialBasePtsUs
             )
 
+            val videoCsd0 = videoFormat?.let { runCatching { it.getByteBuffer("csd-0") }.getOrNull() }
+            val hasVideoCsd0 = videoCsd0 != null && videoCsd0.hasRemaining()
+            val videoCsd0IsAnnexB = hasVideoCsd0 && startsWithAnnexBStartCode(videoCsd0)
+
             var videoFramesWritten = 0
             var syncFramesWritten = 0
 
@@ -569,7 +673,17 @@ object Mp4Mux {
                 info.offset = 0
                 info.size = size
                 info.presentationTimeUs = normalizer.normalize(srcTrack, ptsUs)
-                val isSync = (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                var isSync = (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                if (isVideoTrack[srcTrack] && !isSync) {
+                    val isAnnexB = if (hasVideoCsd0) {
+                        videoCsd0IsAnnexB
+                    } else {
+                        startsWithAnnexBStartCodeAtZero(dataBuf, size)
+                    }
+                    if (isAnnexB && containsAnnexBIdr(dataBuf, size, videoMime)) {
+                        isSync = true
+                    }
+                }
                 info.flags = if (isSync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 m.writeSampleData(outTrack, dataBuf, info)
                 if (isVideoTrack[srcTrack]) {
@@ -580,6 +694,7 @@ object Mp4Mux {
 
             // 1. 先按原始顺序写出内存中的预读帧
             for (sample in preRead) {
+                if (isCancelled()) throw CancellationException("重封装已取消")
                 writeSample(
                     srcTrack = sample.srcTrack,
                     ptsUs = sample.ptsUs,
@@ -593,14 +708,14 @@ object Mp4Mux {
             // 2. 继续从 extractor 顺序读取剩余帧
             if (!eofDuringPreRead) {
                 while (true) {
-                    buf.clear()
-                    val size = ex.readSampleData(buf, 0)
+                    if (isCancelled()) throw CancellationException("重封装已取消")
+                    val size = growBuf.readSample(ex)
                     if (size < 0) break
                     writeSample(
                         srcTrack = ex.sampleTrackIndex,
                         ptsUs = ex.sampleTime,
                         sampleFlags = ex.sampleFlags,
-                        dataBuf = buf,
+                        dataBuf = growBuf.buf,
                         size = size
                     )
                     if (!ex.advance()) break
@@ -609,12 +724,14 @@ object Mp4Mux {
 
             m.stop()
             started = false
-            if (addedVideo && (videoFramesWritten == 0 || syncFramesWritten == 0)) {
+            if (pickedVideo && (videoFramesWritten == 0 || syncFramesWritten == 0)) {
                 ok = false
                 return Result(false, "未写出有效视频关键帧")
             }
             ok = out.length() > 0L
             return if (ok) Result(true) else Result(false, "重封装出来的文件是空的")
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             Log.w(TAG, "remux failed", t)
             return Result(false, "${t.javaClass.simpleName}: ${t.message ?: ""}")
@@ -624,5 +741,73 @@ object Mp4Mux {
             runCatching { ex.release() }
             if (!ok) runCatching { out.delete() }
         }
+    }
+
+    private fun startsWithAnnexBStartCode(buf: ByteBuffer?): Boolean {
+        if (buf == null) return false
+        val pos = buf.position()
+        val avail = buf.limit() - pos
+        if (avail < 3) return false
+        val b0 = buf.get(pos)
+        val b1 = buf.get(pos + 1)
+        val b2 = buf.get(pos + 2)
+        if (b0 == 0.toByte() && b1 == 0.toByte() && b2 == 1.toByte()) return true
+        return avail >= 4 && b0 == 0.toByte() && b1 == 0.toByte() && b2 == 0.toByte() && buf.get(pos + 3) == 1.toByte()
+    }
+
+    private fun startsWithAnnexBStartCodeAtZero(buf: ByteBuffer, size: Int): Boolean {
+        val limit = minOf(size, buf.limit())
+        if (limit < 3) return false
+        val b0 = buf.get(0)
+        val b1 = buf.get(1)
+        val b2 = buf.get(2)
+        if (b0 == 0.toByte() && b1 == 0.toByte() && b2 == 1.toByte()) return true
+        return limit >= 4 && b0 == 0.toByte() && b1 == 0.toByte() && b2 == 0.toByte() && buf.get(3) == 1.toByte()
+    }
+
+    /**
+     * 扫描 Annex-B 码流中的 H.264 (NAL type 5) 或 HEVC (NAL type 19..21) IDR/CRA 关键帧。
+     * 遇到首个非 IDR 的 VCL NALU 时提前返回以降低 CPU 消耗。
+     * 不修改 [buf] 的 position / limit，防止影响后续 `MediaMuxer.writeSampleData`。
+     */
+    internal fun containsAnnexBIdr(buf: ByteBuffer, size: Int, videoMime: String): Boolean {
+        val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) ||
+            videoMime.contains("hevc", ignoreCase = true) ||
+            videoMime.contains("h265", ignoreCase = true)
+        val isAvc = !isHevc && (
+            videoMime.isBlank() ||
+                videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) ||
+                videoMime.contains("avc", ignoreCase = true) ||
+                videoMime.contains("h264", ignoreCase = true)
+            )
+        if (!isAvc && !isHevc) return false
+        val limit = minOf(size, buf.limit())
+        if (limit < 5) return false
+        var i = 0
+        while (i + 3 < limit) {
+            if (buf.get(i) == 0.toByte() && buf.get(i + 1) == 0.toByte()) {
+                val nalPos = when {
+                    buf.get(i + 2) == 1.toByte() -> i + 3
+                    i + 4 < limit && buf.get(i + 2) == 0.toByte() && buf.get(i + 3) == 1.toByte() -> i + 4
+                    else -> -1
+                }
+                if (nalPos in 0 until limit) {
+                    val header = buf.get(nalPos).toInt() and 0xFF
+                    if (isAvc) {
+                        val nalType = header and 0x1F
+                        if (nalType == 5) return true
+                        if (nalType in 1..4) return false
+                    } else {
+                        val nalType = (header ushr 1) and 0x3F
+                        if (nalType in 19..21) return true
+                        if (nalType in 0..31) return false
+                    }
+                    i = nalPos + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return false
     }
 }

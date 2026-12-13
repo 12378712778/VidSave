@@ -75,9 +75,6 @@ object VaultChunked {
     const val MAGIC_V3 = "VSE3"
     const val VERSION_V3 = 3
 
-    const val MAGIC = MAGIC_V3
-    const val VERSION = VERSION_V3
-
     const val CHUNK_SIZE = 512 * 1024
     const val TAG_LEN = 16
     private const val IV_LEN = 12
@@ -254,7 +251,7 @@ object VaultChunked {
 
         if (parallel && chunkCount >= 2) {
             val parallelOk = try {
-                encryptParallelV3(src, dst, displayName, envelope, chunkSize, plainSize, chunkCount)
+                encryptParallelV3(src, dst, envelope, chunkSize, plainSize, chunkCount)
                 true
             } catch (e: Throwable) {
                 Log.w(TAG, "parallel encrypt fallback to sequential: ${src.name}", e)
@@ -265,7 +262,7 @@ object VaultChunked {
         }
 
         return try {
-            encryptSequentialV3(src, dst, displayName, envelope, chunkSize, plainSize, chunkCount)
+            encryptSequentialV3(src, dst, envelope, chunkSize, plainSize, chunkCount)
             true
         } catch (e: Throwable) {
             Log.e(TAG, "chunked encrypt failed: ${src.name}", e)
@@ -302,7 +299,6 @@ object VaultChunked {
     private fun encryptParallelV3(
         src: File,
         dst: File,
-        displayName: String,
         envelope: Vse3Envelope,
         chunkSize: Int,
         plainSize: Long,
@@ -399,7 +395,6 @@ object VaultChunked {
     private fun encryptSequentialV3(
         src: File,
         dst: File,
-        displayName: String,
         envelope: Vse3Envelope,
         chunkSize: Int,
         plainSize: Long,
@@ -574,15 +569,6 @@ object VaultChunked {
 
     // ---------------------------------------------------------------- 解密（兼容 VSE2 + VSE3）
 
-    /** 单独解一块。失败返回 null */
-    fun decryptChunk(raf: RandomAccessFile, header: Header, index: Int): ByteArray? =
-        runCatching {
-            val dataKey = resolveDataKey(header, VaultCrypto.obtainKey())
-            decryptChunkOrThrow(raf, header, index, dataKey, Cipher.getInstance(TRANSFORM), null)
-        }.onFailure {
-            Log.e(TAG, "decryptChunk $index failed", it)
-        }.getOrNull()
-
     @Throws(IOException::class)
     private fun decryptChunkOrThrow(
         raf: RandomAccessFile,
@@ -689,50 +675,70 @@ object VaultChunked {
             runCatching { dst.delete() }
             return false
         }
-        dst.parentFile?.mkdirs()
+        val parent = dst.parentFile
+        parent?.mkdirs()
+        val tmp = File(parent, "${dst.name}.${System.nanoTime()}.tmp")
 
         val dataKey = try {
             resolveDataKey(header, key)
         } catch (e: Throwable) {
             Log.e(TAG, "decryptAll unwrap key failed: ${src.name}", e)
-            runCatching { dst.delete() }
-            return false
-        }
-
-        if (parallel && header.chunkCount >= 2) {
-            val parallelOk = try {
-                decryptAllParallel(src, dst, header, dataKey, isCancelled)
-                true
-            } catch (_: DecryptCancelledException) {
-                runCatching { dst.delete() }
-                return false
-            } catch (e: Throwable) {
-                if (isCancelled()) {
-                    runCatching { dst.delete() }
-                    return false
-                }
-                Log.w(TAG, "parallel decrypt fallback to sequential: ${src.name}", e)
-                runCatching { dst.delete() }
-                false
-            }
-            if (parallelOk) return true
-        }
-
-        if (isCancelled()) {
+            runCatching { tmp.delete() }
             runCatching { dst.delete() }
             return false
         }
 
         return try {
-            decryptAllSequential(src, dst, header, dataKey, isCancelled)
+            var written = false
+            if (parallel && header.chunkCount >= 2) {
+                written = try {
+                    decryptAllParallel(src, tmp, header, dataKey, isCancelled)
+                    true
+                } catch (_: DecryptCancelledException) {
+                    runCatching { tmp.delete() }
+                    runCatching { dst.delete() }
+                    return false
+                } catch (e: Throwable) {
+                    if (isCancelled()) {
+                        runCatching { tmp.delete() }
+                        runCatching { dst.delete() }
+                        return false
+                    }
+                    Log.w(TAG, "parallel decrypt fallback to sequential: ${src.name}", e)
+                    runCatching { tmp.delete() }
+                    false
+                }
+            }
+
+            if (!written) {
+                if (isCancelled()) {
+                    runCatching { tmp.delete() }
+                    runCatching { dst.delete() }
+                    return false
+                }
+                decryptAllSequential(src, tmp, header, dataKey, isCancelled)
+            }
+
+            if (isCancelled()) {
+                runCatching { tmp.delete() }
+                runCatching { dst.delete() }
+                return false
+            }
+            if (!FormatUtil.atomicMove(tmp, dst)) {
+                throw IOException("atomic rename failed: ${tmp.name} -> ${dst.name}")
+            }
             true
         } catch (_: DecryptCancelledException) {
+            runCatching { tmp.delete() }
             runCatching { dst.delete() }
             false
         } catch (e: Throwable) {
             Log.e(TAG, "decryptAll failed: ${src.name}", e)
+            runCatching { tmp.delete() }
             runCatching { dst.delete() }
             false
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 
@@ -863,6 +869,16 @@ object VaultChunked {
 
     // ---------------------------------------------------------------- 流式播放
 
+    /** 打开 VSE2/VSE3 分块密文的流式解密数据源（兼容测试注入密钥）；非分块文件或失败返回 null */
+    fun openMediaSource(file: File, kek: SecretKey? = null): MediaSource? {
+        if (!file.isFile) return null
+        val header = openHeader(file) ?: return null
+        return runCatching {
+            if (kek != null) MediaSource(file, header, kek = kek)
+            else MediaSource(file, header)
+        }.getOrNull()
+    }
+
     /**
      * 给 MediaPlayer / ExoPlayer 用的流式解密数据源（支持 VSE3 与 VSE2）。
      *
@@ -878,16 +894,20 @@ object VaultChunked {
         kek: SecretKey = VaultCrypto.obtainKey()
     ) : MediaDataSource() {
 
+        init {
+            require(cacheSlots >= 1) { "cacheSlots must be >= 1, got $cacheSlots" }
+        }
+
         private val mainLock = Any()
         private val cacheLock = Any()
-
-        private var raf: RandomAccessFile? = RandomAccessFile(file, "r")
-        private val openedPrefetchRafs = CopyOnWriteArrayList<RandomAccessFile>()
 
         @Volatile
         private var dataKey: SecretKey? = resolveDataKey(header, kek)
         private val mainCipher: Cipher = Cipher.getInstance(TRANSFORM)
         private val mainEncBuf: ByteArray = ByteArray(header.chunkSize + TAG_LEN)
+
+        private var raf: RandomAccessFile? = null
+        private val openedPrefetchRafs = CopyOnWriteArrayList<RandomAccessFile>()
 
         private class PrefetchWorkerState(
             val raf: RandomAccessFile,
@@ -898,18 +918,35 @@ object VaultChunked {
         private val prefetchState = ThreadLocal<PrefetchWorkerState>()
 
         private val lruCache = LinkedHashMap<Int, ByteArray>(cacheSlots * 2, 0.75f, true)
-        private val prefetchInFlight = HashMap<Int, Future<ByteArray?>>()
+        private val prefetchInFlight = HashMap<Int, Future<Boolean>>()
         private val failedChunks = HashSet<Int>()
         private var lastRequestedIndex: Int = -1
 
         @Volatile
         private var closed = false
 
+        private val prefetchDepth: Int = minOf(2, (cacheSlots - 1).coerceAtLeast(0))
+
         private val prefetchThreadId = AtomicInteger(1)
-        private val prefetchExecutor = Executors.newFixedThreadPool(2) { r ->
+        private val prefetchExecutor = Executors.newFixedThreadPool(prefetchDepth.coerceAtLeast(1)) { r ->
             Thread(r, "vault-prefetch-${prefetchThreadId.getAndIncrement()}").apply {
                 isDaemon = true
                 priority = Thread.NORM_PRIORITY - 1
+            }
+        }
+
+        init {
+            var opened: RandomAccessFile? = null
+            try {
+                if (header.chunkSize <= 0 || header.plainSize <= 0L || header.ivs.size < header.chunkCount) {
+                    throw IOException("Invalid VSE header for ${file.name}")
+                }
+                opened = RandomAccessFile(file, "r")
+                raf = opened
+            } catch (e: Throwable) {
+                runCatching { opened?.close() }
+                runCatching { prefetchExecutor.shutdownNow() }
+                throw e
             }
         }
 
@@ -933,25 +970,32 @@ object VaultChunked {
                 val chunkIndex = (pos / header.chunkSize).toInt()
                 val inChunk = (pos % header.chunkSize).toInt()
 
-                val plain = chunkOfStrict(chunkIndex)
+                val copied = copyFromChunkStrict(chunkIndex, inChunk, buffer, offset + written, remain)
+                if (copied <= 0) break
 
-                val avail = minOf(remain, plain.size - inChunk)
-                if (avail <= 0) break
-
-                System.arraycopy(plain, inChunk, buffer, offset + written, avail)
-                written += avail
-                pos += avail
-                remain -= avail
+                written += copied
+                pos += copied
+                remain -= copied
             }
 
             return if (written > 0) written else -1
         }
 
+        /**
+         * 在 [cacheLock] 锁内完成 `System.arraycopy`，不将 `lruCache` 内部共享数组裸露给锁外，
+         * 彻底消除与 [close] 清零缓冲区之间的并发竞态。
+         */
         @Throws(IOException::class)
-        private fun chunkOfStrict(index: Int): ByteArray {
+        private fun copyFromChunkStrict(
+            index: Int,
+            inChunk: Int,
+            dst: ByteArray,
+            dstOffset: Int,
+            maxLen: Int
+        ): Int {
             if (closed) throw IOException("VaultChunked.MediaSource is closed")
 
-            val inFlight: Future<ByteArray?>?
+            val inFlight: Future<Boolean>?
             synchronized(cacheLock) {
                 if (closed) throw IOException("VaultChunked.MediaSource is closed")
                 if (lastRequestedIndex >= 0 && (index < lastRequestedIndex || index > lastRequestedIndex + 1)) {
@@ -960,33 +1004,35 @@ object VaultChunked {
                 lastRequestedIndex = index
 
                 lruCache[index]?.let { hit ->
-                    schedulePrefetchLocked(index + 1)
-                    schedulePrefetchLocked(index + 2)
-                    return hit
+                    schedulePrefetchAheadLocked(index)
+                    val avail = minOf(maxLen, hit.size - inChunk)
+                    if (avail > 0) System.arraycopy(hit, inChunk, dst, dstOffset, avail)
+                    return avail
                 }
                 inFlight = prefetchInFlight[index]
             }
 
             if (inFlight != null) {
                 if (closed) throw IOException("VaultChunked.MediaSource is closed")
-                val waited = try {
+                val prefetched = try {
                     inFlight.get()
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw IOException("Interrupted while waiting for prefetched chunk $index", e)
                 } catch (_: Throwable) {
-                    null
+                    false
                 }
                 if (closed) throw IOException("VaultChunked.MediaSource is closed")
-                if (waited != null) {
+                if (prefetched) {
                     synchronized(cacheLock) {
-                        if (!closed) {
-                            putCacheLocked(index, waited)
-                            schedulePrefetchLocked(index + 1)
-                            schedulePrefetchLocked(index + 2)
+                        if (closed) throw IOException("VaultChunked.MediaSource is closed")
+                        lruCache[index]?.let { hit ->
+                            schedulePrefetchAheadLocked(index)
+                            val avail = minOf(maxLen, hit.size - inChunk)
+                            if (avail > 0) System.arraycopy(hit, inChunk, dst, dstOffset, avail)
+                            return avail
                         }
                     }
-                    return waited
                 }
             }
 
@@ -999,20 +1045,27 @@ object VaultChunked {
             }
 
             synchronized(cacheLock) {
-                if (!closed) {
-                    putCacheLocked(index, bytes)
-                    schedulePrefetchLocked(index + 1)
-                    schedulePrefetchLocked(index + 2)
-                }
+                if (closed) throw IOException("VaultChunked.MediaSource is closed")
+                putCacheLocked(index, bytes)
+                schedulePrefetchAheadLocked(index)
+                val avail = minOf(maxLen, bytes.size - inChunk)
+                if (avail > 0) System.arraycopy(bytes, inChunk, dst, dstOffset, avail)
+                return avail
             }
-            return bytes
+        }
+
+        private fun schedulePrefetchAheadLocked(currentIndex: Int) {
+            for (offset in 1..prefetchDepth) {
+                schedulePrefetchLocked(currentIndex + offset)
+            }
         }
 
         private fun cancelStalePrefetchLocked(currentIndex: Int) {
+            val keepRadius = prefetchDepth.coerceAtLeast(1)
             val it = prefetchInFlight.entries.iterator()
             while (it.hasNext()) {
                 val (chunkIdx, future) = it.next()
-                if (abs(chunkIdx - currentIndex) > 2) {
+                if (abs(chunkIdx - currentIndex) > keepRadius) {
                     runCatching { future.cancel(true) }
                     it.remove()
                 }
@@ -1020,10 +1073,16 @@ object VaultChunked {
         }
 
         private fun putCacheLocked(index: Int, data: ByteArray) {
-            lruCache[index] = data
+            val replaced = lruCache.put(index, data)
+            if (replaced != null && replaced !== data) {
+                Arrays.fill(replaced, 0.toByte())
+            }
             while (lruCache.size > cacheSlots) {
                 val eldest = lruCache.entries.iterator().next().key
-                lruCache.remove(eldest)
+                val evicted = lruCache.remove(eldest)
+                if (evicted != null) {
+                    Arrays.fill(evicted, 0.toByte())
+                }
             }
         }
 
@@ -1032,10 +1091,10 @@ object VaultChunked {
             if (failedChunks.contains(nextIndex)) return
             if (lruCache.containsKey(nextIndex) || prefetchInFlight.containsKey(nextIndex)) return
 
-            lateinit var task: FutureTask<ByteArray?>
-            task = FutureTask(Callable<ByteArray?> {
+            lateinit var task: FutureTask<Boolean>
+            task = FutureTask(Callable<Boolean> {
                 try {
-                    if (closed || task.isCancelled) return@Callable null
+                    if (closed || task.isCancelled) return@Callable false
                     val st = prefetchState.get() ?: PrefetchWorkerState(
                         raf = RandomAccessFile(file, "r").also {
                             openedPrefetchRafs.add(it)
@@ -1044,19 +1103,26 @@ object VaultChunked {
                         cipher = Cipher.getInstance(TRANSFORM),
                         encBuf = ByteArray(header.chunkSize + TAG_LEN)
                     ).also { prefetchState.set(it) }
-                    if (closed || task.isCancelled) return@Callable null
-                    val key = dataKey ?: return@Callable null
+                    if (closed || task.isCancelled) return@Callable false
+                    val key = dataKey ?: return@Callable false
                     val data = decryptChunkReusable(st.raf, header, nextIndex, key, st.cipher, st.encBuf)
                     if (data != null) {
+                        var stored = false
                         synchronized(cacheLock) {
-                            if (!closed) putCacheLocked(nextIndex, data)
+                            if (!closed) {
+                                putCacheLocked(nextIndex, data)
+                                stored = true
+                            } else {
+                                Arrays.fill(data, 0.toByte())
+                            }
                         }
+                        return@Callable stored
                     } else if (!closed && !Thread.currentThread().isInterrupted && !task.isCancelled) {
                         synchronized(cacheLock) {
                             if (!closed) failedChunks.add(nextIndex)
                         }
                     }
-                    data
+                    false
                 } finally {
                     synchronized(cacheLock) {
                         if (prefetchInFlight[nextIndex] === task) {
@@ -1081,7 +1147,9 @@ object VaultChunked {
                 closed = true
                 runCatching { raf?.close() }
                 raf = null
-                runCatching { (dataKey as? javax.security.auth.Destroyable)?.destroy() }
+                if (header.isVse3) {
+                    runCatching { (dataKey as? javax.security.auth.Destroyable)?.destroy() }
+                }
                 dataKey = null
                 Arrays.fill(mainEncBuf, 0.toByte())
             }

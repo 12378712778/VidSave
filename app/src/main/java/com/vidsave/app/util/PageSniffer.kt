@@ -3,6 +3,9 @@ package com.vidsave.app.util
 import android.content.Context
 import android.util.Log
 import android.webkit.CookieManager
+import kotlinx.coroutines.CancellationException
+import java.net.URI
+import java.util.Locale
 
 /**
  * 先把页面 HTML 拉下来，直接在源码里找流地址 —— 不依赖 WebView。
@@ -29,6 +32,18 @@ object PageSniffer {
 
     private val TITLE_RE = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val HTTP_URL_RE = Regex("""https?://[^\s"'<>\\]{6,300}""")
+    private val IFRAME_SRC_RE = Regex(
+        """<iframe\b[^>]*\bsrc\s*=\s*["']([^"']{8,600})["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val AJAX_VIDEO_RE = Regex(
+        """["'](/ajax/[^"'\s]{3,200})["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EXTRA_NON_PLAYER_IFRAME_HOSTS = listOf(
+        "facebook.com", "twitter.com", "platform.twitter",
+        "disqus.com", "recaptcha", "hcaptcha", "challenges.cloudflare"
+    )
 
     /** 明显是封面/广告/试看片段的，直接扔 */
     private val JUNK = listOf("logo", "poster", "thumb", "cover", "preview", "trailer", "sample", "advert", "banner")
@@ -42,20 +57,7 @@ object PageSniffer {
         return out
     }
 
-    fun fetch(context: Context, pageUrl: String): Snapshot {
-        val html = runCatching { get(pageUrl) }.getOrElse {
-            Log.w(TAG, "page fetch failed", it)
-            return Snapshot(null, "抓页面失败 ${it.javaClass.simpleName}")
-        }
-        if (html.length < 200) return Snapshot(null, "页面只有 ${html.length} 字节")
-
-        // 仅在存在转义序列时才做替换，避免无谓复制数 MB HTML 字符串
-        var text = html
-        if (text.contains("\\/")) text = text.replace("\\/", "/")
-        if (text.contains("\\u002F")) text = text.replace("\\u002F", "/")
-        if (text.contains("\\u002f")) text = text.replace("\\u002f", "/")
-        if (text.contains("\\u0026")) text = text.replace("\\u0026", "&")
-
+    private fun extractMediaCandidates(text: String, hlsOnly: Boolean): List<String> {
         val candidates = LinkedHashSet<String>()
         MEDIA_RE.findAll(text).forEach { candidates.add(it.value) }
         KEY_RE.findAll(text).forEach { m ->
@@ -67,17 +69,165 @@ object PageSniffer {
             }
             candidates.add(abs)
         }
-
-        val cleaned = candidates
+        return candidates
             .map { decodeUrlEntities(it.trim().trimEnd('\\', '"', '\'')) }
             .filter { it.length in 20..900 }
+            .filter { VideoJson.isSafeMediaUrl(it) }
             .filter { c -> JUNK.none { c.contains(it, true) } }
-            // 关键：配置里的 "url" 可能是页面自身的地址（分享链接、canonical），
-            // 不过滤的话就会把整页 HTML 当成视频下下来（77KB 的假 mp4 就是这么来的）
-            .filter { c -> looksLikeMediaUrl(c) }
+            .filter { c -> if (hlsOnly) looksLikeHlsUrl(c) else looksLikeMediaUrl(c) }
             .distinct()
+    }
+
+    private fun unescapeHtml(html: String): String {
+        var text = html
+        if (text.contains("\\/")) text = text.replace("\\/", "/")
+        if (text.contains("\\u002F")) text = text.replace("\\u002F", "/")
+        if (text.contains("\\u002f")) text = text.replace("\\u002f", "/")
+        if (text.contains("\\u0026")) text = text.replace("\\u0026", "&")
+        return text
+    }
+
+    private fun resolveRelativeUrl(baseUrl: String, raw: String): String? {
+        val v = decodeUrlEntities(raw.trim())
+        if (v.isEmpty() || v.startsWith("javascript:", true) || v.startsWith("about:", true) || v.startsWith("data:", true)) {
+            return null
+        }
+        val abs = when {
+            v.startsWith("http://", true) || v.startsWith("https://", true) -> v
+            v.startsWith("//") -> "https:$v"
+            else -> runCatching { URI(baseUrl).resolve(v).toString() }.getOrNull()
+        } ?: return null
+        return abs.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+    }
+
+    /**
+     * 校验单跳目标安全性：
+     * 1) 必须通过公网 HTTP(S) 校验（拦截 loopback/私网/IPv6 映射地址）；
+     * 2) 原页面为 https:// 时禁止降级跟进 http://；
+     * 3) 可选执行 DNS 解析公网校验防止域名指向内网。
+     */
+    internal fun isAllowedSingleHopTarget(
+        targetUrl: String,
+        pageUrl: String,
+        checkDns: Boolean = true
+    ): Boolean {
+        if (!NetClient.isPublicHttpUrl(targetUrl)) return false
+        if (pageUrl.startsWith("https://", ignoreCase = true) &&
+            targetUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            return false
+        }
+        val host = runCatching { URI(targetUrl).host?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
+        if (host.isBlank()) return false
+        if (checkDns && !NetClient.isPublicHost(host)) return false
+        return true
+    }
+
+    private fun iframePriority(url: String): Int {
+        val l = url.lowercase(Locale.ROOT)
+        var score = 0
+        if (l.contains("embed")) score += 40
+        if (l.contains("player")) score += 30
+        if (l.contains("video")) score += 20
+        if (l.contains("play")) score += 10
+        return score
+    }
+
+    internal fun extractPlayerIframes(text: String, pageUrl: String): List<String> {
+        val out = LinkedHashSet<String>()
+        IFRAME_SRC_RE.findAll(text).forEach { m ->
+            val abs = resolveRelativeUrl(pageUrl, m.groupValues[1]) ?: return@forEach
+            if (!isAllowedSingleHopTarget(abs, pageUrl, checkDns = false)) return@forEach
+            val lower = abs.lowercase(Locale.ROOT)
+            val host = runCatching { URI(abs).host?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
+            if (host.isBlank()) return@forEach
+            if (WebViewExtractor.TRACKER_OR_AD_HOSTS.any { host.contains(it) } ||
+                EXTRA_NON_PLAYER_IFRAME_HOSTS.any { host.contains(it) } ||
+                WebViewExtractor.isStaticNonMedia(abs)
+            ) return@forEach
+            if (JUNK.any { lower.contains(it) }) return@forEach
+            if (abs != pageUrl) out.add(abs)
+        }
+        return out.sortedByDescending { iframePriority(it) }
+    }
+
+    private fun extractAjaxVideoUrls(text: String, pageUrl: String): List<String> {
+        val out = LinkedHashSet<String>()
+        AJAX_VIDEO_RE.findAll(text).forEach { m ->
+            val raw = m.groupValues[1]
+            val lower = raw.lowercase(Locale.ROOT)
+            if (lower.contains("video") || lower.contains("source") || lower.contains("play") ||
+                lower.contains("stream") || lower.contains("hls") || lower.contains("embed")
+            ) {
+                resolveRelativeUrl(pageUrl, raw)?.let { out.add(it) }
+            }
+        }
+        return out.toList()
+    }
+
+    suspend fun fetchCancellable(
+        context: Context,
+        pageUrl: String,
+        hlsOnly: Boolean = false
+    ): Snapshot {
+        val html = try {
+            getCancellable(pageUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w(TAG, "page fetch failed", t)
+            return Snapshot(null, "抓页面失败 ${t.javaClass.simpleName}")
+        }
+        if (html.length < 200) return Snapshot(null, "页面只有 ${html.length} 字节")
+
+        val text = unescapeHtml(html)
+        val pageTitle = TITLE_RE.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
+        val cleaned = extractMediaCandidates(text, hlsOnly)
 
         if (cleaned.isEmpty()) {
+            // 主页面未直接命中媒体地址时，识别内嵌播放器 <iframe> 或 /ajax/ 视频源接口，依次最多尝试 2 个公网候选
+            val iframes = extractPlayerIframes(text, pageUrl)
+            val ajaxUrls = extractAjaxVideoUrls(text, pageUrl)
+            val hopCandidates = buildList {
+                iframes.firstOrNull()?.let { add(it to true) }
+                ajaxUrls.firstOrNull()?.let { add(it to false) }
+                if (size < 2) {
+                    iframes.drop(1).firstOrNull()?.let { add(it to true) }
+                }
+            }.take(2)
+            val pageHost = runCatching { URI(pageUrl).host?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
+            for ((hopTarget, isIframe) in hopCandidates) {
+                if (!isAllowedSingleHopTarget(hopTarget, pageUrl, checkDns = true)) continue
+                val hopHost = runCatching { URI(hopTarget).host?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
+                val attachCookie = pageHost.isNotBlank() && hopHost.isNotBlank() &&
+                    WebViewExtractor.isSameSiteHost(pageHost, hopHost)
+                val hopBody = try {
+                    getCancellable(hopTarget, referer = pageUrl, attachCookie = attachCookie)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (hopBody.length >= 32) {
+                    val hopText = unescapeHtml(hopBody)
+                    val hopCleaned = extractMediaCandidates(hopText, hlsOnly)
+                    if (hopCleaned.isNotEmpty()) {
+                        val best = hopCleaned.maxByOrNull { score(it) }!!
+                        val hopReferer = if (isIframe) hopTarget else pageUrl
+                        Log.i(TAG, "page sniff single-hop ${hopCleaned.size} candidates -> ${FormatUtil.redactUrl(best)}")
+                        return Snapshot(
+                            WebViewExtractor.Found(
+                                url = best,
+                                referer = hopReferer,
+                                cookie = WebViewExtractor.cookieForMedia(best, hopReferer),
+                                title = pageTitle
+                            ),
+                            "iframe/ajax 单跳命中 ${hopCleaned.size} 个候选"
+                        )
+                    }
+                }
+            }
+
             // 给出足够诊断信息，但不把页面内容倒进日志
             val allUrls = HTTP_URL_RE.findAll(text).count()
             val flags = buildList {
@@ -85,6 +235,8 @@ object PageSniffer {
                 if (text.contains("__NUXT__")) add("NUXT")
                 if (text.contains("m3u8", true)) add("提到m3u8")
                 if (text.contains("player", true)) add("player")
+                if (iframes.isNotEmpty()) add("iframe=${iframes.size}")
+                if (ajaxUrls.isNotEmpty()) add("ajax=${ajaxUrls.size}")
                 if (text.contains("cloudflare", true) || text.contains("Just a moment", true)) add("CF拦截")
             }.joinToString(",")
             return Snapshot(
@@ -95,18 +247,21 @@ object PageSniffer {
 
         // m3u8 一般是正片（自适应码率），mp4 常常是试看片段，所以 m3u8 优先
         val best = cleaned.maxByOrNull { score(it) }!!
-        val title = TITLE_RE.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
-
-        Log.i(TAG, "page sniff ${cleaned.size} candidates -> $best")
+        Log.i(TAG, "page sniff ${cleaned.size} candidates -> ${FormatUtil.redactUrl(best)}")
         return Snapshot(
             WebViewExtractor.Found(
                 url = best,
                 referer = pageUrl,
-                cookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull(),
-                title = title
+                cookie = WebViewExtractor.cookieForMedia(best, pageUrl),
+                title = pageTitle
             ),
             "源码 ${html.length / 1024}KB 里 ${cleaned.size} 个候选"
         )
+    }
+
+    private fun looksLikeHlsUrl(u: String): Boolean {
+        val p = u.substringBefore('?').lowercase()
+        return p.endsWith(".m3u8") || p.contains(".m3u8") || p.contains("/hls/")
     }
 
     private fun looksLikeMediaUrl(u: String): Boolean {
@@ -138,13 +293,22 @@ object PageSniffer {
     }
 
     /**
-     * 复用 NetClient 全局 OkHttpClient（HTTP/2 多路复用 + 48 连接池 + 透明 GZIP + 5 分钟 DNS 缓存），
-     * 避免裸 HttpURLConnection 每次建连/TLS 握手带来的额外延迟。
+     * 复用 NetClient 全局 OkHttpClient（HTTP/2 多路复用 + 48 连接池 + 透明 GZIP + 5 分钟 DNS 缓存 +
+     * RedirectInterceptor 跨域自动剥离 Cookie/Authorization 并阻止 HTTPS→HTTP 降级）。
      */
-    private fun get(pageUrl: String): String {
-        val cookie = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
-        return NetClient.getText(
+    private suspend fun getCancellable(
+        pageUrl: String,
+        referer: String? = null,
+        attachCookie: Boolean = true
+    ): String {
+        val cookie = if (attachCookie) {
+            runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+        } else {
+            null
+        }
+        return NetClient.getTextCancellable(
             url = pageUrl,
+            referer = referer,
             connectMs = 15_000L,
             readMs = 20_000L,
             maxBytes = 4 * 1024 * 1024,

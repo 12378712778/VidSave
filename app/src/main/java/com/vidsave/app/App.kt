@@ -8,8 +8,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.CrashLog
-import com.vidsave.app.util.DownloadQueue
 import com.vidsave.app.util.FfmpegCheck
 import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.NetClient
@@ -26,6 +26,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 class App : Application() {
@@ -58,6 +59,17 @@ class App : Application() {
             System.setProperty("http.maxConnections", "24")
         }
         CrashLog.install(this)
+        // 提前挂载下载队列持久化并恢复未完成任务，确保冷启动主页即见上次暂停任务，
+        // 且早于 HistoryStore.resetStaleDownloading() 执行（冷启动仅排除 QUEUED/RUNNING，避免 PAUSED 在历史页永久卡在下载中）
+        runCatching {
+            DownloadService.queue.attachPersistence(File(filesDir, DownloadService.QUEUE_STORE_FILE))
+            val restoredCount = DownloadService.queue.restorePersisted()
+            if (restoredCount > 0) {
+                Log.i(TAG, "restored $restoredCount persisted download tasks")
+            }
+        }.onFailure {
+            Log.w(TAG, "restore download queue failed", it)
+        }
         registerVaultBackgroundLock()
         registerNetworkCallback()
         // 冷启动优化：状态复位与本地索引预热全部移出主线程，首屏渲染零阻塞
@@ -121,17 +133,12 @@ class App : Application() {
             runCatching { Prefs.saveToVault(this@App) }
             runCatching { VaultAuth.isConfigured(this@App) }
             runCatching {
-                val activeUrls = DownloadService.queue.snapshot()
-                    .asSequence()
-                    .filter { it.state == DownloadQueue.State.QUEUED || it.state == DownloadQueue.State.RUNNING }
-                    .flatMap { entry ->
-                        sequenceOf(entry.task.url, entry.task.directUrl).filterNotNull()
-                    }
-                    .toSet()
-                HistoryStore.resetStaleDownloading(this@App, activeUrls)
+                HistoryStore.resetStaleDownloading(this@App, DownloadService.queue.inFlightUrls())
             }
-            runCatching { VaultStore.all(this@App) }
-            runCatching { VaultStore.cleanTmp(this@App, force = false) }
+            // 未解锁私密空间前不预热解密私密索引；冷启动主动清理崩溃残留的临时解密、缩略图与临时 Cookie
+            runCatching { VaultStore.cleanTmp(this@App, force = true) }
+            runCatching { java.io.File(cacheDir, "vault_thumbs").deleteRecursively() }
+            runCatching { CookieStore.cleanTempCookieFiles(this@App) }
             runCatching { NetClient.client }
         }
     }

@@ -53,7 +53,10 @@ class SegmentedMediaDataSource(
     @Synchronized
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (closed) return -1
-        if (size <= 0) return 0
+        if (offset < 0 || size < 0 || offset.toLong() + size.toLong() > buffer.size.toLong()) {
+            throw IndexOutOfBoundsException("Invalid readAt bounds: offset=$offset, size=$size, buffer.size=${buffer.size}")
+        }
+        if (size == 0) return 0
         if (position < 0L || position >= totalSize) return -1
 
         var remaining = minOf(size.toLong(), totalSize - position).toInt()
@@ -109,6 +112,8 @@ class SegmentedMediaDataSource(
 
     private fun fillReadAhead(startPos: Long): Int {
         if (closed) return -1
+        bufStart = -1L
+        bufEnd = -1L
         val want = minOf(READ_AHEAD_BYTES.toLong(), totalSize - startPos).toInt()
         if (want <= 0) return 0
         var filled = 0
@@ -123,9 +128,6 @@ class SegmentedMediaDataSource(
         if (filled > 0) {
             bufStart = startPos
             bufEnd = startPos + filled
-        } else {
-            bufStart = -1L
-            bufEnd = -1L
         }
         return filled
     }

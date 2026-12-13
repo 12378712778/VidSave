@@ -461,4 +461,160 @@ class PagePullerBridgeTest {
         assertFalse(PagePuller.isSameTargetSite("about:blank", "https://video.example.com/v/abc"))
         assertFalse(PagePuller.isSameTargetSite(null, "https://video.example.com/v/abc"))
     }
+
+    @Test
+    fun pullJs_supportsUppercaseHexIvAndIpv6Guard() {
+        val pullMethod = PagePuller::class.java.getDeclaredMethod(
+            "pullJs",
+            List::class.java,
+            String::class.java
+        ).apply { isAccessible = true }
+        val js = pullMethod.invoke(PagePuller, listOf("https://cdn.example.com/a.m3u8"), "nonce123") as String
+        assertTrue("EXT-X-KEY IV 正则应带 /i 兼容大写 0X", js.contains("/IV=0x([0-9a-fA-F]+)/i"))
+        assertTrue("isPrivateHost 应保留 IPv6 冒号守卫", js.contains("h.indexOf(':') >= 0"))
+    }
+
+    @Test
+    fun pagePuller_anchorInjectedAt_keepsFirstTimestampAcrossReinjects() {
+        val first = PagePuller.anchorInjectedAt(0L, 10_000L)
+        assertEquals(10_000L, first)
+        // 8 秒后重复注入不得覆盖首次锚点，确保 90 秒 0 字节空闲超时能正常触发
+        assertEquals(10_000L, PagePuller.anchorInjectedAt(first, 18_000L))
+        assertEquals(10_000L, PagePuller.anchorInjectedAt(first, 105_000L))
+    }
+
+    @Test
+    fun pagePuller_shouldRetryInject_throttlesWithin8sCapsAt2RetriesAndDecouplesTimestamps() {
+        val injectedAt = 10_000L
+
+        // 未满 8 秒（含恰好 8000ms）必须节流不重试
+        assertFalse(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 0,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 10_000L,
+                injectRetries = 0,
+                now = 17_999L
+            )
+        )
+        assertFalse(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 0,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 10_000L,
+                injectRetries = 0,
+                now = 18_000L
+            )
+        )
+
+        // 超过 8 秒允许第 1 次重试
+        assertTrue(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 0,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 10_000L,
+                injectRetries = 0,
+                now = 18_001L
+            )
+        )
+
+        // injectedAt 保持首次锚点（10_000L），但 lastInjectAttemptAt 已推进到 18_001L：
+        // 即使 now - injectedAt > 8_000L，因距上次尝试不足 8 秒仍不得重试（两者解耦）
+        assertFalse(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 0,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 18_001L,
+                injectRetries = 1,
+                now = 22_000L
+            )
+        )
+
+        // 距上次尝试超过 8 秒且未达重试上限（injectRetries = 1 < 2），允许第 2 次重试
+        assertTrue(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 0,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 18_001L,
+                injectRetries = 1,
+                now = 26_002L
+            )
+        )
+
+        // 达到最大重试上限（2 次）后，即使超过 8 秒也必须返回 false
+        assertFalse(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 0,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 26_002L,
+                injectRetries = 2,
+                now = 100_000L
+            )
+        )
+
+        // 前置条件不满足（页面未加载 / 已有分片计数 / 尚未首次注入）均不重试
+        assertFalse(
+            PagePuller.shouldRetryInject(
+                pageLoaded = false,
+                bridgeCount = 0,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 10_000L,
+                injectRetries = 0,
+                now = 20_000L
+            )
+        )
+        assertFalse(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 3,
+                injectedAt = injectedAt,
+                lastInjectAttemptAt = 10_000L,
+                injectRetries = 0,
+                now = 20_000L
+            )
+        )
+        assertFalse(
+            PagePuller.shouldRetryInject(
+                pageLoaded = true,
+                bridgeCount = 0,
+                injectedAt = 0L,
+                lastInjectAttemptAt = 0L,
+                injectRetries = 0,
+                now = 20_000L
+            )
+        )
+    }
+
+    @Test
+    fun pagePuller_isAllowedMirrorRedirect_allowsSameSiteAndWhitelistedFamiliesOnly() {
+        // 同主域及子域放行
+        assertTrue(PagePuller.isAllowedMirrorRedirect("video.example.com", "video.example.com"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("m.video.example.com", "www.video.example.com"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("www.example.com", "example.com"))
+
+        // 白名单镜像族放行（example-media.* 与 video.example.com / video.example.net / video.example.org）
+        assertTrue(PagePuller.isAllowedMirrorRedirect("media.example.com", "media.example.net"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("www.media.example.org", "m.media.example.net"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("media.example.tv", "media.example.me"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("video.example.net", "video.example.com"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("m.video.example.org", "www.video.example.net"))
+
+        // 无关第三方域名与跨家族重定向必须拒绝
+        assertFalse(PagePuller.isAllowedMirrorRedirect("ad.adnet-a.com", "video.example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("media.example.com", "video.example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect(null, "video.example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("video.example.com", ""))
+
+        // 仅 SLD 相同但不在白名单中的域名必须拒绝
+        assertFalse(PagePuller.isAllowedMirrorRedirect("example.evil.org", "example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("foo.net", "foo.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("example-media.evil.org", "media.example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("rou.com", "video.example.com"))
+    }
 }

@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -24,7 +25,10 @@ object MotionFx {
     private val springReboundInterpolator = OvershootInterpolator(2.2f)
     private val cascadeSpringInterpolator = OvershootInterpolator(0.85f)
 
-    private fun animEnabled(): Boolean = ValueAnimator.areAnimatorsEnabled()
+    private fun animEnabled(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        return ValueAnimator.areAnimatorsEnabled()
+    }
 
     /**
      * 给按钮或卡片绑定按压微缩 + 释放弹簧超调回弹 + 轻触觉反馈。

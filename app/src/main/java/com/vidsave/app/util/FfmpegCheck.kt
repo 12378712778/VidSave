@@ -53,26 +53,111 @@ object FfmpegCheck {
         return "${updateTime}_${pageSize()}"
     }
 
+    internal fun ffmpegBinary(context: Context): File =
+        File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+
+    internal fun ldLibraryPath(context: Context): String {
+        val packages = File(context.noBackupFilesDir, "youtubedl-android/packages")
+        return listOf("python", "ffmpeg", "aria2c")
+            .map { File(packages, "$it/usr/lib") }
+            .joinToString(":") { it.absolutePath }
+    }
+
+    private fun ffmpegLibDir(context: Context): File =
+        File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
+
+    private fun hasFfmpegBinary(context: Context): Boolean {
+        val bin = ffmpegBinary(context)
+        return bin.isFile && bin.length() > 0L
+    }
+
+    private fun hasFfmpegLibs(context: Context): Boolean {
+        val libDir = ffmpegLibDir(context)
+        if (!libDir.isDirectory) return false
+        val files = libDir.listFiles { f -> f.isFile && (f.name.endsWith(".so") || f.name.contains(".so.")) }
+        return !files.isNullOrEmpty()
+    }
+
+    private fun hasFfmpegRuntimeFiles(context: Context): Boolean =
+        hasFfmpegBinary(context) && hasFfmpegLibs(context)
+
+    private fun isTransientMissingLibrary(reason: String): Boolean {
+        return reason.contains("not found", ignoreCase = true) ||
+            reason.contains("cannot open shared object", ignoreCase = true) ||
+            reason.contains("no such file", ignoreCase = true) ||
+            reason.contains("找不到") ||
+            reason.contains("不存在") ||
+            reason.contains("目录是空的") ||
+            (reason.contains("library", ignoreCase = true) &&
+                (reason.contains("missing", ignoreCase = true) ||
+                    reason.contains("unable to locate", ignoreCase = true)))
+    }
+
+    internal fun isDeterministicIncompatibility(status: Status): Boolean {
+        if (status.usable) return false
+        val r = status.reason
+        // 排除冷启动 FFmpeg.init() 解压半途造成的瞬态缺库错误，避免被永久负缓存
+        if (isTransientMissingLibrary(r)) return false
+        return r.contains("16KB", ignoreCase = true) ||
+            r.contains("16 KB", ignoreCase = true) ||
+            r.contains("Exec format error", ignoreCase = true) ||
+            r.contains("not executable", ignoreCase = true) ||
+            r.contains("unexpected e_machine", ignoreCase = true) ||
+            r.contains("instead of 64-bit", ignoreCase = true) ||
+            r.contains("instead of 32-bit", ignoreCase = true) ||
+            r.contains("CANNOT LINK", ignoreCase = true) ||
+            r.contains("动态链接失败")
+    }
+
+    private fun validCached(context: Context): Status? {
+        val hit = cached ?: return null
+        if (!hit.usable || hasFfmpegRuntimeFiles(context)) return hit
+        cached = null
+        return null
+    }
+
     fun status(context: Context): Status {
-        cached?.let { return it }
+        validCached(context)?.let { return it }
         synchronized(this) {
-            cached?.let { return it }
+            validCached(context)?.let { return it }
             val stamp = appStamp(context)
             val sp = runCatching { context.getSharedPreferences(CACHE_PREF, Context.MODE_PRIVATE) }.getOrNull()
             if (sp != null && sp.getString("stamp", null) == stamp && sp.getBoolean("usable", false)) {
-                val hit = Status(
-                    usable = true,
-                    pageSize = pageSize(),
-                    reason = sp.getString("reason", "cached").orEmpty()
-                )
-                cached = hit
-                return hit
+                if (hasFfmpegRuntimeFiles(context)) {
+                    val hit = Status(
+                        usable = true,
+                        pageSize = pageSize(),
+                        reason = sp.getString("reason", "cached").orEmpty()
+                    )
+                    cached = hit
+                    return hit
+                } else {
+                    runCatching { sp.edit().clear().apply() }
+                }
             }
             // 最多等 20 秒，等不到也照常探测（至少能给出页大小和各路径状态）
-            runCatching { ready.await(20, TimeUnit.SECONDS) }
+            try {
+                ready.await(20, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                val interrupted = Status(false, pageSize(), "探测被中断")
+                Log.i(TAG, "ffmpeg probe interrupted while waiting ready pageSize=${interrupted.pageSize}")
+                return interrupted
+            }
 
-            val s = runCatching { probe(context) }.getOrElse {
-                Status(false, pageSize(), "探测异常 ${it.javaClass.simpleName}: ${it.message ?: ""}")
+            val s = try {
+                probe(context)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                val interrupted = Status(false, pageSize(), "探测被中断")
+                Log.i(TAG, "ffmpeg probe interrupted pageSize=${interrupted.pageSize}")
+                return interrupted
+            } catch (t: Throwable) {
+                Status(false, pageSize(), "探测异常 ${t.javaClass.simpleName}: ${t.message ?: ""}")
+            }
+            if (Thread.currentThread().isInterrupted) {
+                Log.i(TAG, "ffmpeg probe interrupted usable=${s.usable} pageSize=${s.pageSize} reason=${s.reason}")
+                return s
             }
             if (s.usable) {
                 cached = s
@@ -85,6 +170,8 @@ object FfmpegCheck {
                             .apply()
                     }
                 }
+            } else if (isDeterministicIncompatibility(s)) {
+                cached = s
             }
             Log.i(TAG, "ffmpeg probe usable=${s.usable} pageSize=${s.pageSize} reason=${s.reason}")
             return s
@@ -93,16 +180,10 @@ object FfmpegCheck {
 
     fun pageSize(): Long = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(0L)
 
-    /** 只给 UI 用的一行摘要 */
-    fun short(context: Context): String {
-        val s = status(context)
-        return if (s.usable) "ffmpeg ✓" else "ffmpeg ✗"
-    }
-
     private fun probe(context: Context): Status {
         val page = pageSize()
 
-        val bin = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        val bin = ffmpegBinary(context)
         if (!bin.isFile || bin.length() == 0L) {
             return Status(
                 false, page,
@@ -111,7 +192,7 @@ object FfmpegCheck {
             )
         }
 
-        val libDir = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
+        val libDir = ffmpegLibDir(context)
         if (!libDir.isDirectory) {
             return Status(false, page, "FFmpeg.init() 没解出依赖库：${libDir.absolutePath} 不存在")
         }
@@ -121,20 +202,19 @@ object FfmpegCheck {
         }
 
         // 和 YoutubeDL 真正执行时用的环境保持一致：python / ffmpeg / aria2c 三个 usr/lib 都进去
-        val packages = File(context.noBackupFilesDir, "youtubedl-android/packages")
-        val ldPath = listOf("python", "ffmpeg", "aria2c")
-            .map { File(packages, "$it/usr/lib") }
-            .joinToString(":") { it.absolutePath }
+        val ldPath = ldLibraryPath(context)
 
         // 真跑一次。能跑通的标志是拿到 "ffmpeg version ..."；跑不通的话
         // 动态链接器会把原因写在 stderr（比如 "library ... not found"、"not 16 KB aligned"）
         val out = StringBuilder()
         val exit: Int
+        var proc: Process? = null
         try {
             val pb = ProcessBuilder(listOf(bin.absolutePath, "-version"))
             pb.environment()["LD_LIBRARY_PATH"] = ldPath
             pb.redirectErrorStream(true)
             val p = pb.start()
+            proc = p
             val reader = Thread {
                 runCatching {
                     p.inputStream.bufferedReader().forEachLine {
@@ -151,7 +231,12 @@ object FfmpegCheck {
             }
             reader.join(1000)
             exit = p.exitValue()
+        } catch (_: InterruptedException) {
+            runCatching { proc?.destroyForcibly() }
+            Thread.currentThread().interrupt()
+            return Status(false, page, "探测被中断")
         } catch (t: Throwable) {
+            runCatching { proc?.destroyForcibly() }
             return Status(false, page, "启动 libffmpeg.so 失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
         }
 

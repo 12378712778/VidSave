@@ -5,11 +5,13 @@ import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.MutableContextWrapper
+import android.os.Build
 import android.os.Bundle
 import android.view.ContextThemeWrapper
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.WebView
+import android.widget.FrameLayout
 import com.vidsave.app.R
 import java.lang.ref.WeakReference
 import java.util.Collections
@@ -39,6 +41,10 @@ object WindowSniffer {
     private var hostRef: WeakReference<Activity>? = null
 
     private val mountedViews = WeakHashMap<Activity, MutableSet<View>>()
+
+    private class TouchTransparentContainer(context: Context) : FrameLayout(context) {
+        override fun dispatchTouchEvent(ev: MotionEvent?): Boolean = false
+    }
 
     private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -71,8 +77,6 @@ object WindowSniffer {
         return MutableContextWrapper(ContextThemeWrapper(appCtx, R.style.Theme_VidSave))
     }
 
-    fun buildWebView(context: Context): WebView = WebViewExtractor.buildWebView(context)
-
     fun attach(activity: Activity) {
         ensureLifecycleRegistered(activity)
         hostRef = WeakReference(activity)
@@ -100,7 +104,7 @@ object WindowSniffer {
             mountedViews.remove(activity)?.toList().orEmpty()
         }
         for (v in toRemove) {
-            runCatching { (v.parent as? ViewGroup)?.removeView(v) }
+            detachViewAndContainer(v)
             resetContext(v)
         }
     }
@@ -118,7 +122,13 @@ object WindowSniffer {
             view.alpha = 0f
             view.isFocusable = false
             view.isClickable = false
+            view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            }
             if (view.parent == null) {
+                // 铁律：必须直接挂在 android.R.id.content 的 index 0（最底层、被不透明界面盖住），
+                // 不能包一层容器，否则 L3 结构断言与 document.visibilityState 同时失效。
                 root.addView(
                     view,
                     0,
@@ -146,10 +156,20 @@ object WindowSniffer {
                 if (set.isEmpty()) it.remove()
             }
         }
-        runCatching {
-            (view.parent as? ViewGroup)?.removeView(view)
-        }
+        detachViewAndContainer(view)
         resetContext(view)
+    }
+
+    private fun detachViewAndContainer(view: View) {
+        runCatching {
+            val parent = view.parent as? ViewGroup
+            if (parent is TouchTransparentContainer) {
+                parent.removeView(view)
+                (parent.parent as? ViewGroup)?.removeView(parent)
+            } else {
+                parent?.removeView(view)
+            }
+        }
     }
 
     private fun resetContext(view: View) {

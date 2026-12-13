@@ -1,10 +1,14 @@
 package com.vidsave.app.util
 
+import android.Manifest
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -12,7 +16,11 @@ import android.os.Environment
 import android.os.FileUtils
 import android.provider.MediaStore
 import android.util.Log
+import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -31,17 +39,15 @@ object MediaExport {
 
     private const val TAG = "VidSave"
     private const val ZERO_COPY_MAX_CHUNK = 8L * 1024 * 1024
+    private const val MAX_SAFE_FILENAME_UTF8_BYTES = 200
+    private val CONTROL_CHAR_RE = Regex("[\\u0000-\\u001F\\u007F]")
     private val ILLEGAL_NAME_RE = Regex("[/\\\\:*?\"<>|]")
 
     const val SUBNOVA_PACKAGE = "com.subnova.app"
 
-    /** QQ 浏览器的包名（含国际版兜底） */
-    private val QQ_BROWSER_PACKAGES = listOf(
-        "com.tencent.mtt",
-        "com.tencent.mtt.intl"
-    )
+    fun mimeOf(file: File): String = mimeOfName(file.name)
 
-    fun mimeOf(file: File): String = when (file.extension.lowercase()) {
+    fun mimeOfName(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
         "mp4", "m4v" -> "video/mp4"
         "webm" -> "video/webm"
         "mkv" -> "video/x-matroska"
@@ -51,7 +57,7 @@ object MediaExport {
         "mp3" -> "audio/mpeg"
         "m4a" -> "audio/mp4"
         "opus", "ogg" -> "audio/ogg"
-        else -> "video/*"
+        else -> "application/octet-stream"
     }
 
     fun isVideo(file: File): Boolean =
@@ -72,10 +78,62 @@ object MediaExport {
         }
     }
 
+    /**
+     * 清洗导出文件名：剔除控制字符、替换非法路径字符、拒绝 "." / ".." 与前导点号，并按 UTF-8 字节安全截断。
+     */
+    internal fun sanitizeFileName(raw: String, fallback: String = "video"): String {
+        fun cleanOnce(input: String): String {
+            val stripped = input
+                .replace(CONTROL_CHAR_RE, "")
+                .replace(ILLEGAL_NAME_RE, "_")
+                .trim()
+                .trimStart { it == '.' || it.isWhitespace() }
+                .trim()
+            if (stripped.isEmpty() || stripped == "." || stripped == "..") return ""
+            return stripped
+        }
+
+        val candidate = cleanOnce(raw).ifEmpty { cleanOnce(fallback) }.ifEmpty { "video" }
+        return truncateUtf8FileName(candidate, MAX_SAFE_FILENAME_UTF8_BYTES)
+    }
+
+    private fun truncateUtf8FileName(name: String, maxBytes: Int): String {
+        if (name.toByteArray(Charsets.UTF_8).size <= maxBytes) return name
+        val dot = name.lastIndexOf('.')
+        val ext = if (dot > 0 && dot < name.length - 1) {
+            val rawExt = name.substring(dot)
+            if (rawExt.toByteArray(Charsets.UTF_8).size <= 16) rawExt else ""
+        } else {
+            ""
+        }
+        val stem = if (ext.isNotEmpty()) name.substring(0, dot) else name
+        val maxStemBytes = (maxBytes - ext.toByteArray(Charsets.UTF_8).size).coerceAtLeast(1)
+        val sb = StringBuilder(stem.length)
+        var usedBytes = 0
+        var i = 0
+        while (i < stem.length) {
+            val cp = stem.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val piece = stem.substring(i, i + charCount)
+            val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
+            if (usedBytes + pieceBytes > maxStemBytes) break
+            sb.append(piece)
+            usedBytes += pieceBytes
+            i += charCount
+        }
+        val truncatedStem = sb.toString().trimEnd().trimStart { it == '.' || it.isWhitespace() }
+        val safeStem = if (truncatedStem.isEmpty() || truncatedStem == "." || truncatedStem == "..") "video" else truncatedStem
+        return safeStem + ext
+    }
+
     private fun exportViaMediaStore(context: Context, file: File, displayName: String): Uri? {
+        val safeName = sanitizeFileName(displayName, file.name)
+        val resolvedMime = mimeOfName(safeName).let { m ->
+            if (m == "application/octet-stream") mimeOf(file) else m
+        }
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(file))
+            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+            put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
             put(
                 MediaStore.MediaColumns.RELATIVE_PATH,
                 "${Environment.DIRECTORY_DOWNLOADS}/VidSave"
@@ -91,20 +149,13 @@ object MediaExport {
             null
         } ?: return null
 
+        val expectedSize = file.length()
         val ok = try {
             // Android Q+ 使用内核级 sendfile/splice 零拷贝通道，导出大视频速度提升数倍
-            val copied = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                resolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { input -> FileUtils.copy(input, out) }
-                    true
-                } == true
-            } else {
-                resolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { input -> input.copyTo(out, 256 * 1024) }
-                    true
-                } == true
-            }
-            copied
+            resolver.openOutputStream(uri)?.use { out ->
+                val copied = file.inputStream().use { input -> FileUtils.copy(input, out) }
+                copied == expectedSize
+            } == true
         } catch (e: Exception) {
             Log.e(TAG, "copy failed", e)
             false
@@ -116,26 +167,49 @@ object MediaExport {
         }
 
         val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-        runCatching { resolver.update(uri, done, null, null) }
+        val updated = try {
+            resolver.update(uri, done, null, null)
+        } catch (e: Exception) {
+            Log.e(TAG, "clear IS_PENDING failed", e)
+            0
+        }
+        if (updated <= 0) {
+            Log.e(TAG, "clear IS_PENDING returned $updated, removing pending MediaStore row")
+            runCatching { resolver.delete(uri, null, null) }
+            return null
+        }
         return uri
     }
 
     private fun exportLegacy(context: Context, file: File, displayName: String): Uri? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(TAG, "exportLegacy skipped: missing WRITE_EXTERNAL_STORAGE permission")
+            return null
+        }
+
         val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         val dir = File(base, "VidSave")
         if (!dir.isDirectory && !dir.mkdirs()) return null
 
-        val safeName = displayName.replace(ILLEGAL_NAME_RE, "_").trim().ifBlank { file.name }
+        val safeName = sanitizeFileName(displayName, file.name)
         val dst = uniqueFile(dir, safeName)
         return try {
             copyFileZeroCopy(file, dst)
-            MediaScannerConnection.scanFile(context, arrayOf(dst.absolutePath), null, null)
-            runCatching {
+            val uri = runCatching {
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dst)
             }.onFailure { e ->
                 Log.e(TAG, "FileProvider.getUriForFile failed for legacy export: ${dst.absolutePath}", e)
             }.getOrNull()
+            if (uri == null) {
+                runCatching { dst.delete() }
+                return null
+            }
+            MediaScannerConnection.scanFile(context, arrayOf(dst.absolutePath), null, null)
+            uri
         } catch (e: Exception) {
+            runCatching { dst.delete() }
             Log.e(TAG, "legacy copy failed", e)
             null
         }
@@ -153,41 +227,6 @@ object MediaExport {
             index++
         }
         return candidate
-    }
-
-    // ------------------------------------------------------------ QQ 浏览器
-
-    fun isQqBrowserInstalled(context: Context): Boolean =
-        QQ_BROWSER_PACKAGES.any { pkg ->
-            runCatching {
-                context.packageManager.getPackageInfo(pkg, 0)
-                true
-            }.getOrDefault(false)
-        }
-
-    /**
-     * 用 QQ 浏览器打开这个文件。到达后长按文件 →「迁入私密空间」即可。
-     * @return 是否成功唤起
-     */
-    fun openInQqBrowser(context: Context, uri: Uri, mime: String): Boolean {
-        for (pkg in QQ_BROWSER_PACKAGES) {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                setPackage(pkg)
-            }
-            try {
-                context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                context.startActivity(intent)
-                return true
-            } catch (_: ActivityNotFoundException) {
-                // 换下一个包名
-            } catch (e: Exception) {
-                Log.e(TAG, "openInQqBrowser failed for $pkg", e)
-            }
-        }
-        return false
     }
 
     // ------------------------------------------------------------ SubNova 导字幕
@@ -271,33 +310,6 @@ object MediaExport {
         }
     }
 
-    fun sendToSubNovaOrShare(
-        context: Context,
-        file: File,
-        displayName: String,
-        mime: String = "video/mp4"
-    ): Boolean = sendToSubNova(context, file, displayName, mime) == SubNovaSendResult.OK
-
-    /** 没有 QQ 浏览器时退回到系统分享面板 */
-    fun shareFile(context: Context, uri: Uri, mime: String): Boolean {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return try {
-            val chooser = Intent.createChooser(intent, "发送到").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(chooser)
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "shareFile failed", e)
-            false
-        }
-    }
-
     /** 使用 FileChannel.transferTo 零拷贝复制文件（单次上限 8MB，失败回退流拷贝并校验完整字节数） */
     fun copyFileZeroCopy(src: File, dst: File) {
         var size = 0L
@@ -338,6 +350,97 @@ object MediaExport {
         } catch (t: Throwable) {
             runCatching { dst.delete() }
             throw IOException("copyFileZeroCopy failed: ${t.message}", t)
+        }
+    }
+
+    /** 在公共 下载/VidSave 目录中查找指定文件名对应的可打开 Uri 与 MIME 类型 */
+    fun resolvePublicDownloadUri(context: Context, fileName: String): Pair<Uri, String>? {
+        val name = fileName.trim()
+        if (name.isEmpty() ||
+            name == "." ||
+            name == ".." ||
+            name.contains('/') ||
+            name.contains('\\') ||
+            name.any { it.code < 0x20 || it.code == 0x7F }
+        ) {
+            return null
+        }
+        val fallbackMime = mimeOfName(name)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val projection = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.RELATIVE_PATH
+            )
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
+            val args = arrayOf(name)
+            val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            val expectedRelPath = "${Environment.DIRECTORY_DOWNLOADS}/VidSave"
+            runCatching {
+                context.contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    sortOrder
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                    val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    while (cursor.moveToNext()) {
+                        val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty().trimEnd('/') else ""
+                        if (!rel.equals(expectedRelPath, ignoreCase = true)) continue
+                        val id = cursor.getLong(idIdx)
+                        val rowMime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                        val contentUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                        return contentUri to (rowMime?.takeIf { it.isNotBlank() } ?: fallbackMime)
+                    }
+                }
+            }
+            return null
+        }
+        val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val vidSaveDir = File(base, "VidSave")
+        val file = File(vidSaveDir, name)
+        val canonicalDir = runCatching { vidSaveDir.canonicalPath }.getOrNull() ?: return null
+        val canonicalFile = runCatching { file.canonicalPath }.getOrNull() ?: return null
+        if (!canonicalFile.startsWith(canonicalDir + File.separator)) return null
+        if (!file.isFile) return null
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.getOrNull() ?: return null
+        return uri to fallbackMime
+    }
+
+    /** 查找并拉起系统播放器打开公共下载目录中的公开视频；可复用已缓存的 Uri/MIME */
+    suspend fun openPublicDownload(
+        activity: Activity,
+        fileName: String,
+        cachedTarget: Pair<Uri, String>? = null,
+        missingMessage: String = "未在 下载/VidSave 找到该文件（可能已移动、删除或存于私密空间）"
+    ): Boolean {
+        val target = cachedTarget ?: withContext(Dispatchers.IO) {
+            resolvePublicDownloadUri(activity, fileName)
+        }
+        if (activity.isFinishing || activity.isDestroyed) return false
+        if (target == null) {
+            Toast.makeText(activity, missingMessage, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val (uri, mime) = target
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime.ifBlank { "video/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return try {
+            activity.startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(activity, "没有找到可播放该视频的应用", Toast.LENGTH_SHORT).show()
+            false
+        } catch (_: Exception) {
+            Toast.makeText(activity, "无法打开该视频，请到 下载/VidSave 查看", Toast.LENGTH_SHORT).show()
+            false
         }
     }
 

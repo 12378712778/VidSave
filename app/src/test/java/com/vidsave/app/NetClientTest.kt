@@ -9,15 +9,23 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.Dns
 import okhttp3.EventListener
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.CountDownLatch
@@ -144,5 +152,474 @@ class NetClientTest {
         } finally {
             runCatching { server.shutdown() }
         }
+    }
+
+    @Test
+    fun isPublicAddress_allowsFakeIpRangeAndBlocksPrivateRanges() {
+        assertTrue(NetClient.isPublicAddress(InetAddress.getByName("198.18.0.1")))
+        assertTrue(NetClient.isPublicAddress(InetAddress.getByName("198.19.255.254")))
+        assertTrue(NetClient.isPublicAddress(InetAddress.getByName("fc00::1")))
+
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("10.0.0.1")))
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("100.64.0.1")))
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("127.0.0.1")))
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("169.254.1.1")))
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("172.16.0.1")))
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("192.168.1.1")))
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("fd00::1")))
+        assertFalse(NetClient.isPublicAddress(InetAddress.getByName("::ffff:127.0.0.1")))
+    }
+
+    // ---------------------------------------------------------------- SniffActivity.isAllowedXHost & HTTP 升级（4.4.8）
+
+    @Test
+    fun sniffActivity_isAllowedXHost_acceptsHttpsXAndTwitter() {
+        assertTrue(SniffActivity.isAllowedXHost("https://x.com"))
+        assertTrue(SniffActivity.isAllowedXHost("https://x.com/user/status/123456"))
+        assertTrue(SniffActivity.isAllowedXHost("https://mobile.x.com/home"))
+        assertTrue(SniffActivity.isAllowedXHost("https://twitter.com/i/flow/login"))
+        assertTrue(SniffActivity.isAllowedXHost("https://api.twitter.com/graphql/abc"))
+        assertTrue(SniffActivity.isAllowedXHost("HTTPS://X.COM/explore"))
+    }
+
+    @Test
+    fun sniffActivity_isAllowedXHost_rejectsHttpAndSpoofedDomains() {
+        // 必须拒绝非 HTTPS
+        assertFalse(SniffActivity.isAllowedXHost("http://x.com"))
+        assertFalse(SniffActivity.isAllowedXHost("http://x.com/user/status/123456"))
+        assertFalse(SniffActivity.isAllowedXHost("http://twitter.com/home"))
+        assertFalse(SniffActivity.isAllowedXHost("http://mobile.x.com/home"))
+
+        // 必须拒绝伪造子串域名与无关域名
+        assertFalse(SniffActivity.isAllowedXHost("https://evil-x.com/user"))
+        assertFalse(SniffActivity.isAllowedXHost("https://notx.com/user"))
+        assertFalse(SniffActivity.isAllowedXHost("https://x.com.evil.com/user"))
+        assertFalse(SniffActivity.isAllowedXHost("https://faketwitter.com/home"))
+        assertFalse(SniffActivity.isAllowedXHost("https://twitter.com.attacker.org/home"))
+        assertFalse(SniffActivity.isAllowedXHost("https://example.com/?next=https://x.com"))
+
+        // 必须拒绝非法协议或空值
+        assertFalse(SniffActivity.isAllowedXHost("javascript:alert(1)"))
+        assertFalse(SniffActivity.isAllowedXHost("file:///etc/hosts"))
+        assertFalse(SniffActivity.isAllowedXHost(""))
+        assertFalse(SniffActivity.isAllowedXHost("   "))
+        assertFalse(SniffActivity.isAllowedXHost(null))
+    }
+
+    @Test
+    fun mainActivity_upgradeHttpToHttps_upgradesExternalAndSkipsLocalhost() {
+        assertEquals(
+            "https://example.com/video/1.mp4",
+            MainActivity.upgradeHttpToHttps("http://example.com/video/1.mp4")
+        )
+        assertEquals(
+            "https://already.secure.com/a",
+            MainActivity.upgradeHttpToHttps("https://already.secure.com/a")
+        )
+        assertEquals(
+            "http://localhost:8080/test.mp4",
+            MainActivity.upgradeHttpToHttps("http://localhost:8080/test.mp4")
+        )
+        assertEquals(
+            "http://127.0.0.1:8080/test.mp4",
+            MainActivity.upgradeHttpToHttps("http://127.0.0.1:8080/test.mp4")
+        )
+    }
+
+    // ---------------------------------------------------------------- 重定向策略与同源校验（4.5.0 / 4.5.3 / 4.6.2）
+
+    @Test
+    fun netClient_redirectPolicy_allowsHttpToHttps_rejectsHttpsToHttp_andStripsCrossDomainCookie() {
+        val textPlain = "text/plain".toMediaType()
+        val mockDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = listOf(
+                InetAddress.getByAddress(hostname, byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
+            )
+        }
+
+        // 3a. 允许 HTTP -> HTTPS 升级重定向
+        val upgradeSeen = mutableListOf<String>()
+        val upgradeClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(mockDns)
+            .addInterceptor(NetClient.RedirectInterceptor(dns = mockDns))
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val urlStr = req.url.toString()
+                upgradeSeen += urlStr
+                if (urlStr == "http://upgrade.example.test/video") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://upgrade.example.test/video")
+                        .body("".toResponseBody(textPlain))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("upgraded".toResponseBody(textPlain))
+                        .build()
+                }
+            })
+            .build()
+
+        upgradeClient.newCall(NetClient.browserRequest("http://upgrade.example.test/video").build())
+            .execute()
+            .use { resp ->
+                assertEquals("HTTP -> HTTPS 应允许跟随并返回 200", 200, resp.code)
+                assertEquals("upgraded", resp.body?.string())
+            }
+        assertEquals(
+            listOf("http://upgrade.example.test/video", "https://upgrade.example.test/video"),
+            upgradeSeen
+        )
+
+        // 3b. 拒绝 HTTPS -> HTTP 降级重定向
+        val downgradeSeen = mutableListOf<String>()
+        val downgradeClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(mockDns)
+            .addInterceptor(NetClient.RedirectInterceptor(dns = mockDns))
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val urlStr = req.url.toString()
+                downgradeSeen += urlStr
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "http://secure.example.test/downgrade")
+                    .body("".toResponseBody(textPlain))
+                    .build()
+            })
+            .build()
+
+        val downgradeResult = runCatching {
+            downgradeClient.newCall(NetClient.browserRequest("https://secure.example.test/start").build())
+                .execute()
+                .use { it.code }
+        }
+        assertFalse(
+            "HTTPS -> HTTP 降级目标绝不能被请求，实际: $downgradeSeen",
+            downgradeSeen.any { it.startsWith("http://") }
+        )
+        assertTrue(
+            "HTTPS -> HTTP 应严格抛出 IOException，实际: $downgradeResult",
+            downgradeResult.exceptionOrNull() is IOException
+        )
+
+        // 3c. 跨域 302 自动剥离 Cookie
+        val receivedCookies = LinkedHashMap<String, String?>()
+        val cookieClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(mockDns)
+            .addInterceptor(NetClient.RedirectInterceptor(dns = mockDns))
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val host = req.url.host
+                receivedCookies[host] = req.header("Cookie")
+                if (host == "origin.example.test") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://cdn.thirdparty.test/media.mp4")
+                        .body("".toResponseBody(textPlain))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("media".toResponseBody(textPlain))
+                        .build()
+                }
+            })
+            .build()
+
+        val req = NetClient.browserRequest(
+            url = "https://origin.example.test/start",
+            cookie = "auth_token=secret123; ct0=csrf456"
+        ).build()
+        cookieClient.newCall(req).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+        assertEquals("auth_token=secret123; ct0=csrf456", receivedCookies["origin.example.test"])
+        assertTrue("跨域跳转目标应收到请求", receivedCookies.containsKey("cdn.thirdparty.test"))
+        assertNull("跨域 302 必须自动剥离 Cookie", receivedCookies["cdn.thirdparty.test"])
+    }
+
+    @Test
+    fun redirectInterceptor_blocks302FromPublicHostToPrivateIpOrPrivateResolvedHost() {
+        val textPlain = "text/plain".toMediaType()
+        val publicAddr = listOf(InetAddress.getByAddress("public.example.test", byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+        val privateAddr = listOf(InetAddress.getByAddress("internal.example.test", byteArrayOf(10, 0, 0, 42)))
+
+        val mockDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = when (hostname.lowercase()) {
+                "public.example.test" -> publicAddr
+                "internal.example.test" -> privateAddr
+                else -> throw UnknownHostException(hostname)
+            }
+        }
+
+        // 1. 公网域名 -> 302 到解析为私网 IP (10.0.0.42) 的域名
+        val seenResolved = mutableListOf<String>()
+        val resolvedClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(mockDns)
+            .addInterceptor(NetClient.RedirectInterceptor(dns = mockDns, blockPrivateRedirect = true))
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                seenResolved += req.url.toString()
+                if (req.url.host == "public.example.test") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://internal.example.test/metadata")
+                        .body("".toResponseBody(textPlain))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("leaked".toResponseBody(textPlain))
+                        .build()
+                }
+            })
+            .build()
+
+        var thrownResolved: IOException? = null
+        try {
+            resolvedClient.newCall(NetClient.browserRequest("https://public.example.test/start").build())
+                .execute()
+                .use { }
+        } catch (e: IOException) {
+            thrownResolved = e
+        }
+        assertTrue("公网域名 302 跳转至私网解析域名必须抛 IOException，实际: $thrownResolved", thrownResolved != null)
+        assertEquals(
+            "302 目标私网域名绝不能被发起请求",
+            listOf("https://public.example.test/start"),
+            seenResolved
+        )
+
+        // 2. 公网域名 -> 302 到私网 IP 字面量 (192.168.1.10)
+        val seenLiteral = mutableListOf<String>()
+        val literalClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .dns(mockDns)
+            .addInterceptor(NetClient.RedirectInterceptor(dns = mockDns, blockPrivateRedirect = true))
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                seenLiteral += req.url.toString()
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "https://192.168.1.10/admin")
+                    .body("".toResponseBody(textPlain))
+                    .build()
+            })
+            .build()
+
+        var thrownLiteral: IOException? = null
+        try {
+            literalClient.newCall(NetClient.browserRequest("https://public.example.test/start").build())
+                .execute()
+                .use { }
+        } catch (e: IOException) {
+            thrownLiteral = e
+        }
+        assertTrue("公网域名 302 跳转至私网 IP 字面量必须抛 IOException，实际: $thrownLiteral", thrownLiteral != null)
+        assertEquals(
+            "302 目标私网 IP 绝不能被发起请求",
+            listOf("https://public.example.test/start"),
+            seenLiteral
+        )
+    }
+
+    @Test
+    fun cachingDns_blocksDnsRebindingFromPublicToPrivateAddress() {
+        val now = AtomicLong(1_000L)
+        val lookups = AtomicInteger(0)
+        val publicAddr = listOf(InetAddress.getByAddress("rebind.example.test", byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+        val privateAddr = listOf(InetAddress.getByAddress("rebind.example.test", byteArrayOf(10, 0, 0, 8)))
+        val mixedAddr = listOf(
+            InetAddress.getByAddress("rebind.example.test", byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
+            InetAddress.getByAddress("rebind.example.test", byteArrayOf(192.toByte(), 168.toByte(), 1, 1))
+        )
+
+        val rebindingDelegate = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = when (lookups.incrementAndGet()) {
+                1 -> publicAddr
+                2 -> privateAddr
+                else -> mixedAddr
+            }
+        }
+        val cachingDns = NetClient.CachingDns(
+            delegate = rebindingDelegate,
+            ttlMs = 1_000L,
+            clock = { now.get() },
+            blockPrivateAddresses = true,
+            allowLoopback = { false }
+        )
+
+        // 首次解析为公网 IP：放行并缓存
+        assertEquals(publicAddr, cachingDns.lookup("rebind.example.test"))
+        assertTrue(NetClient.isPublicHost("rebind.example.test", cachingDns))
+        assertEquals(1, cachingDns.size())
+
+        // TTL 过期后二次解析发生 DNS Rebinding（切到私网 IP 10.0.0.8）：必须在 DNS 层直接拦截并清空缓存
+        now.addAndGet(1_001L)
+        var rebindThrown: UnknownHostException? = null
+        try {
+            cachingDns.lookup("rebind.example.test")
+        } catch (e: UnknownHostException) {
+            rebindThrown = e
+        }
+        assertTrue("DNS Rebinding 切到私网 IP 必须抛出 UnknownHostException，实际: $rebindThrown", rebindThrown != null)
+        assertEquals("拦截后不得缓存污染记录", 0, cachingDns.size())
+
+        // 混合返回（同时含公网与私网 IP）也必须拦截
+        var mixedThrown: UnknownHostException? = null
+        try {
+            cachingDns.lookup("rebind.example.test")
+        } catch (e: UnknownHostException) {
+            mixedThrown = e
+        }
+        assertTrue("DNS 返回公网+私网混合地址必须抛出 UnknownHostException，实际: $mixedThrown", mixedThrown != null)
+        assertFalse("isPublicHost 对 DNS Rebinding 结果必须返回 false", NetClient.isPublicHost("rebind.example.test", cachingDns))
+        assertEquals(0, cachingDns.size())
+    }
+
+    @Test
+    fun netClient_isSameHostAndPort_checksSchemeStrictly() {
+        assertFalse(NetClient.isSameHostAndPort("http://example.com:443", "https://example.com"))
+        assertFalse(NetClient.isSameHostAndPort("https://example.com:80", "http://example.com"))
+        assertTrue(NetClient.isSameHostAndPort("https://example.com/a", "https://example.com:443/b"))
+        assertTrue(NetClient.isSameHostAndPort("http://example.com/a", "http://example.com:80/b"))
+    }
+
+    @Test
+    fun isPrivateOrLocalHost_blocksIpv6SsrfEdgeCasesAndAllowsFakeIp() {
+        // IPv6 回环压缩、IPv4-compatible、弃用 site-local 与 multicast 必须拦截
+        assertTrue("0::1 应被拦截", NetClient.isPrivateOrLocalHost("0::1"))
+        assertTrue("::127.0.0.1 应被拦截", NetClient.isPrivateOrLocalHost("::127.0.0.1"))
+        assertTrue("fec0::1 应被拦截", NetClient.isPrivateOrLocalHost("fec0::1"))
+        assertTrue("ff02::1 应被拦截", NetClient.isPrivateOrLocalHost("ff02::1"))
+
+        // 兼容代理 Fake-IP 网段继续放行
+        assertFalse("198.18.0.1 Fake-IP 应放行", NetClient.isPrivateOrLocalHost("198.18.0.1"))
+        assertFalse("fc00::1 Fake-IP 应放行", NetClient.isPrivateOrLocalHost("fc00::1"))
+    }
+
+    @Test
+    fun redirectInterceptor_crossOriginRedirectStripsAllSensitiveHeaders() {
+        val originServer = MockWebServer()
+        val targetServer = MockWebServer()
+        originServer.start()
+        targetServer.start()
+        try {
+            val targetUrl = targetServer.url("/media.mp4").toString()
+            originServer.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .addHeader("Location", targetUrl)
+            )
+            targetServer.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("ok")
+            )
+
+            val originUrl = originServer.url("/start").toString()
+            val req = NetClient.browserRequest(
+                url = originUrl,
+                referer = originUrl,
+                cookie = "sid=secret-session"
+            )
+                .header("Authorization", "Bearer top-secret")
+                .header("Proxy-Authorization", "Basic cHJveHk6c2VjcmV0")
+                .build()
+
+            NetClient.client.newCall(req).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("ok", resp.body?.string())
+            }
+
+            val firstReq = originServer.takeRequest(3, TimeUnit.SECONDS)
+            val secondReq = targetServer.takeRequest(3, TimeUnit.SECONDS)
+            assertTrue("源站应收到首次请求", firstReq != null)
+            assertTrue("跨端口目标站应收到重定向请求", secondReq != null)
+
+            // 确认源站确实带上了全部敏感头
+            assertEquals("sid=secret-session", firstReq!!.getHeader("Cookie"))
+            assertEquals("Bearer top-secret", firstReq.getHeader("Authorization"))
+            assertEquals("Basic cHJveHk6c2VjcmV0", firstReq.getHeader("Proxy-Authorization"))
+            assertTrue(!firstReq.getHeader("Origin").isNullOrBlank())
+            assertEquals(originUrl, firstReq.getHeader("Referer"))
+
+            // 跨端口重定向（!sameHostAndPort）后必须同步剥离全部 5 个敏感头
+            assertNull("跨域重定向应剥离 Cookie", secondReq!!.getHeader("Cookie"))
+            assertNull("跨域重定向应剥离 Authorization", secondReq.getHeader("Authorization"))
+            assertNull("跨域重定向应剥离 Proxy-Authorization", secondReq.getHeader("Proxy-Authorization"))
+            assertNull("跨域重定向应剥离 Origin", secondReq.getHeader("Origin"))
+            assertNull("跨域重定向应剥离 Referer", secondReq.getHeader("Referer"))
+        } finally {
+            runCatching { originServer.shutdown() }
+            runCatching { targetServer.shutdown() }
+        }
+    }
+
+    @Test
+    fun cachingDns_blocksLoopbackAtDnsLayerWhenAllowLoopbackDisabled() {
+        val prev = NetClient.allowLoopbackForTest
+        NetClient.allowLoopbackForTest = false
+        NetClient.clearDnsCache()
+        try {
+            for (url in listOf("http://127.0.0.1:80/blocked", "http://localhost:80/blocked")) {
+                var thrown: IOException? = null
+                try {
+                    NetClient.client.newCall(Request.Builder().url(url).build()).execute().use { }
+                } catch (e: IOException) {
+                    thrown = e
+                }
+                assertTrue(
+                    "关闭回环测试开关后，$url 应由 DNS 层直接抛出 UnknownHostException，实际: $thrown",
+                    thrown is UnknownHostException
+                )
+            }
+        } finally {
+            NetClient.allowLoopbackForTest = prev
+            NetClient.clearDnsCache()
+        }
+    }
+
+    @Test
+    fun isPublicHttpUrl_allowsOnlyIpv6FakeIpFc00Slash18AndBlocksOtherUla() {
+        assertTrue("fc00::1 属于 fc00::/18 Fake-IP 应放行", NetClient.isPublicHttpUrl("https://[fc00::1]/v.mp4"))
+        assertTrue("fc00:3fff::1 属于 fc00::/18 上界应放行", NetClient.isPublicHttpUrl("https://[fc00:3fff::1]/v.mp4"))
+        assertFalse("fc00:4000::1 超出 fc00::/18 应拦截", NetClient.isPublicHttpUrl("https://[fc00:4000::1]/v.mp4"))
+        assertFalse("fc01::1 属于普通 ULA 应拦截", NetClient.isPublicHttpUrl("https://[fc01::1]/v.mp4"))
+        assertFalse("fd00::1 属于普通 ULA 应拦截", NetClient.isPublicHttpUrl("https://[fd00::1]/v.mp4"))
     }
 }

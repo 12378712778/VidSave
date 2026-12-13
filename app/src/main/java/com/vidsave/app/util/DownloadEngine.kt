@@ -1,21 +1,14 @@
 package com.vidsave.app.util
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.util.Log
-import com.vidsave.app.util.DirectDownloader
-import com.vidsave.app.util.DownloadQueue
-import com.vidsave.app.util.FastExtractors
-import com.vidsave.app.util.HistoryStore
-import com.vidsave.app.util.MediaExport
-import com.vidsave.app.util.PagePuller
-import com.vidsave.app.util.PageSniffer
-import com.vidsave.app.util.Prefs
-import com.vidsave.app.util.TelegramChannel
-import com.vidsave.app.util.VaultStore
-import com.vidsave.app.util.WebViewExtractor
-import com.vidsave.app.util.YtDlpRunner
+import android.webkit.CookieManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -23,7 +16,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -53,9 +48,23 @@ class DownloadEngine(
     }
 
     private val webViewMutex = Mutex()
+    private val staleWorkCleaned = AtomicBoolean(false)
+    private val deliveredTaskIds = ConcurrentHashMap.newKeySet<Int>()
+
+    fun isDelivered(taskId: Int): Boolean = deliveredTaskIds.contains(taskId)
+
+    fun consumeDelivered(taskId: Int): Boolean = deliveredTaskIds.remove(taskId)
+    private val isDebuggable: Boolean by lazy {
+        runCatching {
+            (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        }.getOrDefault(false)
+    }
 
     companion object {
         private const val TAG = "VidSave"
+        private const val STALE_WORK_TTL_MS = 48L * 60L * 60L * 1000L
+        private const val MIN_VALID_VIDEO_BYTES = 16L * 1024L
+        private const val MIN_VALID_VIDEO_SECONDS = 0.5
         private val DL_LINE_RE = Regex("""^\[download]\s*(.+)""")
         private val SANITIZE_RE = Regex("""[\\/:*?"<>|\n\r\t]""")
 
@@ -68,11 +77,38 @@ class DownloadEngine(
         private val pausedCleanupMeta = ConcurrentHashMap<Int, PausedCleanupMeta>()
 
         fun procIdOf(taskId: Int): String = "vidsave_task_$taskId"
+
+        internal fun stableWorkHash(url: String, directUrl: String? = null): String {
+            val key = if (directUrl.isNullOrBlank()) {
+                LinkParser.dedupKey(url)
+            } else {
+                "${LinkParser.dedupKey(url)}|${LinkParser.dedupKey(directUrl)}"
+            }
+            val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(16)
+            for (i in 0 until 8) {
+                sb.append("%02x".format(digest[i].toInt() and 0xFF))
+            }
+            return sb.toString()
+        }
+
+        internal fun stableWorkDirName(url: String, directUrl: String? = null): String =
+            "work_${stableWorkHash(url, directUrl)}"
+    }
+
+    private fun debugLogUrl(label: String, url: String) {
+        if (isDebuggable) {
+            Log.d(TAG, "$label: ${FormatUtil.redactUrl(url)}")
+        }
     }
 
     // ------------------------------------------------------------------ 入口
 
     suspend fun runTask(task: DownloadQueue.Task) = withContext(Dispatchers.IO) {
+        deliveredTaskIds.remove(task.id)
+        if (staleWorkCleaned.compareAndSet(false, true)) {
+            runCatching { cleanStaleWorkDirs() }
+        }
         val url = task.url
         val referer = task.referer
         val useCookies = task.useCookies
@@ -81,8 +117,9 @@ class DownloadEngine(
         val tgChannel = TelegramChannel.channelOf(url)
         if (tgChannel != null) {
             try {
-                expandTelegramChannel(task, url, tgChannel)
-                queue.markDone(task.id)
+                if (expandTelegramChannel(task, url, tgChannel)) {
+                    queue.markDone(task.id)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -107,9 +144,10 @@ class DownloadEngine(
         var outDir: File? = null
         val activeHlsBase = AtomicReference<String?>(null)
         val activeHlsSourceKey = AtomicReference<String?>(null)
+        var delivered = false
 
         try {
-            host.log("目标：${task.hint ?: url}")
+            host.log("目标：${task.hint ?: FormatUtil.redactUrl(url)}")
             if (vaultId == null) {
                 HistoryStore.markStatus(context, url, HistoryStore.STATUS_DOWNLOADING)
             }
@@ -128,8 +166,8 @@ class DownloadEngine(
                     }
                 }
             } else {
-                // 每个并发任务使用独立临时子目录，避免文件扫描互相串扰
-                File(workDir(), procId).apply { mkdirs() }
+                // 基于 LinkParser.dedupKey(url) 的稳定哈希目录，进程重启后仍可命中续传且并发不串扰
+                File(workDir(), stableWorkDirName(url, task.directUrl)).apply { mkdirs() }
             }
             outDir = dir
 
@@ -183,9 +221,10 @@ class DownloadEngine(
                 }
             }
 
+            val isWebHls = LinkParser.isWebHlsSite(url)
 
             // X / Telegram / 单文件直链：先走纯 Kotlin 直连快通道（跳过 Python/yt-dlp 启动 + 4~6 路并发 Range）
-            var finalFile: File? = if (!isCustomSite) {
+            var finalFile: File? = if (!isWebHls) {
                 fastNativeDownload(task, dir, vaultId, before, procId, activeHlsBase, { t -> stage(t) }) { p, eta, line ->
                     handleLine(p, eta, line)
                 }
@@ -194,41 +233,66 @@ class DownloadEngine(
             }
 
             if (finalFile == null) {
-                finalFile = if (isCustomSite) {
-                    // video.example.com 是纯前端站，yt-dlp 永远 Unsupported URL，直接走专用通道
-                    // webViewMutex 下沉到仅锁 WebView 嗅探/取分片阶段，纯 HTTP 探测与视频下载完全并发
-                    stage("video.example.com 专用通道")
-                    customDownload(task.id, url, dir, vaultId, before, procId, activeHlsBase, activeHlsSourceKey) { p, eta, line ->
-                        handleLine(p, eta, line)
+                finalFile = when {
                     }
-                } else {
-                    val outcome = runner.downloadPrimary(
-                        url = url,
-                        outDir = dir,
-                        stem = stem,
-                        vaultId = vaultId,
-                        before = before,
-                        useCookies = useCookies,
-                        referer = referer,
-                        procId = procId,
-                        parallelWorkers = host.activeWorkers(),
-                        log = { host.log(it) },
-                        stage = { stage(it) },
-                        onLine = { p, eta, line -> handleLine(p, eta, line) },
-                        keepVaultIds = activeVaultIds(vaultId)
-                    )
-                    if (outcome.lastError.isNotBlank()) lastError.compareAndSet(null, outcome.lastError)
-                    outcome.file
+                    isWebHls -> {
+                        // example-media.* 等纯网页跨域 iframe HLS 站：跳过无效 yt-dlp，直达 hlsOnly 嗅探通道 + PagePuller 兜底
+                        stage("网页 HLS 嗅探通道")
+                        sniffFallback(
+                            url = url,
+                            outDir = dir,
+                            vaultId = vaultId,
+                            before = before,
+                            procId = procId,
+                            activeHlsBase = activeHlsBase,
+                            onStage = { t -> stage(t) },
+                            onLine = { p, eta, line -> handleLine(p, eta, line) },
+                            hlsOnly = true,
+                            fallbackToPagePuller = true
+                        )
+                    }
+                    else -> {
+                        val outcome = runner.downloadPrimary(
+                            url = url,
+                            outDir = dir,
+                            stem = stem,
+                            vaultId = vaultId,
+                            before = before,
+                            useCookies = useCookies,
+                            referer = referer,
+                            procId = procId,
+                            parallelWorkers = host.activeWorkers(),
+                            log = { host.log(it) },
+                            stage = { stage(it) },
+                            onLine = { p, eta, line -> handleLine(p, eta, line) },
+                            keepVaultIds = activeVaultIds(vaultId)
+                        )
+                        if (outcome.lastError.isNotBlank()) lastError.compareAndSet(null, outcome.lastError)
+                        outcome.file?.let { candidate ->
+                            validateMedia(candidate) ?: run {
+                                host.log("主通道产物未通过三道关校验，丢弃残片并尝试兜底")
+                                runCatching { candidate.delete() }
+                                lastError.compareAndSet(null, "主通道产物校验未通过")
+                                null
+                            }
+                        }
+                    }
                 }
             }
 
-            // 页面型站点（video.example.com 这类）：HTML 里一个直链都没有，全是 JS 现拼的，
-            // yt-dlp 的 generic 提取器只能报 Unsupported URL。
+            // 页面型站点：HTML 里没有现成直链，yt-dlp 的 generic 提取器只能报 Unsupported URL。
             // 兜底顺序：先扒页面源码找流地址（快），再起不可见 WebView 真跑一遍（慢但通用）。
-            if (finalFile == null) {
-                val sniffed = sniffFallback(url, dir, vaultId, before, procId, activeHlsBase, { t -> stage(t) }) { p, eta, line ->
-                    handleLine(p, eta, line)
-                }
+            if (finalFile == null && !isWebHls) {
+                val sniffed = sniffFallback(
+                    url = url,
+                    outDir = dir,
+                    vaultId = vaultId,
+                    before = before,
+                    procId = procId,
+                    activeHlsBase = activeHlsBase,
+                    onStage = { t -> stage(t) },
+                    onLine = { p, eta, line -> handleLine(p, eta, line) }
+                )
                 if (sniffed == null) {
                     stage("嗅探兜底未拿到文件，放弃这一条")
                 }
@@ -248,81 +312,21 @@ class DownloadEngine(
                 return@withContext
             }
 
-            // P0-3 二次校验：交付前若任务已被取消或暂停，立刻中止交付并按语义清理或保留残片
-            if (queue.isCancelled(task.id)) {
-                runCatching { finalFile.delete() }
-                cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get())
-                pausedCleanupMeta.remove(task.id)
-                if (vaultId == null) {
-                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
-                }
-                host.log("任务已取消，已中止交付并清理残片")
-                return@withContext
-            }
-            if (queue.entryOf(task.id)?.state == DownloadQueue.State.PAUSED) {
-                pausedCleanupMeta[task.id] = PausedCleanupMeta(outDir, activeHlsBase.get(), activeHlsSourceKey.get())
-                host.log("任务已暂停，已中止交付并保留断点文件")
-                host.updateNotification(-1f, "已暂停", "")
-                return@withContext
-            }
-
-            val sizeBytes = finalFile.length()
-            val outMime = MediaExport.mimeOf(finalFile)
-
-            var outUri: android.net.Uri? = null
-            var vaulted = false
-            var shownName = finalFile.name
-
-            if (vaultId != null) {
-                // 文件本来就躺在私密目录里，这里只登记元数据，一个字节都不用搬
-                shownName = finalFile.name.removePrefix("$vaultId.").ifBlank { finalFile.name }
-                val item = VaultStore.register(context, vaultId, finalFile, shownName)
-                vaulted = true
-
-                host.log("已存入私密空间（${item.sizeText()}）")
-                host.log("这里看不到：去左下角「🔒 私密」")
-            } else {
-                outUri = MediaExport.toDownloads(context, finalFile)
-                if (outUri != null) {
-                    host.log("已存到 下载/VidSave")
-                } else {
-                    val failMsg = "导出到 下载/VidSave 失败，成品文件已保留，请重试"
-                    host.log("落到下载目录失败，已保留成品文件：${finalFile.absolutePath}")
-                    pausedCleanupMeta.remove(task.id)
-                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
-                    queue.markFailed(task.id, failMsg)
-                    host.failed(failMsg)
-                    return@withContext
-                }
-            }
-
-            pausedCleanupMeta.remove(task.id)
-            if (!vaulted) {
-                HistoryStore.markStatus(
-                    context,
-                    url,
-                    HistoryStore.STATUS_DONE,
-                    fileName = shownName,
-                    sizeBytes = sizeBytes
-                )
-            }
-
-            queue.markDone(task.id)
-            host.done(
-                fileName = shownName,
-                galleryUri = outUri?.toString(),
-                sizeBytes = sizeBytes,
-                mime = outMime,
-                vaulted = vaulted
+            delivered = deliver(
+                task = task,
+                finalFile = finalFile,
+                outDir = dir,
+                vaultId = vaultId,
+                started = started,
+                activeHlsBase = activeHlsBase,
+                activeHlsSourceKey = activeHlsSourceKey
             )
-            host.log("耗时 ${(System.currentTimeMillis() - started) / 1000} 秒")
-
-            // 私密模式下文件就是数据本体，不能删；公开模式才是搬运完清理中转文件与任务临时目录
-            if (!vaulted) {
-                runCatching { finalFile.delete() }
-                if (vaultId == null) runCatching { dir.deleteRecursively() }
-            }
         } catch (e: kotlinx.coroutines.CancellationException) {
+            // 若交付阶段已完成落盘入库/导出，绝不再按取消清理成品或覆写历史状态
+            if (delivered || deliveredTaskIds.contains(task.id)) {
+                queue.clearCancelled(task.id)
+                return@withContext
+            }
             // 暂停：保留 .part / .part.meta，继续时直接续传；取消：连残片一起清掉
             if (queue.isCancelled(task.id)) {
                 cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get())
@@ -338,6 +342,10 @@ class DownloadEngine(
             }
             throw e
         } catch (e: Throwable) {
+            if (delivered || deliveredTaskIds.contains(task.id)) {
+                queue.clearCancelled(task.id)
+                return@withContext
+            }
             Log.e(TAG, "download failed", e)
             pausedCleanupMeta.remove(task.id)
             if (vaultId == null) {
@@ -347,6 +355,99 @@ class DownloadEngine(
             queue.markFailed(task.id, message)
             host.failed(message)
         }
+    }
+
+    /**
+     * 原子交付阶段（P0-2）：
+     * 在真正落盘入库/公开导出前校验取消与暂停状态；一旦加密入库或导出成功，
+     * 在 NonCancellable 上下文内立刻标记已交付并清理取消 tombstone，防止并发取消误删 `$vaultId.vse` 或覆写公开历史。
+     */
+    private suspend fun deliver(
+        task: DownloadQueue.Task,
+        finalFile: File,
+        outDir: File,
+        vaultId: String?,
+        started: Long,
+        activeHlsBase: AtomicReference<String?>,
+        activeHlsSourceKey: AtomicReference<String?>
+    ): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        val url = task.url
+        if (queue.isCancelled(task.id)) {
+            runCatching { finalFile.delete() }
+            cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get())
+            pausedCleanupMeta.remove(task.id)
+            if (vaultId == null) {
+                HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+            }
+            host.log("任务已取消，已中止交付并清理残片")
+            return@withContext false
+        }
+        if (queue.entryOf(task.id)?.state == DownloadQueue.State.PAUSED) {
+            pausedCleanupMeta[task.id] = PausedCleanupMeta(outDir, activeHlsBase.get(), activeHlsSourceKey.get())
+            host.log("任务已暂停，已中止交付并保留断点文件")
+            host.updateNotification(-1f, "已暂停", "")
+            return@withContext false
+        }
+
+        val sizeBytes = finalFile.length()
+        val outMime = MediaExport.mimeOf(finalFile)
+        var outUri: android.net.Uri? = null
+        var vaulted = false
+        var shownName = finalFile.name
+
+        if (vaultId != null) {
+            // 文件本来就躺在私密目录里，这里只登记元数据，一个字节都不用搬
+            shownName = finalFile.name.removePrefix("$vaultId.").ifBlank { finalFile.name }
+            val item = VaultStore.register(context, vaultId, finalFile, shownName)
+            vaulted = true
+            deliveredTaskIds.add(task.id)
+            queue.markDone(task.id)
+            queue.clearCancelled(task.id)
+            pausedCleanupMeta.remove(task.id)
+
+            host.log("已存入私密空间（${item.sizeText()}）")
+            host.log("这里看不到：去左下角「🔒 私密」")
+        } else {
+            outUri = MediaExport.toDownloads(context, finalFile)
+            if (outUri != null) {
+                deliveredTaskIds.add(task.id)
+                queue.markDone(task.id)
+                queue.clearCancelled(task.id)
+                pausedCleanupMeta.remove(task.id)
+                HistoryStore.markStatus(
+                    context,
+                    url,
+                    HistoryStore.STATUS_DONE,
+                    fileName = shownName,
+                    sizeBytes = sizeBytes
+                )
+                host.log("已存到 下载/VidSave")
+            } else {
+                val failMsg = "导出到 下载/VidSave 失败，成品文件已保留，请重试"
+                host.log("落到下载目录失败，已保留成品文件：${finalFile.absolutePath}")
+                pausedCleanupMeta.remove(task.id)
+                HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
+                queue.markFailed(task.id, failMsg)
+                host.failed(failMsg)
+                return@withContext false
+            }
+        }
+
+        host.done(
+            fileName = shownName,
+            galleryUri = outUri?.toString(),
+            sizeBytes = sizeBytes,
+            mime = outMime,
+            vaulted = vaulted
+        )
+        host.log("耗时 ${(System.currentTimeMillis() - started) / 1000} 秒")
+
+        // 私密模式下文件就是数据本体，不能删；公开模式才是搬运完清理中转文件与任务临时目录
+        if (!vaulted) {
+            runCatching { finalFile.delete() }
+            if (vaultId == null) runCatching { outDir.deleteRecursively() }
+        }
+        true
     }
 
     /** 收集队列中仍处于 RUNNING / QUEUED / PAUSED 状态的 vaultId，避免误删断点残片 */
@@ -366,12 +467,13 @@ class DownloadEngine(
 
     /** 暂停态任务被直接取消时（无活跃协程），主动清理对应残片、工作目录与 HLS 缓存 */
     fun cleanupPausedCancelled(task: DownloadQueue.Task) {
+        if (deliveredTaskIds.contains(task.id)) return
         val meta = pausedCleanupMeta.remove(task.id)
         val vaultId = task.vaultId
         val outDir = meta?.outDir ?: if (vaultId != null) {
             VaultStore.dir(context)
         } else {
-            File(workDir(), procIdOf(task.id))
+            File(workDir(), stableWorkDirName(task.url, task.directUrl))
         }
         val fallbackRouKey = if (CustomAdapter.isCustomSite(task.url)) {
             CustomAdapter.videoId(task.url)?.let { id ->
@@ -428,6 +530,7 @@ class DownloadEngine(
         onLine: (Float, Long, String?) -> Unit
     ): File? {
         val url = task.url
+        var cookieHeader: String? = null
         val resolved: FastExtractors.FastMedia = when {
             !task.directUrl.isNullOrBlank() -> {
                 stage("TG 频道直连快通道")
@@ -447,47 +550,85 @@ class DownloadEngine(
             }
             FastExtractors.parseTelegramPost(url) != null -> {
                 stage("TG 直连快通道解析")
-                FastExtractors.extractTelegramPost(url)
+                FastExtractors.extractTelegramPostCancellable(url)
             }
             FastExtractors.parseXStatusId(url) != null -> {
                 stage("X 直连快通道解析")
                 val xAuth = if (task.useCookies) CookieStore.readXAuth(context) else null
-                val all = FastExtractors.extractXPostAll(
+                cookieHeader = xAuth?.cookieHeader?.takeIf { it.isNotBlank() }
+                val all = FastExtractors.extractXPostAllCancellable(
                     url,
                     xAuth = xAuth,
                     graphqlQueryId = Prefs.xGraphqlQueryId(context)
                 )
                 if (all.size > 1) {
+                    val existingActive = queue.activeUrls(includePaused = true)
+                    var addedCount = 0
                     all.drop(1).forEach { extra ->
-                        queue.enqueue(
-                            url = url,
-                            referer = extra.referer,
-                            useCookies = task.useCookies,
-                            hint = extra.title,
-                            directUrl = extra.mediaUrl
-                        )
+                        if (extra.mediaUrl !in existingActive) {
+                            queue.enqueue(
+                                url = url,
+                                referer = extra.referer,
+                                useCookies = task.useCookies,
+                                hint = extra.title,
+                                directUrl = extra.mediaUrl
+                            )
+                            addedCount++
+                        }
                     }
-                    host.queued(queue.queuedCount())
-                    host.log("检测到多视频推文（共 ${all.size} 个），其余 ${all.size - 1} 个已加入并发队列")
-                    host.launchWorkers()
+                    if (addedCount > 0) {
+                        host.queued(queue.queuedCount())
+                        host.log("检测到多视频推文（共 ${all.size} 个），其余 $addedCount 个已加入并发队列")
+                        host.launchWorkers()
+                    }
                 }
                 all.firstOrNull()
             }
             else -> null
         } ?: return null
 
+        // 同源 Cookie 隔离：仅当媒体直链与原页面同主机且同端口时才复用原页面 Cookie / X 登录态，
+        // 发往 video.twimg.com 等跨域 CDN 时绝不附加 x.com 的 auth_token / ct0（多视频推文第 1..N 条一致）
+        val sameOriginAsPage = NetClient.isSameHostAndPort(url, resolved.mediaUrl)
+        val taskCookie = if (task.useCookies) {
+            val sameOriginXAuth = if (sameOriginAsPage) {
+                cookieHeader ?: if (FastExtractors.parseXStatusId(url) != null) {
+                    CookieStore.readXAuth(context)?.cookieHeader?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            sameOriginXAuth
+                ?: runCatching { CookieManager.getInstance().getCookie(resolved.mediaUrl) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                ?: if (sameOriginAsPage) {
+                    runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+        } else {
+            null
+        }
+
         val safeTitle = sanitizeName(resolved.title).ifBlank { "video" }
         val base = if (vaultId != null) "$vaultId.$safeTitle" else safeTitle
         val found = WebViewExtractor.Found(
             url = resolved.mediaUrl,
             referer = resolved.referer,
-            cookie = null,
+            cookie = taskCookie,
             title = safeTitle
         )
         activeHlsBase.set(base)
+        debugLogUrl("fastNativeDownload hit", resolved.mediaUrl)
         host.log("直连快通道命中，开始并发下载…")
-        val file = httpFetch(found, outDir, base, before, procId, onLine, vaultId) ?: return null
-        val checked = validateMedia(file)
+        var redirectedToHls = false
+        val file = httpFetch(found, outDir, base, before, procId, onLine, vaultId) {
+            redirectedToHls = true
+        } ?: return null
+        val checked = validateMedia(file, allowShortClip = !redirectedToHls)
         if (checked != null) return checked
         host.log("直连快通道未通过三道关校验，自动回落 yt-dlp…")
         return null
@@ -497,54 +638,84 @@ class DownloadEngine(
         task: DownloadQueue.Task,
         originalUrl: String,
         channel: String
-    ) {
+    ): Boolean {
         host.log("Telegram 频道：$channel，开始列历史帖子…")
         host.log("只支持开着网页预览的公开频道；私密频道 / 群组列不出东西")
         host.updateNotification(-1f, "列 Telegram 频道历史…", "")
 
         val streamedVideos = AtomicInteger(0)
+        val foundVideos = AtomicInteger(0)
+        val skippedDuplicates = AtomicInteger(0)
+        val seenUrls = HashSet<String>(queue.activeUrls(includePaused = true))
         val posts = TelegramChannel.collect(
             channel = channel,
             onPageVideos = { pageVideos ->
-                pageVideos.forEach {
-                    queue.enqueue(
-                        url = it.url,
-                        hint = "TG $channel/${it.id}",
-                        directUrl = it.videoUrl
+                foundVideos.addAndGet(pageVideos.size)
+                seenUrls.addAll(queue.activeUrls(includePaused = true))
+                val freshVideos = pageVideos.filter { v ->
+                    val dupUrl = v.url in seenUrls
+                    val dupDirect = !v.videoUrl.isNullOrBlank() && v.videoUrl in seenUrls
+                    if (dupUrl || dupDirect) {
+                        false
+                    } else {
+                        seenUrls.add(v.url)
+                        if (!v.videoUrl.isNullOrBlank()) seenUrls.add(v.videoUrl)
+                        true
+                    }
+                }
+                skippedDuplicates.addAndGet(pageVideos.size - freshVideos.size)
+                if (freshVideos.isNotEmpty()) {
+                    queue.enqueueBatch(
+                        freshVideos.map {
+                            DownloadQueue.Task(
+                                id = 0,
+                                url = it.url,
+                                hint = "TG $channel/${it.id}",
+                                directUrl = it.videoUrl
+                            )
+                        }
                     )
+                    val totalEnqueued = streamedVideos.addAndGet(freshVideos.size)
+                    host.queued(queue.queuedCount())
+                    if (totalEnqueued == freshVideos.size) {
+                        host.log("首屏已入队 ${freshVideos.size} 条，边翻页边启用 ${queue.maxConcurrent} 路并发下载…")
+                    }
+                    host.launchWorkers()
                 }
-                val totalEnqueued = streamedVideos.addAndGet(pageVideos.size)
-                host.queued(queue.queuedCount())
-                if (totalEnqueued == pageVideos.size) {
-                    host.log("首屏已入队 ${pageVideos.size} 条，边翻页边启用 ${queue.maxConcurrent} 路并发下载…")
-                }
-                host.launchWorkers()
             }
         ) { host.log(it) }
 
-        val privateMode = Prefs.saveToVault(context)
+        val privateMode = task.vaultId != null || Prefs.saveToVault(context)
         if (posts.isEmpty()) {
+            val msg = "这个频道列不出帖子（私密频道、关了网页预览，或者没挂代理）"
             if (!privateMode) {
                 HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
             }
-            host.failed("这个频道列不出帖子（私密频道、关了网页预览，或者没挂代理）")
-            return
+            queue.markFailed(task.id, msg)
+            host.failed(msg)
+            return false
         }
 
         val totalVideos = streamedVideos.get()
-        host.log("翻页完成：共 ${posts.size} 条帖子，已流式入队 $totalVideos 条视频")
-        if (totalVideos == 0) {
+        val totalFound = foundVideos.get()
+        val skipped = skippedDuplicates.get()
+        val dupSuffix = if (skipped > 0) "（跳过 $skipped 条已在队列中的重复视频）" else ""
+        host.log("翻页完成：共 ${posts.size} 条帖子，已流式入队 $totalVideos 条视频$dupSuffix")
+        if (totalFound == 0) {
+            val msg = "这个频道最近的帖子里没有视频"
             if (!privateMode) {
-                HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
+                HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
             }
-            host.failed("这个频道最近的帖子里没有视频")
-            return
+            queue.markFailed(task.id, msg)
+            host.failed(msg)
+            return false
         }
 
         if (!privateMode) {
             HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
         }
         host.launchWorkers()
+        return true
     }
 
 
@@ -566,42 +737,104 @@ class DownloadEngine(
         procId: String,
         activeHlsBase: AtomicReference<String?>,
         onStage: (String) -> Unit,
-        onLine: (Float, Long, String?) -> Unit
+        onLine: (Float, Long, String?) -> Unit,
+        hlsOnly: Boolean = false,
+        fallbackToPagePuller: Boolean = false
     ): File? {
         onStage("扒页面源码找流地址")
         host.log("页面里没有现成直链，先扒源码找流地址…")
-        val page = runCatching { PageSniffer.fetch(context, url) }
-            .onFailure { Log.w(TAG, "page sniff failed", it) }
-            .getOrNull()
+        val page = try {
+            PageSniffer.fetchCancellable(context, url, hlsOnly = hlsOnly)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w(TAG, "page sniff failed", t)
+            null
+        }
 
         val pageHit = page?.hit
-        if (pageHit != null) {
-            host.log("源码里找到（${page?.note ?: ""}）：${pageHit.url.take(150)}")
-            return downloadSniffed(pageHit, outDir, vaultId, before, procId, activeHlsBase, onLine)
-        }
-        host.log("源码没扒到（${page?.note ?: "抓不到页面"}），改用内置浏览器嗅…")
-        onStage("内置浏览器嗅探中")
+        val hit = if (pageHit != null) {
+            debugLogUrl("page sniff hit", pageHit.url)
+            host.log("源码里找到（${page?.note ?: ""}）：${FormatUtil.redactUrl(pageHit.url).take(150)}")
+            pageHit
+        } else {
+            host.log("源码没扒到（${page?.note ?: "抓不到页面"}），改用内置浏览器嗅…")
+            onStage("内置浏览器嗅探中")
 
-        val outcome = withTimeoutOrNull(90_000) {
-            try {
-                webViewMutex.withLock { WebViewExtractor.extract(context, url) }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                Log.w(TAG, "webview extract failed", t)
-                null
+            val outcome = withTimeoutOrNull(90_000) {
+                try {
+                    webViewMutex.withLock { WebViewExtractor.extract(context, url, hlsOnly = hlsOnly) }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w(TAG, "webview extract failed", t)
+                    null
+                }
             }
-        }
 
-        val found = outcome?.found
-        if (found == null) {
-            host.log("内置浏览器也没拿到：${outcome?.message ?: "调用异常"}")
-            outcome?.requests?.take(8)?.forEach { host.log("  · ${it.take(150)}") }
-            return null
-        }
+            val found = outcome?.found
+            if (found == null) {
+                host.log("内置浏览器也没拿到：${outcome?.message ?: "调用异常"}")
+                outcome?.requests?.take(8)?.forEach { host.log("  · ${FormatUtil.redactUrl(it).take(150)}") }
+                return null
+            }
 
-        host.log("嗅到媒体地址（${outcome?.message ?: ""}）：${found.url.take(150)}")
-        return downloadSniffed(found, outDir, vaultId, before, procId, activeHlsBase, onLine)
+            debugLogUrl("webview fallback hit", found.url)
+            host.log("嗅到媒体地址（${outcome?.message ?: ""}）：${FormatUtil.redactUrl(found.url).take(150)}")
+            found
+        }
+        val cleanHit = enrichCleanTitle(hit, url)
+        val got = downloadSniffed(cleanHit, outDir, vaultId, before, procId, activeHlsBase, onLine)
+        if (got != null || !fallbackToPagePuller) return got
+        return pullInPageFallback(url, cleanHit, outDir, vaultId, activeHlsBase, onStage, onLine)
+    }
+
+    /** 优先保留页面标题，否则提取番号/编号（如 fc2-ppv-4413473）作为干净文件名 */
+    private fun enrichCleanTitle(found: WebViewExtractor.Found, pageUrl: String): WebViewExtractor.Found {
+        if (!found.title.isNullOrBlank()) return found
+        val code = LinkParser.extractVideoCode(pageUrl) ?: return found
+        return found.copy(title = code)
+    }
+
+    /** 外部 HlsDownloader 携带真实 Referer 仍拿不到首片时，衔接 PagePuller 页内拉流兜底 */
+    private suspend fun pullInPageFallback(
+        pageUrl: String,
+        found: WebViewExtractor.Found,
+        outDir: File,
+        vaultId: String?,
+        activeHlsBase: AtomicReference<String?>,
+        onStage: (String) -> Unit,
+        onLine: (Float, Long, String?) -> Unit
+    ): File? {
+        val rawTitle = found.title?.takeIf { it.isNotBlank() }
+            ?: LinkParser.extractVideoCode(pageUrl)
+            ?: urlIdOf(pageUrl)
+        val base = if (vaultId != null) "$vaultId.${sanitizeName(rawTitle)}" else sanitizeName(rawTitle)
+        if (HlsDownloader.hasSavedProgress(outDir, base)) return null
+        activeHlsBase.set(base)
+        onStage("页内浏览器拉流兜底")
+        host.log("外部直连未拿到分片，切换页内 PagePuller 拉流…")
+        val pullTargetPage = found.referer?.takeIf { NetClient.isPublicHttpUrl(it) } ?: pageUrl
+        val pulled = webViewMutex.withLock {
+            PagePuller.pull(
+                context = context,
+                pageUrl = pullTargetPage,
+                playlistUrls = listOf(found.url),
+                out = File(outDir, "$base.ts"),
+                onLog = { host.log(it) },
+                onProgress = { p, line -> onLine(p, -1L, line) }
+            )
+        }
+        val remuxCtx = currentCoroutineContext()
+        return validateMedia(
+            runner.maybeRemuxTs(
+                f = pulled,
+                outDir = outDir,
+                base = base,
+                log = { host.log(it) },
+                isCancelled = { !remuxCtx.isActive }
+            )
+        )
     }
 
     /**
@@ -634,7 +867,14 @@ class DownloadEngine(
                 lowerPath.contains("index") || lowerPath.contains("master") || lowerPath.contains("playlist")
                 ))
         val isPlaylist = obviousPlaylist ||
-            peek(found.url, found.referer, found.cookie)?.contains("#EXTM3U") == true
+            NetClient.peekAsciiCancellable(
+                url = found.url,
+                referer = found.referer,
+                cookie = found.cookie,
+                connectMs = 8_000L,
+                readMs = 8_000L,
+                maxBytes = 4096
+            )?.contains("#EXTM3U") == true
         val playlist = when {
             isPlaylist -> found.url
             FastExtractors.isDirectSingleMedia(found.url) -> null
@@ -642,35 +882,20 @@ class DownloadEngine(
         }
 
         if (!isPlaylist && playlist == null && looksLikeSegment(found.url)) {
-            host.log("只嗅到单个分片（${found.url.takeLast(60)}），推不出播放列表，放弃")
+            host.log("只嗅到单个分片（${FormatUtil.redactUrl(found.url).takeLast(60)}），推不出播放列表，放弃")
             return null
         }
 
-        val got = when {
-            playlist != null -> {
-                val hlsFile = HlsDownloader.download(
-                    playlistUrl = playlist,
-                    referer = found.referer,
-                    cookie = found.cookie,
-                    outDir = outDir,
-                    baseName = base,
-                    onLog = { host.log(it) },
-                    onProgress = onLine,
-                    qualityPref = Prefs.qualityPref(context),
-                    sourceKey = sourceKey
-                )
-                when {
-                    hlsFile != null -> hlsFile
-                    HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey) -> null
-                    else -> runner.downloadHls(
-                        found.copy(url = playlist), outDir, base, before, procId,
-                        { host.log(it) }, onLine, vaultId = vaultId
-                    )
-                }
+        var redirectedToHls = false
+        val got = if (playlist != null) {
+            downloadHlsWithFallback(found, playlist, outDir, base, before, procId, onLine, vaultId, sourceKey)
+        } else {
+            httpFetch(found, outDir, base, before, procId, onLine, vaultId, sourceKey) {
+                redirectedToHls = true
             }
-            else -> httpFetch(found, outDir, base, before, procId, onLine, vaultId, sourceKey)
         }
-        return validateMedia(got)
+        val allowShortClip = playlist == null && !redirectedToHls && FastExtractors.isDirectSingleMedia(found.url)
+        return validateMedia(got, allowShortClip = allowShortClip)
     }
 
     /**
@@ -686,7 +911,8 @@ class DownloadEngine(
         procId: String,
         onLine: (Float, Long, String?) -> Unit,
         vaultId: String? = null,
-        sourceKey: String? = null
+        sourceKey: String? = null,
+        onRedirectToHls: (() -> Unit)? = null
     ): File? = when (
         val res = DirectDownloader.download(
             url = found.url,
@@ -700,8 +926,26 @@ class DownloadEngine(
     ) {
         is DirectDownloader.Result.Success -> res.file
         is DirectDownloader.Result.RedirectToHls -> {
-            val hlsFile = HlsDownloader.download(
-                playlistUrl = found.url,
+            onRedirectToHls?.invoke()
+            downloadHlsWithFallback(found, found.url, outDir, base, before, procId, onLine, vaultId, sourceKey)
+        }
+        is DirectDownloader.Result.Failed -> null
+    }
+
+    private suspend fun downloadHlsWithFallback(
+        found: WebViewExtractor.Found,
+        playlistUrl: String,
+        outDir: File,
+        base: String,
+        before: Set<String>,
+        procId: String,
+        onLine: (Float, Long, String?) -> Unit,
+        vaultId: String? = null,
+        sourceKey: String? = null
+    ): File? {
+        val hlsFile = try {
+            HlsDownloader.download(
+                playlistUrl = playlistUrl,
                 referer = found.referer,
                 cookie = found.cookie,
                 outDir = outDir,
@@ -709,17 +953,24 @@ class DownloadEngine(
                 onLog = { host.log(it) },
                 onProgress = onLine,
                 qualityPref = Prefs.qualityPref(context),
-                sourceKey = sourceKey
+                sourceKey = sourceKey,
+                context = context
             )
-            when {
-                hlsFile != null -> hlsFile
-                HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey) -> null
-                else -> runner.downloadHls(
-                    found, outDir, base, before, procId, { host.log(it) }, onLine, vaultId = vaultId
+        } catch (e: HlsDownloader.SecurityBlockedException) {
+            Log.w(TAG, "HLS download blocked by security policy: ${e.message}")
+            host.log("安全拦截：${e.message ?: "HLS 清单或分片指向非公网地址，已终止下载"}")
+            return null
+        }
+        return when {
+            hlsFile != null -> hlsFile
+            HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey) -> null
+            else -> {
+                val target = if (playlistUrl == found.url) found else found.copy(url = playlistUrl)
+                runner.downloadHls(
+                    target, outDir, base, before, procId, { host.log(it) }, onLine, vaultId = vaultId
                 )
             }
         }
-        is DirectDownloader.Result.Failed -> null
     }
 
     /**
@@ -728,23 +979,36 @@ class DownloadEngine(
      *  2. 体积是不是小得像碎片（挡「只下到一个 HLS 分片」）
      *  3. 时长读得出时是不是太短（挡「能解码但只有 1 秒」）
      */
-    fun validateMedia(f: File?): File? {
+    fun validateMedia(f: File?, allowShortClip: Boolean = false): File? {
         if (f == null) return null
         val size = f.length()
-        val info = Mp4Mux.inspect(f)
-        if (!info.hasVideo && !info.hasAudio) {
-            host.log("${f.name} 里没有音视频轨（${humanSize(size)}），已删除")
+        if (size < MIN_VALID_VIDEO_BYTES) {
+            host.log("${f.name} 只有 ${FormatUtil.humanSize(size)}，小于有效媒体阈值，已删除")
             runCatching { f.delete() }
             return null
         }
-        if (size < YtDlpRunner.MIN_PLAUSIBLE_BYTES) {
-            host.log("${f.name} 只有 ${humanSize(size)}，是下载中断留下的分片，已删除")
+        val info = Mp4Mux.inspect(f)
+        if (!info.hasVideo && !info.hasAudio) {
+            host.log("${f.name} 里没有音视频轨（${FormatUtil.humanSize(size)}），已删除")
             runCatching { f.delete() }
             return null
         }
         val secs = info.durationSeconds
+        if (allowShortClip && info.hasVideo) {
+            if (secs >= 0.0 && secs < MIN_VALID_VIDEO_SECONDS) {
+                host.log("${f.name} 只有 ${String.format("%.1f", secs)} 秒（${FormatUtil.humanSize(size)}），是碎片，已删除")
+                runCatching { f.delete() }
+                return null
+            }
+            return f
+        }
+        if (size < YtDlpRunner.MIN_PLAUSIBLE_BYTES) {
+            host.log("${f.name} 只有 ${FormatUtil.humanSize(size)}，是下载中断留下的分片，已删除")
+            runCatching { f.delete() }
+            return null
+        }
         if (secs >= 0.0 && secs < YtDlpRunner.MIN_PLAUSIBLE_SECONDS) {
-            host.log("${f.name} 只有 ${String.format("%.1f", secs)} 秒（${humanSize(size)}），是碎片，已删除")
+            host.log("${f.name} 只有 ${String.format("%.1f", secs)} 秒（${FormatUtil.humanSize(size)}），是碎片，已删除")
             runCatching { f.delete() }
             return null
         }
@@ -790,7 +1054,10 @@ class DownloadEngine(
                     cookie = cookie,
                     timeoutMs = 8_000L
                 )
-                if (head != null && head.startsWith("#EXTM3U")) {
+                val clean = head
+                    ?.removePrefix("\u00EF\u00BB\u00BF")
+                    ?.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                if (clean != null && clean.startsWith("#EXTM3U")) {
                     hit.complete(c)
                 } else if (remaining.decrementAndGet() == 0) {
                     hit.complete(null)
@@ -800,20 +1067,11 @@ class DownloadEngine(
         val winner = hit.await()
         jobs.forEach { it.cancel() }
         if (winner != null) {
-            host.log("从地址推出了播放列表：${winner.take(130)}")
+            debugLogUrl("probed playlist hit", winner)
+            host.log("从地址推出了播放列表：${FormatUtil.redactUrl(winner).take(130)}")
         }
         winner
     }
-
-    private fun peek(url: String, referer: String?, cookie: String?): String? =
-        NetClient.peekAscii(
-            url = url,
-            referer = referer,
-            cookie = cookie,
-            connectMs = 8_000L,
-            readMs = 8_000L,
-            maxBytes = 4096
-        )
 
     private fun urlIdOf(url: String): String {
         val path = runCatching { java.net.URI(url).path }.getOrNull() ?: url
@@ -826,20 +1084,36 @@ class DownloadEngine(
         return s.take(80).ifBlank { "video" }
     }
 
+    internal fun cleanStaleWorkDirs(nowMs: Long = System.currentTimeMillis()) {
+        staleWorkCleaned.set(true)
+        val root = workDir()
+        val children = root.listFiles() ?: return
+        val activeDirNames = HashSet<String>()
+        queue.snapshot().forEach { entry ->
+            if (entry.task.vaultId == null && (
+                    entry.state == DownloadQueue.State.RUNNING ||
+                    entry.state == DownloadQueue.State.QUEUED ||
+                    entry.state == DownloadQueue.State.PAUSED
+                )
+            ) {
+                activeDirNames.add(stableWorkDirName(entry.task.url, entry.task.directUrl))
+            }
+        }
+        children.forEach { dir ->
+            if (!dir.isDirectory) return@forEach
+            if (!dir.name.startsWith("work_") && !dir.name.startsWith("vidsave_task_")) return@forEach
+            if (dir.name in activeDirNames) return@forEach
+            val latestMod = runCatching {
+                dir.walkTopDown().maxOfOrNull { it.lastModified() } ?: dir.lastModified()
+            }.getOrElse { dir.lastModified() }
+            if (nowMs - latestMod > STALE_WORK_TTL_MS) {
+                runCatching { dir.deleteRecursively() }
+            }
+        }
+    }
+
     private fun workDir(): File {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
         return File(base, "work").apply { mkdirs() }
-    }
-
-    private fun originOf(referer: String): String = runCatching {
-        val u = java.net.URI(referer)
-        "${u.scheme}://${u.host}"
-    }.getOrDefault(referer)
-
-    private fun humanSize(bytes: Long): String = when {
-        bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / 1024.0 / 1024 / 1024)
-        bytes >= 1024L * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024)
-        bytes >= 1024 -> String.format("%.0f KB", bytes / 1024.0)
-        else -> "$bytes B"
     }
 }

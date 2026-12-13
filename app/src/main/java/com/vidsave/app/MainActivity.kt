@@ -4,13 +4,12 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CompoundButton
-import android.widget.ProgressBar
-import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -18,6 +17,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.vidsave.app.databinding.ActivityMainBinding
+import com.vidsave.app.databinding.ItemQueueBinding
 import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.CrashLog
 import com.vidsave.app.util.DomainTrustStore
@@ -25,6 +25,7 @@ import com.vidsave.app.util.DownloadQueue
 import com.vidsave.app.util.EdgeToEdgeHelper
 import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
+import com.vidsave.app.util.MediaExport
 import com.vidsave.app.util.MotionFx
 import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.TelegramChannel
@@ -39,6 +40,7 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
@@ -54,13 +56,31 @@ class MainActivity : AppCompatActivity() {
          */
         internal fun upgradeHttpToHttps(url: String): String {
             if (!url.startsWith("http://", ignoreCase = true)) return url
-            val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return url
+            val afterScheme = url.substring(7)
+            val authority = afterScheme
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+            if (authority.isBlank()) return url
+            val hostPort = authority.substringAfterLast('@')
+            val fallbackHost = if (hostPort.startsWith("[")) {
+                val end = hostPort.indexOf(']')
+                if (end > 0) hostPort.substring(0, end + 1) else hostPort
+            } else {
+                hostPort.substringBefore(':')
+            }
+            val host = (runCatching { URI(url).host }.getOrNull() ?: fallbackHost)
+                .trim()
+                .lowercase(Locale.ROOT)
+            if (host.isEmpty()) return url
             if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
                 return url
             }
-            return "https://" + url.substring(7)
+            return "https://" + afterScheme
         }
     }
+
+    private data class CompletedOutput(val uri: String, val mime: String)
 
     private lateinit var b: ActivityMainBinding
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -75,6 +95,7 @@ class MainActivity : AppCompatActivity() {
     private var lastQueueCount = 0
     private val queueHolders = HashMap<Int, QueueRowHolder>()
     private val activeQueueIds = HashSet<Int>()
+    private val doneOutputsByFileName = ConcurrentHashMap<String, CompletedOutput>()
 
     private val rootLayoutChangeListener = View.OnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
         val h = bottom - top
@@ -160,8 +181,8 @@ class MainActivity : AppCompatActivity() {
                 if (isFinishing || isDestroyed) return@launch
                 if (checked) {
                     if (!configured) {
-                        appendLog("还没设私密空间密码 —— 先去设一个，否则仍然存到下载目录")
-                        startActivity(Intent(this@MainActivity, VaultActivity::class.java))
+                        appendLog("还没设置私密空间密码 —— 建议立即设置密码加锁")
+                        showVaultSetPasswordDialog()
                     } else {
                         appendLog("下载完成后会加密收进私密空间")
                     }
@@ -201,9 +222,36 @@ class MainActivity : AppCompatActivity() {
             // 开关开着却还没设门禁 —— 能用，但没有身份验证，说清楚
             val effectiveSaveToVault = if (userToggledVault) b.swVault.isChecked else saveToVault
             if (effectiveSaveToVault && !vaultConfigured) {
-                appendLog("私密空间已启用，但还没设密码 —— 进去不用验证。想加锁点「🔒 私密」右上角「设密码」。")
+                appendLog("私密空间已启用，但还没设置密码 —— 进去不用验证。想加锁点「🔒 私密」右上角「设置」→「设置密码」。")
             }
         }
+    }
+
+    private fun showSingleDialog(dialog: AlertDialog, onDismiss: (() -> Unit)? = null) {
+        if (isFinishing || isDestroyed) return
+        activeDialog?.dismiss()
+        dialog.setOnDismissListener {
+            onDismiss?.invoke()
+            if (activeDialog === dialog) activeDialog = null
+        }
+        activeDialog = dialog
+        dialog.show()
+    }
+
+    private fun showVaultSetPasswordDialog() {
+        if (isFinishing || isDestroyed) return
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("尚未设置私密空间密码")
+            .setMessage("已开启「存进私密空间」，但尚未设置访问密码。建议立即设置密码，确保私密视频受到锁屏保护。")
+            .setPositiveButton("去设置密码") { _, _ ->
+                val intent = Intent(this, VaultActivity::class.java).apply {
+                    putExtra(VaultActivity.EXTRA_OPEN_SET_PASSWORD, true)
+                }
+                startActivity(intent)
+            }
+            .setNegativeButton("稍后再说", null)
+            .create()
+        showSingleDialog(dialog)
     }
 
     override fun onResume() {
@@ -273,16 +321,16 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (isFinishing || isDestroyed) return@launch
-            activeDialog?.dismiss()
-            clipboardDialogShowing = true
             val dialog = AlertDialog.Builder(this@MainActivity)
                 .setTitle(if (urls.size == 1) "检测到视频链接" else "检测到 ${urls.size} 条视频链接")
                 .setMessage(preview)
                 .setPositiveButton(if (urls.size == 1) "立即下载" else "全部下载（${urls.size}）") { _, _ ->
-                    if (urls.size == 1) {
-                        handleSingleOrPromptDup(urls[0], clearInput = false)
-                    } else {
-                        enqueueBatchUrls(urls, clearInput = false)
+                    lifecycleScope.launch {
+                        if (urls.size == 1) {
+                            handleSingleOrPromptDupSuspend(urls[0], clearInput = false)
+                        } else {
+                            enqueueBatchUrlsSuspend(urls, clearInput = false)
+                        }
                     }
                 }
                 .setNeutralButton("仅填入") { _, _ ->
@@ -299,12 +347,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 .create()
-            dialog.setOnDismissListener {
+            clipboardDialogShowing = true
+            showSingleDialog(dialog) {
                 clipboardDialogShowing = false
-                if (activeDialog === dialog) activeDialog = null
             }
-            activeDialog = dialog
-            dialog.show()
         }
     }
 
@@ -347,11 +393,14 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 外部链接
 
     private fun handleIncoming(intent: Intent?) {
-        val text = when (intent?.action) {
-            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
-            Intent.ACTION_VIEW -> intent.dataString
-            else -> null
-        } ?: return
+        val action = runCatching { intent?.action }.getOrNull() ?: return
+        val text = runCatching {
+            when (action) {
+                Intent.ACTION_SEND -> intent?.getStringExtra(Intent.EXTRA_TEXT)
+                Intent.ACTION_VIEW -> intent?.dataString
+                else -> null
+            }
+        }.getOrNull() ?: return
 
         val rawUrl = LinkParser.firstUrl(text) ?: return
         val url = upgradeHttpToHttps(rawUrl)
@@ -404,12 +453,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleSingleOrPromptDup(url: String, clearInput: Boolean) {
-        lifecycleScope.launch {
-            handleSingleOrPromptDupSuspend(url, clearInput)
-        }
-    }
-
     private suspend fun handleSingleOrPromptDupSuspend(url: String, clearInput: Boolean) {
         val safeUrl = upgradeHttpToHttps(url)
         val dup = withContext(Dispatchers.IO) {
@@ -419,7 +462,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (isFinishing || isDestroyed) return
         if (dup != null) {
-            activeDialog?.dismiss()
             val dialog = AlertDialog.Builder(this@MainActivity)
                 .setTitle("这条链接已经下载过")
                 .setMessage("历史记录显示「${dup.title.ifBlank { safeUrl }}」已于 ${dup.timeText()} 下载完成。\n\n还要重新下载吗？")
@@ -429,11 +471,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 .setNegativeButton("取消", null)
                 .create()
-            dialog.setOnDismissListener {
-                if (activeDialog === dialog) activeDialog = null
-            }
-            activeDialog = dialog
-            dialog.show()
+            showSingleDialog(dialog)
             return
         }
         enqueueUrl(safeUrl)
@@ -441,12 +479,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 多链接一键批量入队：自动过滤已下载重复项，单次 IPC 交给 DownloadService */
-    private fun enqueueBatchUrls(urls: List<String>, clearInput: Boolean) {
-        lifecycleScope.launch {
-            enqueueBatchUrlsSuspend(urls, clearInput)
-        }
-    }
-
     private suspend fun enqueueBatchUrlsSuspend(urls: List<String>, clearInput: Boolean) {
         val safeUrls = urls.map { upgradeHttpToHttps(it) }.distinct()
         val (fresh, skippedCount, needCookieHint) = withContext(Dispatchers.IO) {
@@ -462,7 +494,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (isFinishing || isDestroyed) return
         if (fresh.isEmpty()) {
-            activeDialog?.dismiss()
             val dialog = AlertDialog.Builder(this@MainActivity)
                 .setTitle("这 ${safeUrls.size} 条链接都已下载过")
                 .setMessage("历史记录显示所选链接全部已完成，还要全部重新下载吗？")
@@ -472,11 +503,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 .setNegativeButton("取消", null)
                 .create()
-            dialog.setOnDismissListener {
-                if (activeDialog === dialog) activeDialog = null
-            }
-            activeDialog = dialog
-            dialog.show()
+            showSingleDialog(dialog)
             return
         }
         dispatchBatchItems(fresh, needCookieHint)
@@ -553,6 +580,9 @@ class MainActivity : AppCompatActivity() {
 
                         is DownloadService.Event.Done -> {
                             syncServiceLogs()
+                            if (!e.vaulted && !e.galleryUri.isNullOrBlank() && e.fileName.isNotBlank()) {
+                                doneOutputsByFileName[e.fileName] = CompletedOutput(e.galleryUri, e.mime.ifBlank { "video/*" })
+                            }
                             toast(if (e.vaulted) "已加密存入私密空间" else "已存到 下载/VidSave")
                         }
 
@@ -579,19 +609,123 @@ class MainActivity : AppCompatActivity() {
 
     private class QueueRowHolder(
         val id: Int,
-        val row: View,
-        val tvTitle: TextView,
-        val tvState: TextView,
-        val pb: ProgressBar,
-        val pause: TextView,
-        val resume: TextView,
-        val cancel: TextView,
+        val vb: ItemQueueBinding,
+        var latestEntry: DownloadQueue.Entry,
         var latestTitle: String = "",
         var lastState: DownloadQueue.State? = null,
         var lastProgressInt: Int = Int.MIN_VALUE,
         var lastDetail: String? = null,
         var lastError: String? = null
     )
+
+    private fun View.showIf(show: Boolean) {
+        val target = if (show) View.VISIBLE else View.GONE
+        if (visibility != target) visibility = target
+    }
+
+    private fun retryQueueEntry(entry: DownloadQueue.Entry) {
+        val task = entry.task
+        val safeUrl = upgradeHttpToHttps(task.url)
+        val useCookies = task.useCookies || LinkParser.kindOf(safeUrl) == LinkParser.Kind.X
+        val hint = task.hint ?: safeUrl
+        val directUrl = task.directUrl?.takeIf { it.isNotBlank() }?.let { upgradeHttpToHttps(it) }
+        if (directUrl != null) {
+            val dupKey = LinkParser.dedupKey(safeUrl) to directUrl
+            val alreadyActive = DownloadService.queue.snapshot().any { e ->
+                (e.state == DownloadQueue.State.QUEUED ||
+                    e.state == DownloadQueue.State.RUNNING ||
+                    e.state == DownloadQueue.State.PAUSED) &&
+                    (LinkParser.dedupKey(e.task.url) to e.task.directUrl) == dupKey
+            }
+            if (alreadyActive) {
+                DownloadService.queue.removeTerminal(entry.id)
+                toast("该任务已在下载队列中")
+                return
+            }
+            val newTask = DownloadService.queue.enqueue(
+                url = safeUrl,
+                referer = task.referer,
+                useCookies = useCookies,
+                hint = hint,
+                directUrl = directUrl
+            )
+            val wakeIntent = Intent(this, DownloadService::class.java).apply {
+                action = DownloadService.ACTION_START_BATCH
+            }
+            val started = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(wakeIntent)
+                } else {
+                    startService(wakeIntent)
+                }
+            }
+            if (started.isFailure) {
+                // 启动前台服务受限时回滚新入队项并保留原失败条目，避免重试条目凭空丢失
+                DownloadService.queue.cancel(newTask.id)
+                DownloadService.queue.clearCancelled(newTask.id)
+                val err = started.exceptionOrNull()
+                appendLog("无法唤醒下载服务（系统后台限制）：${err?.javaClass?.simpleName ?: "未知错误"}")
+                toast("系统限制启动后台下载服务，请保持应用在前台后重试")
+                return
+            }
+            DownloadService.queue.removeTerminal(entry.id)
+        } else {
+            val started = DownloadService.start(
+                context = this,
+                url = safeUrl,
+                referer = task.referer,
+                useCookies = useCookies,
+                hint = hint
+            )
+            if (!started) {
+                toast("系统限制启动后台下载服务，请保持应用在前台后重试")
+                return
+            }
+            DownloadService.queue.removeTerminal(entry.id)
+        }
+        appendLog("已重新加入队列：${entry.title}")
+        toast("已重新加入队列")
+    }
+
+    private fun showFailedDetailDialog(entry: DownloadQueue.Entry) {
+        if (isFinishing || isDestroyed) return
+        val fullError = entry.error?.takeIf { it.isNotBlank() }
+            ?: entry.detail.takeIf { it.isNotBlank() }
+            ?: "未知错误"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("下载失败详情")
+            .setMessage("任务：${entry.title}\n\n链接：${entry.task.url}\n\n原因：$fullError")
+            .setPositiveButton("重试") { _, _ -> retryQueueEntry(entry) }
+            .setNegativeButton("关闭", null)
+            .create()
+        showSingleDialog(dialog)
+    }
+
+    private fun openCompletedQueueEntry(entry: DownloadQueue.Entry) {
+        if (entry.task.vaultId != null) {
+            startActivity(Intent(this, VaultActivity::class.java))
+            return
+        }
+        lifecycleScope.launch {
+            val (fileName, cachedTarget) = withContext(Dispatchers.IO) {
+                val hist = HistoryStore.findByUrl(this@MainActivity, entry.task.url)
+                val name = hist?.fileName?.takeIf { it.isNotBlank() }
+                val cached = name?.let { doneOutputsByFileName[it] }
+                name to cached?.let { Uri.parse(it.uri) to it.mime }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            if (fileName == null && cachedTarget == null) {
+                toast("文件已移动或删除")
+                return@launch
+            }
+            MediaExport.openPublicDownload(
+                activity = this@MainActivity,
+                fileName = fileName.orEmpty(),
+                cachedTarget = cachedTarget,
+                missingMessage = "文件已移动或删除"
+            )
+        }
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -629,13 +763,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderQueue(entries: List<DownloadQueue.Entry>) {
         lastQueueCount = entries.size
-        val boxVis = if (entries.isEmpty()) View.GONE else View.VISIBLE
-        if (b.queueBox.visibility != boxVis) b.queueBox.visibility = boxVis
+        b.queueBox.showIf(entries.isNotEmpty())
         if (entries.isEmpty()) {
             if (b.queueList.childCount > 0) b.queueList.removeAllViews()
             queueHolders.clear()
             activeQueueIds.clear()
-            if (b.queueHeader.visibility != View.GONE) b.queueHeader.visibility = View.GONE
+            b.queueHeader.showIf(false)
             return
         }
         var finishedCount = 0
@@ -646,8 +779,7 @@ class MainActivity : AppCompatActivity() {
         }
         val activeCount = entries.size - finishedCount
         val showHeader = finishedCount > 0 || entries.size >= 4
-        val headerVis = if (showHeader) View.VISIBLE else View.GONE
-        if (b.queueHeader.visibility != headerVis) b.queueHeader.visibility = headerVis
+        b.queueHeader.showIf(showHeader)
         if (showHeader) {
             val summaryText = buildString {
                 if (activeCount > 0) append("进行中 $activeCount")
@@ -658,8 +790,7 @@ class MainActivity : AppCompatActivity() {
                 if (entries.size >= 4) append("（可上下滑动）")
             }
             if (b.tvQueueSummary.text != summaryText) b.tvQueueSummary.text = summaryText
-            val clearVis = if (finishedCount > 0) View.VISIBLE else View.GONE
-            if (b.tvQueueClearDone.visibility != clearVis) b.tvQueueClearDone.visibility = clearVis
+            b.tvQueueClearDone.showIf(finishedCount > 0)
         }
         if (b.root.height > 0) {
             updateQueueScrollHeight(entries.size)
@@ -679,45 +810,52 @@ class MainActivity : AppCompatActivity() {
         }
 
         entries.forEachIndexed { index, e ->
-            val h = queueHolders[e.id] ?: layoutInflater.inflate(R.layout.item_queue, b.queueList, false).let { row ->
+            val h = queueHolders[e.id] ?: ItemQueueBinding.inflate(layoutInflater, b.queueList, false).let { vb ->
                 val holder = QueueRowHolder(
                     id = e.id,
-                    row = row,
-                    tvTitle = row.findViewById(R.id.tvQueueTitle),
-                    tvState = row.findViewById(R.id.tvQueueState),
-                    pb = row.findViewById(R.id.pbQueueProgress),
-                    pause = row.findViewById(R.id.tvQueuePause),
-                    resume = row.findViewById(R.id.tvQueueResume),
-                    cancel = row.findViewById(R.id.tvQueueCancel),
+                    vb = vb,
+                    latestEntry = e,
                     latestTitle = e.title
                 )
-                holder.tvTitle.text = e.title
-                holder.pause.setOnClickListener {
+                vb.tvQueueTitle.text = e.title
+                vb.tvQueuePause.setOnClickListener {
                     DownloadService.pauseTask(this, holder.id)
                     appendLog("已请求暂停：${holder.latestTitle}")
                 }
-                holder.resume.setOnClickListener {
+                vb.tvQueueResume.setOnClickListener {
                     DownloadService.resumeTask(this, holder.id)
                     appendLog("继续下载：${holder.latestTitle}")
                 }
-                holder.cancel.setOnClickListener {
+                vb.tvQueueRetry.setOnClickListener {
+                    retryQueueEntry(holder.latestEntry)
+                }
+                vb.tvQueueCancel.setOnClickListener {
                     DownloadService.cancelTask(this, holder.id)
                     appendLog("已取消：${holder.latestTitle}")
                 }
-                row.tag = holder
+                vb.root.setOnClickListener {
+                    val cur = holder.latestEntry
+                    when (cur.state) {
+                        DownloadQueue.State.FAILED -> showFailedDetailDialog(cur)
+                        DownloadQueue.State.DONE -> openCompletedQueueEntry(cur)
+                        else -> Unit
+                    }
+                }
+                vb.root.tag = holder
                 queueHolders[e.id] = holder
-                b.queueList.addView(row, minOf(index, b.queueList.childCount))
+                b.queueList.addView(vb.root, minOf(index, b.queueList.childCount))
                 holder
             }
             // O(1) 顺序检查：仅当实际位置变化时才调整子 View
-            if (b.queueList.getChildAt(index) !== h.row) {
-                b.queueList.removeView(h.row)
-                b.queueList.addView(h.row, minOf(index, b.queueList.childCount))
+            if (b.queueList.getChildAt(index) !== h.vb.root) {
+                b.queueList.removeView(h.vb.root)
+                b.queueList.addView(h.vb.root, minOf(index, b.queueList.childCount))
             }
 
+            h.latestEntry = e
             if (h.latestTitle != e.title) {
                 h.latestTitle = e.title
-                h.tvTitle.text = e.title
+                h.vb.tvQueueTitle.text = e.title
             }
 
             val pInt = if (e.progress >= 0f) e.progress.toInt().coerceIn(0, 100) else -1
@@ -746,45 +884,28 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 DownloadQueue.State.PAUSED -> "已暂停（断点保留）"
-                DownloadQueue.State.DONE -> "已完成"
-                DownloadQueue.State.FAILED -> "失败：${e.error ?: ""}"
+                DownloadQueue.State.DONE -> "已完成 · 点击打开"
+                DownloadQueue.State.FAILED -> "失败：${e.error ?: ""}（点此看详情）"
             }
-            if (h.tvState.text != stateText) h.tvState.text = stateText
+            if (h.vb.tvQueueState.text != stateText) h.vb.tvQueueState.text = stateText
 
-            when (e.state) {
-                DownloadQueue.State.RUNNING -> {
-                    if (h.pb.visibility != View.VISIBLE) h.pb.visibility = View.VISIBLE
-                    if (pInt >= 0) {
-                        if (h.pb.isIndeterminate) h.pb.isIndeterminate = false
-                        if (h.pb.progress != pInt) h.pb.progress = pInt
-                    } else if (!h.pb.isIndeterminate) {
-                        h.pb.isIndeterminate = true
-                    }
+            val showPb = e.state == DownloadQueue.State.RUNNING ||
+                (e.state == DownloadQueue.State.PAUSED && pInt >= 0)
+            h.vb.pbQueueProgress.showIf(showPb)
+            if (showPb) {
+                if (pInt >= 0) {
+                    if (h.vb.pbQueueProgress.isIndeterminate) h.vb.pbQueueProgress.isIndeterminate = false
+                    if (h.vb.pbQueueProgress.progress != pInt) h.vb.pbQueueProgress.progress = pInt
+                } else if (!h.vb.pbQueueProgress.isIndeterminate) {
+                    h.vb.pbQueueProgress.isIndeterminate = true
                 }
-                DownloadQueue.State.PAUSED -> {
-                    if (pInt >= 0) {
-                        if (h.pb.visibility != View.VISIBLE) h.pb.visibility = View.VISIBLE
-                        if (h.pb.isIndeterminate) h.pb.isIndeterminate = false
-                        if (h.pb.progress != pInt) h.pb.progress = pInt
-                    } else if (h.pb.visibility != View.GONE) {
-                        h.pb.visibility = View.GONE
-                    }
-                }
-                else -> if (h.pb.visibility != View.GONE) h.pb.visibility = View.GONE
             }
 
             if (stateChanged) {
-                val pauseVis =
-                    if (e.state == DownloadQueue.State.QUEUED || e.state == DownloadQueue.State.RUNNING) View.VISIBLE
-                    else View.GONE
-                val resumeVis = if (e.state == DownloadQueue.State.PAUSED) View.VISIBLE else View.GONE
-                val cancelVis =
-                    if (e.state == DownloadQueue.State.DONE || e.state == DownloadQueue.State.FAILED) View.GONE
-                    else View.VISIBLE
-
-                if (h.pause.visibility != pauseVis) h.pause.visibility = pauseVis
-                if (h.resume.visibility != resumeVis) h.resume.visibility = resumeVis
-                if (h.cancel.visibility != cancelVis) h.cancel.visibility = cancelVis
+                h.vb.tvQueuePause.showIf(e.state == DownloadQueue.State.QUEUED || e.state == DownloadQueue.State.RUNNING)
+                h.vb.tvQueueResume.showIf(e.state == DownloadQueue.State.PAUSED)
+                h.vb.tvQueueRetry.showIf(e.state == DownloadQueue.State.FAILED)
+                h.vb.tvQueueCancel.showIf(e.state != DownloadQueue.State.DONE && e.state != DownloadQueue.State.FAILED)
             }
         }
     }

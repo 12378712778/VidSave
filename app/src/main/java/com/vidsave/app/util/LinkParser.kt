@@ -74,7 +74,7 @@ object LinkParser {
         "rumble.com", "dailymotion.com", "nicovideo.jp", "acfun.cn"
     )
 
-    private val X_STATUS_RE = Regex("""/(?:[^/]+|i)/status/\d+""", RegexOption.IGNORE_CASE)
+    private val X_STATUS_RE = Regex("""/(?:[^/]+|i|i/web)/status(?:es)?/\d+""", RegexOption.IGNORE_CASE)
     private val TG_POST_RE =
         Regex("""^/(?:c/\d+/\d+|s/[a-z0-9_]+/\d+|[a-z0-9_]{3,}/\d+)(?:/|$)""", RegexOption.IGNORE_CASE)
     private val VIMEO_VIDEO_RE =
@@ -94,6 +94,8 @@ object LinkParser {
         "video", "watch", "clip", "mp4", "m3u8", "reel"
     )
     private val GLOBAL_TRACKING_PARAM_KEYS = hashSetOf("spm", "fbclid", "igshid", "si", "feature")
+    private val WEB_HLS_SITE_RE = Regex("""^(?:[a-z0-9-]+\.)?example-media\.[a-z]{2,10}$""", RegexOption.IGNORE_CASE)
+    private val VIDEO_CODE_RE = Regex("""(?<![a-z0-9])([a-z]{2,8}[0-9]{0,3}-(?:ppv-)?\d{3,8})(?![a-z0-9])""", RegexOption.IGNORE_CASE)
 
     /** 从一段文本（比如分享出来的整段话）里抠出第一个链接 */
     fun firstUrl(text: String?): String? {
@@ -206,11 +208,14 @@ object LinkParser {
         if ((rawHost in SHORT_VIDEO_HOSTS || baseHost in SHORT_VIDEO_HOSTS) && path.length > 1) {
             return VideoConfidence.HIGH
         }
+        if (WEB_HLS_SITE_RE.matches(rawHost) && path.length > 1) {
+            return VideoConfidence.HIGH
+        }
 
+        if (isXOrTwitterHost(rawHost)) {
+            return if (X_STATUS_RE.containsMatchIn(path)) VideoConfidence.HIGH else VideoConfidence.IGNORE
+        }
         when (baseHost) {
-            "x.com", "twitter.com", "vxtwitter.com", "fxtwitter.com", "fixupx.com" -> {
-                return if (X_STATUS_RE.containsMatchIn(path)) VideoConfidence.HIGH else VideoConfidence.IGNORE
-            }
             "t.me", "telegram.me" -> {
                 return if (TG_POST_RE.containsMatchIn(path)) VideoConfidence.HIGH else VideoConfidence.IGNORE
             }
@@ -316,9 +321,7 @@ object LinkParser {
         val uri = parseUri(normalizedUrl) ?: return normalizedUrl.lowercase(Locale.ROOT)
         val host = (uri.host ?: "").lowercase(Locale.ROOT)
         val baseHost = stripHostPrefix(host)
-        val isXHost = baseHost == "x.com" || baseHost.endsWith(".x.com") ||
-            baseHost == "twitter.com" || baseHost.endsWith(".twitter.com") ||
-            baseHost == "vxtwitter.com" || baseHost == "fxtwitter.com" || baseHost == "fixupx.com"
+        val isXHost = isXOrTwitterHost(baseHost)
         val isYouTubeHost = baseHost == "youtube.com" || baseHost.endsWith(".youtube.com") ||
             baseHost == "youtu.be"
         val path = (uri.rawPath ?: "").trimEnd('/')
@@ -440,18 +443,32 @@ object LinkParser {
         else -> host
     }
 
-    private fun isLocalHost(host: String): Boolean =
-        host == "localhost" || host.startsWith("127.") || host.startsWith("192.168.") ||
-            host.startsWith("10.") || host.endsWith(".local")
+    /** 仅识别官方 x.com / twitter.com 主域及子域（用于 Cookie 作用域与登录态白名单） */
+    fun isOfficialXOrTwitterHost(host: String?): Boolean {
+        val h = host?.trim()?.trimStart('.')?.trimEnd('.')?.lowercase(Locale.ROOT).orEmpty()
+        if (h.isEmpty()) return false
+        return h == "x.com" || h.endsWith(".x.com") ||
+            h == "twitter.com" || h.endsWith(".twitter.com")
+    }
+
+    /** 识别 X / Twitter 主域、子域及常用分享代理域（vxtwitter / fxtwitter / fixupx） */
+    fun isXOrTwitterHost(host: String?): Boolean {
+        val h = host?.trim()?.trimStart('.')?.trimEnd('.')?.lowercase(Locale.ROOT).orEmpty()
+        if (h.isEmpty()) return false
+        return isOfficialXOrTwitterHost(h) ||
+            h == "vxtwitter.com" || h.endsWith(".vxtwitter.com") ||
+            h == "fxtwitter.com" || h.endsWith(".fxtwitter.com") ||
+            h == "fixupx.com" || h.endsWith(".fixupx.com")
+    }
+
+    internal fun isLocalHost(host: String): Boolean = NetClient.isPrivateOrLocalHost(host)
 
     fun kindOf(url: String): Kind {
         val u = normalize(url)
         val uri = parseUri(u)
         val host = (uri?.host ?: "").lowercase(Locale.ROOT)
         return when {
-            host == "x.com" || host.endsWith(".x.com") -> Kind.X
-            host == "twitter.com" || host.endsWith(".twitter.com") -> Kind.X
-            host == "t.co" || host.endsWith(".t.co") -> Kind.X
+            isXOrTwitterHost(host) || host == "t.co" || host.endsWith(".t.co") -> Kind.X
             host == "t.me" || host == "telegram.me" -> Kind.TELEGRAM
             else -> {
                 val path = (uri?.rawPath ?: u.substringBefore('?')).lowercase(Locale.ROOT)
@@ -489,6 +506,15 @@ object LinkParser {
         }
     }
 
-    /** X 的视频直链长这样，能直接给下载器 */
-    fun isTwitterVideoHost(url: String): Boolean = isTwitterVideoHostName(hostOf(url))
+    /** 纯网页 HLS 站点（如 example-media.* 含镜像域名）：跳过无效 yt-dlp，直接走 HLS 嗅探通道 */
+    fun isWebHlsSite(url: String): Boolean {
+        val host = parseUri(normalize(url))?.host?.lowercase(Locale.ROOT) ?: return false
+        return WEB_HLS_SITE_RE.matches(host)
+    }
+
+    /** 从链接路径或标题中提取干净番号/编号（如 fc2-ppv-4413473），用作兜底文件名 */
+    fun extractVideoCode(text: String?): String? {
+        if (text.isNullOrBlank()) return null
+        return VIDEO_CODE_RE.find(text)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)
+    }
 }

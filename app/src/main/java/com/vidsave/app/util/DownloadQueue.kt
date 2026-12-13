@@ -2,6 +2,11 @@ package com.vidsave.app.util
 
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 下载任务队列 + 状态机（纯 JVM，可单测）。
@@ -10,10 +15,20 @@ import kotlinx.coroutines.flow.MutableSharedFlow
  * - 维护 `QUEUED / RUNNING / PAUSED / DONE / FAILED` 五态与并发槽位（由 [maxConcurrent] 控制）
  * - 单任务暂停 / 继续 / 取消；取消后留下 tombstone，runner 靠 [isCancelled] 决定要不要清残片
  * - 每次状态变化都在锁内原子发射一份不可变快照，消除并发乱序覆盖 UI
+ * - 可选轻量 JSON 持久化：将未完成的 `QUEUED / PAUSED`（含 `vaultId`）异步原子落盘，进程重启后可 [restorePersisted] 恢复断点
  *
  * 这里**不碰** Android API，也不负责真正下载；调度与执行分别由 Service / DownloadEngine 承担。
  */
-class DownloadQueue(maxConcurrent: Int = 3) {
+class DownloadQueue(
+    maxConcurrent: Int = 3,
+    storeFile: File? = null
+) {
+
+    companion object {
+        private val persistExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "vidsave-queue-io").apply { isDaemon = true }
+        }
+    }
 
     @Volatile
     var maxConcurrent: Int = maxConcurrent.coerceIn(1, 3)
@@ -49,6 +64,11 @@ class DownloadQueue(maxConcurrent: Int = 3) {
     private val entries = LinkedHashMap<Int, Entry>()
     private val cancelledIds = HashSet<Int>()
     private var nextId = 1
+    private val persistGen = AtomicLong(0L)
+
+    @Volatile
+    private var storeFile: File? = storeFile
+    private var restored = false
 
     /** replay = 1：新订阅者（比如旋转后的 Activity）能立刻拿到当前队列全貌 */
     val updates = MutableSharedFlow<List<Entry>>(
@@ -56,6 +76,58 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
+
+    /** 绑定持久化文件（供全局单例在 App.onCreate / Service.onCreate 时幂等挂载，不影响无参构造与纯内存单测） */
+    fun attachPersistence(file: File) {
+        synchronized(lock) {
+            if (storeFile?.absolutePath != file.absolutePath) {
+                storeFile = file
+                restored = false
+            }
+        }
+    }
+
+    /**
+     * 进程重启后从持久化文件恢复未完成的 QUEUED / PAUSED 任务（幂等：同一持久化文件仅首次恢复）。
+     * 统一恢复为 PAUSED 状态，避免冷启动重启后无调度器拉起导致任务永久卡在 QUEUED 无法 resume()。
+     * @return 本次恢复的任务数量
+     */
+    fun restorePersisted(): Int = synchronized(lock) {
+        val file = storeFile ?: return 0
+        if (restored) return 0
+        restored = true
+        if (!file.isFile || file.length() == 0L) return 0
+        val raw = runCatching { file.readText() }.getOrNull() ?: return 0
+        if (raw.isBlank()) return 0
+
+        val existingKeys = entries.values.mapTo(HashSet()) { it.task.url to it.task.directUrl }
+        var added = 0
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val url = o.optString("url").trim()
+                if (url.isBlank()) continue
+                val directUrl = o.optString("directUrl").takeIf { it.isNotBlank() }
+                if (!existingKeys.add(url to directUrl)) continue
+                val task = Task(
+                    id = nextId++,
+                    url = url,
+                    referer = o.optString("referer").takeIf { it.isNotBlank() },
+                    useCookies = o.optBoolean("useCookies", false),
+                    hint = o.optString("hint").takeIf { it.isNotBlank() },
+                    directUrl = directUrl,
+                    vaultId = o.optString("vaultId").takeIf { it.isNotBlank() }
+                )
+                entries[task.id] = Entry(task, State.PAUSED, detail = "已暂停")
+                added++
+            }
+        }
+        if (added > 0) {
+            updates.tryEmit(snapshotLocked())
+        }
+        added
+    }
 
     fun enqueue(
         url: String,
@@ -68,6 +140,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         entries[task.id] = Entry(task, State.QUEUED)
         cancelledIds.remove(task.id)
         updates.tryEmit(snapshotLocked())
+        persistLocked()
         task
     }
 
@@ -85,6 +158,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
             }
             if (added.isNotEmpty()) {
                 updates.tryEmit(snapshotLocked())
+                persistLocked()
             }
             added
         }
@@ -99,6 +173,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         val e = entries.values.firstOrNull { it.state == State.QUEUED } ?: return null
         entries[e.id] = e.copy(state = State.RUNNING, detail = "开始下载")
         updates.tryEmit(snapshotLocked())
+        persistLocked()
         e.task
     }
 
@@ -120,18 +195,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
             if (e.task.vaultId != null) return
             entries[id] = e.copy(task = e.task.copy(vaultId = vaultId))
             updates.tryEmit(snapshotLocked())
-        }
-    }
-
-    /** 嗅探到真实页面标题后刷新队列卡片显示，避免一直显示乱码 ID */
-    fun updateTitle(id: Int, title: String) {
-        val clean = title.trim()
-        if (clean.isBlank()) return
-        synchronized(lock) {
-            val e = entries[id] ?: return
-            if (e.task.hint == clean) return
-            entries[id] = e.copy(task = e.task.copy(hint = clean))
-            updates.tryEmit(snapshotLocked())
+            persistLocked()
         }
     }
 
@@ -141,6 +205,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
             if (e.state != State.RUNNING) return
             entries[id] = e.copy(state = State.DONE, progress = 100f, detail = "已完成")
             updates.tryEmit(snapshotLocked())
+            persistLocked()
         }
     }
 
@@ -150,7 +215,24 @@ class DownloadQueue(maxConcurrent: Int = 3) {
             if (e.state != State.RUNNING) return
             entries[id] = e.copy(state = State.FAILED, detail = message, error = message)
             updates.tryEmit(snapshotLocked())
+            persistLocked()
         }
+    }
+
+    /** 前台服务拉起失败等异常场景：将所有待跑/运行中任务统一标记失败 */
+    fun failAllActive(message: String): Int = synchronized(lock) {
+        var count = 0
+        for ((id, e) in entries) {
+            if (e.state == State.QUEUED || e.state == State.RUNNING) {
+                entries[id] = e.copy(state = State.FAILED, detail = message, error = message)
+                count++
+            }
+        }
+        if (count > 0) {
+            updates.tryEmit(snapshotLocked())
+            persistLocked()
+        }
+        count
     }
 
     /** 排队中或下载中的任务都能暂停；下载中的任务由 Service 断掉协程与 yt-dlp 进程 */
@@ -159,6 +241,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         if (e.state != State.QUEUED && e.state != State.RUNNING) return false
         entries[id] = e.copy(state = State.PAUSED, detail = "已暂停")
         updates.tryEmit(snapshotLocked())
+        persistLocked()
         true
     }
 
@@ -175,6 +258,25 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         }
         if (changed) {
             updates.tryEmit(snapshotLocked())
+            persistLocked()
+        }
+        paused
+    }
+
+    /** 将所有 RUNNING 与 QUEUED 任务一并转为 PAUSED，防止服务超时或销毁后遗留 QUEUED 孤儿任务 */
+    fun pauseAllActive(): List<Task> = synchronized(lock) {
+        val paused = ArrayList<Task>()
+        var changed = false
+        for ((id, e) in entries) {
+            if (e.state == State.RUNNING || e.state == State.QUEUED) {
+                entries[id] = e.copy(state = State.PAUSED, detail = "已暂停")
+                paused.add(e.task)
+                changed = true
+            }
+        }
+        if (changed) {
+            updates.tryEmit(snapshotLocked())
+            persistLocked()
         }
         paused
     }
@@ -184,6 +286,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         if (e.state != State.PAUSED) return false
         entries[id] = e.copy(state = State.QUEUED, detail = "等待继续")
         updates.tryEmit(snapshotLocked())
+        persistLocked()
         true
     }
 
@@ -194,6 +297,17 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         entries.remove(id)
         cancelledIds.add(id)
         updates.tryEmit(snapshotLocked())
+        persistLocked()
+        true
+    }
+
+    /** 仅移除已终结（FAILED / DONE）的条目，供失败重试清僵尸项使用，不触碰活跃任务 */
+    fun removeTerminal(id: Int): Boolean = synchronized(lock) {
+        val e = entries[id] ?: return false
+        if (e.state != State.FAILED && e.state != State.DONE) return false
+        entries.remove(id)
+        updates.tryEmit(snapshotLocked())
+        persistLocked()
         true
     }
 
@@ -206,6 +320,7 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         }
         entries.clear()
         updates.tryEmit(snapshotLocked())
+        persistLocked()
         running
     }
 
@@ -223,6 +338,27 @@ class DownloadQueue(maxConcurrent: Int = 3) {
     fun entryOf(id: Int): Entry? = synchronized(lock) { entries[id] }
 
     fun snapshot(): List<Entry> = synchronized(lock) { snapshotLocked() }
+
+    /**
+     * 收集队列中活跃任务的源链接与非空直链。
+     * @param includePaused 为 true 时包含 QUEUED / RUNNING / PAUSED；为 false 时仅包含 QUEUED / RUNNING。
+     */
+    fun activeUrls(includePaused: Boolean = true): Set<String> = synchronized(lock) {
+        val urls = HashSet<String>()
+        for (e in entries.values) {
+            val isActive = e.state == State.QUEUED ||
+                e.state == State.RUNNING ||
+                (includePaused && e.state == State.PAUSED)
+            if (isActive) {
+                urls.add(e.task.url)
+                e.task.directUrl?.let { urls.add(it) }
+            }
+        }
+        urls
+    }
+
+    /** 仅收集当前在途（QUEUED / RUNNING）任务的源链接与非空直链，不包含 PAUSED */
+    fun inFlightUrls(): Set<String> = activeUrls(includePaused = false)
 
     fun queuedCount(): Int = synchronized(lock) {
         entries.values.count { it.state == State.QUEUED }
@@ -243,9 +379,75 @@ class DownloadQueue(maxConcurrent: Int = 3) {
         }
     }
 
-    fun clearDone() = removeFinished()
+    /** 仅供单测等待异步持久化写盘全部完成 */
+    internal fun flushPersistenceForTest() {
+        persistExecutor.submit {}.get()
+    }
 
     private fun runningCountLocked(): Int = entries.values.count { it.state == State.RUNNING }
 
     private fun snapshotLocked(): List<Entry> = ArrayList(entries.values)
+
+    /**
+     * 非阻塞原子落盘：锁内仅完成 JSON 快照序列化，实际磁盘写入投递至单线程 IO 执行器，
+     * 避免 UI 线程调用 startBatch/pause/cancel 时在锁内阻塞主线程。
+     * 仅持久化未完成任务（RUNNING 记作 PAUSED，进程意外退出后下次启动可接续断点）。
+     */
+    private fun persistLocked() {
+        val target = storeFile ?: return
+        val persistable = entries.values.filter {
+            it.state == State.QUEUED || it.state == State.PAUSED || it.state == State.RUNNING
+        }
+        val json: String? = if (persistable.isEmpty()) {
+            null
+        } else {
+            runCatching {
+                val arr = JSONArray()
+                for (e in persistable) {
+                    val persistedState = if (e.state == State.QUEUED) State.QUEUED else State.PAUSED
+                    arr.put(
+                        JSONObject().apply {
+                            put("url", e.task.url)
+                            if (e.task.referer != null) put("referer", e.task.referer)
+                            put("useCookies", e.task.useCookies)
+                            if (e.task.hint != null) put("hint", e.task.hint)
+                            if (e.task.directUrl != null) put("directUrl", e.task.directUrl)
+                            if (e.task.vaultId != null) put("vaultId", e.task.vaultId)
+                            put("state", persistedState.name)
+                        }
+                    )
+                }
+                arr.toString()
+            }.getOrNull() ?: return
+        }
+        val gen = persistGen.incrementAndGet()
+        persistExecutor.execute {
+            writeSnapshotAtomically(target, json, gen)
+        }
+    }
+
+    private fun writeSnapshotAtomically(target: File, json: String?, expectedGen: Long) {
+        if (persistGen.get() != expectedGen) return
+        runCatching {
+            if (json == null) {
+                if (target.exists()) target.delete()
+                return
+            }
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp.${System.nanoTime()}")
+            try {
+                tmp.writeText(json)
+                if (!tmp.renameTo(target)) {
+                    if (target.exists()) target.delete()
+                    if (!tmp.renameTo(target)) {
+                        target.writeText(json)
+                        tmp.delete()
+                    }
+                }
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
+            }
+        }
+    }
 }

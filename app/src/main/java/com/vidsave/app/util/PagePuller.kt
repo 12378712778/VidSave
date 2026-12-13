@@ -4,12 +4,16 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -19,10 +23,16 @@ import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 
 /**
@@ -53,14 +63,32 @@ object PagePuller {
     private const val IDLE_TIMEOUT_MS = 90_000L
     private const val PAGE_TIMEOUT_MS = 30_000L
     private const val PROGRESS_EVERY_MS = 500L
+    private const val INJECT_RETRY_INTERVAL_MS = 8_000L
+    private const val MAX_INJECT_RETRIES = 2
+    private const val MSG_QUEUE_CAPACITY = 32
+    private const val MSG_MAX_PENDING_BYTES = 48L * 1024 * 1024
+    /** JS 侧未确认消息字节上限（与 Kotlin 侧统一按 JSON 字符串 UTF-16 length * 2 口径计量，留 12MB 余量） */
+    private const val JS_MAX_UNACKED_MSG_BYTES = 36L * 1024 * 1024
 
     /** 小于这个就算「可疑的小播放列表」，日志里要明确说出来 */
     private const val SMALL_SEGMENTS = 8
     private const val SHORT_SECONDS = 10.0
 
     private val SECOND_LEVEL_TLDS = setOf(
-        "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn",
-        "com.tw", "com.hk", "co.jp", "com.au"
+        // 常见国家/地区二级公共后缀
+        "co.uk", "org.uk", "ac.uk", "gov.uk",
+        "co.jp", "ne.jp", "or.jp", "go.jp",
+        "co.kr", "or.kr",
+        "com.cn", "net.cn", "org.cn", "gov.cn",
+        "com.tw", "org.tw",
+        "com.hk", "org.hk",
+        "com.au", "net.au", "org.au",
+        "co.nz", "com.sg", "com.my", "com.br", "com.mx", "co.in", "com.tr",
+        // 常见多租户托管平台公共后缀（避免不同租户被误判同站）
+        "pages.dev", "github.io", "workers.dev", "netlify.app", "vercel.app",
+        "herokuapp.com", "blogspot.com", "appspot.com", "cloudfront.net",
+        "azurewebsites.net", "firebaseapp.com", "web.app", "r2.dev",
+        "fly.dev", "onrender.com", "repl.co"
     )
 
     private val secureRandom = SecureRandom()
@@ -81,6 +109,53 @@ object PagePuller {
      * 校验当前 WebView 页面 URL 与目标页面是否属于同一主域/目标站点，
      * 防止重定向到第三方广告域后注入 pullJs 泄漏 nonce。
      */
+    internal fun anchorInjectedAt(current: Long, now: Long): Long =
+        if (current == 0L) now else current
+
+    /**
+     * 判断是否应触发脚本重注：
+     * - 仅在页面已加载、尚未收到首条播放列表元信息（bridgeCount == 0）且已完成过首次注入时才重试；
+     * - 使用独立的 lastInjectAttemptAt 控制 8 秒重试节流，并限制最大重试次数（默认最多重注 2 次，总计 3 次），
+     *   避免 injectedAt 锚定首次时间后在 8 秒后每 500ms 狂注脚本。
+     */
+    internal fun shouldRetryInject(
+        pageLoaded: Boolean,
+        bridgeCount: Int,
+        injectedAt: Long,
+        lastInjectAttemptAt: Long,
+        injectRetries: Int,
+        now: Long,
+        retryIntervalMs: Long = INJECT_RETRY_INTERVAL_MS,
+        maxRetries: Int = MAX_INJECT_RETRIES
+    ): Boolean {
+        if (!pageLoaded || bridgeCount != 0) return false
+        if (injectedAt <= 0L || lastInjectAttemptAt <= 0L) return false
+        if (injectRetries >= maxRetries) return false
+        return now - lastInjectAttemptAt > retryIntervalMs
+    }
+
+    /** 明确白名单镜像家族：仅允许同主域或同家族内跨 TLD 重定向，禁止任意 SLD 同名域放行 */
+    private val ALLOWED_MIRROR_FAMILIES: List<Set<String>> = listOf(
+        setOf("media.example.org", "media.example.net"),
+        setOf("video.example.com", "video.example.net")
+    )
+
+    internal fun isAllowedMirrorRedirect(currentHost: String?, targetHost: String?): Boolean {
+        val cur = currentHost?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        val req = targetHost?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        if (cur.isEmpty() || req.isEmpty()) return false
+        if (WebViewExtractor.isSameSiteHost(cur, req)) return true
+        val curBase = registrableHost(cur)
+        val reqBase = registrableHost(req)
+        return ALLOWED_MIRROR_FAMILIES.any { family -> curBase in family && reqBase in family }
+    }
+
+    internal fun isLocalDebugUrl(url: String?): Boolean {
+        val host = runCatching { URI(url.orEmpty()).host?.lowercase(Locale.ROOT)?.trim('[', ']', '.') }
+            .getOrNull() ?: return false
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+
     internal fun isSameTargetSite(currentUrl: String?, targetUrl: String): Boolean {
         if (currentUrl.isNullOrBlank()) return false
         val curUri = runCatching { URI(currentUrl) }.getOrNull() ?: return false
@@ -97,7 +172,14 @@ object PagePuller {
         return curBase.isNotEmpty() && curBase == tgtBase
     }
 
-    private fun registrableHost(host: String): String {
+    private fun isIpLiteral(host: String): Boolean {
+        if (host.contains(':')) return true
+        val parts = host.split('.')
+        return parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } }
+    }
+
+    internal fun registrableHost(host: String): String {
+        if (isIpLiteral(host)) return host
         val parts = host.split('.').filter { it.isNotEmpty() }
         if (parts.size < 2) return host
         val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
@@ -106,6 +188,24 @@ object PagePuller {
         } else {
             lastTwo
         }
+    }
+
+    private fun allowedOriginRulesFor(pageUrl: String): Set<String> {
+        val uri = runCatching { URI(pageUrl) }.getOrNull() ?: return emptySet()
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return emptySet()
+        if (scheme != "http" && scheme != "https") return emptySet()
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return emptySet()
+        val portSuffix = if (uri.port != -1) ":${uri.port}" else ""
+        val rules = LinkedHashSet<String>()
+        rules += "$scheme://$host$portSuffix"
+        if (!isIpLiteral(host)) {
+            val base = registrableHost(host)
+            if (base.contains('.') && base !in SECOND_LEVEL_TLDS) {
+                rules += "$scheme://$base$portSuffix"
+                rules += "$scheme://*.$base$portSuffix"
+            }
+        }
+        return rules
     }
 
     private fun computeMaxBytes(out: File): Long {
@@ -119,8 +219,8 @@ object PagePuller {
     }
 
     /**
-     * 页面 JS 通过它把分片交给本机。方法跑在 WebView 的 JS 线程上，不是主线程，
-     * 所以直接写文件没问题。
+     * 页面 JS 通过它把分片交给本机。方法跑在 WebView 的 JS 线程或专用消息写盘线程上，
+     * 不是主线程，所以直接写文件没问题。
      */
     class Bridge(
         private val out: File,
@@ -199,20 +299,7 @@ object PagePuller {
                 try {
                     val o = JSONObject(infoJson)
                     count = o.optInt("count", 0)
-                    val k = o.optJSONObject("key")
-                    if (k != null) {
-                        keyMethod = k.optString("method", "NONE").uppercase()
-                        val decodedKey = Base64.decode(k.optString("b64", ""), Base64.DEFAULT)
-                        key = decodedKey
-                        if (decodedKey.size == 16 && keyMethod.startsWith("AES-128")) {
-                            keySpec = SecretKeySpec(decodedKey, "AES")
-                        }
-                        // 同样的问题：没写 IV 时是 JSON null，optString 会给字符串 "null"，
-                        // 丢进 hexToIv 直接 NumberFormatException。没 IV 就走「按分片序号推 IV」。
-                        val ivRaw = k.opt("iv")
-                        val iv = if (ivRaw is String) ivRaw.trim() else ""
-                        keyIv = if (iv.isBlank()) null else hexToIv(iv)
-                    }
+                    applyKeyLocked(o.optJSONObject("key"))
                     // 坑：JS 里没有 EXT-X-MAP 时传的是 `"init": null`，
                     // optString 会把它变成字符串 "null"，Base64 一解正好 3 个字节
                     // (9e e9 65)，直接糊在 .ts 开头，整条流就错位了。
@@ -256,6 +343,55 @@ object PagePuller {
         fun log(msg: String, nonce: String) {
             if (!isNonceValid(nonce)) return
             onLog(msg)
+        }
+
+        private fun applyKeyLocked(k: JSONObject?) {
+            if (k == null) {
+                keyMethod = "NONE"
+                key = null
+                keySpec = null
+                keyIv = null
+                return
+            }
+            keyMethod = k.optString("method", "NONE").uppercase(Locale.ROOT)
+            if (keyMethod == "NONE") {
+                key = null
+                keySpec = null
+                keyIv = null
+                return
+            }
+            val decodedKey = Base64.decode(k.optString("b64", ""), Base64.DEFAULT)
+            key = decodedKey
+            keySpec = if (decodedKey.size == 16 && keyMethod.startsWith("AES-128")) {
+                SecretKeySpec(decodedKey, "AES")
+            } else {
+                null
+            }
+            // 同样的问题：没写 IV 时是 JSON null，optString 会给字符串 "null"，
+            // 丢进 hexToIv 直接 NumberFormatException。没 IV 就走「按分片序号推 IV」。
+            val ivRaw = k.opt("iv")
+            val iv = if (ivRaw is String) ivRaw.trim() else ""
+            keyIv = if (iv.isBlank()) null else hexToIv(iv)
+        }
+
+        /** 滑动窗口或多密钥播放列表出现新 #EXT-X-KEY 时更新当前解密密钥 */
+        @JavascriptInterface
+        fun key(keyJson: String, nonce: String) {
+            if (!isNonceValid(nonce)) return
+            keyInternal(keyJson)
+        }
+
+        private fun keyInternal(keyJson: String) {
+            synchronized(ioLock) {
+                if (finished) return
+                try {
+                    val k = if (keyJson.isBlank()) null else JSONObject(keyJson)
+                    applyKeyLocked(k)
+                    lastAt = SystemClock.elapsedRealtime()
+                } catch (t: Throwable) {
+                    failInternal("密钥更新失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
+                }
+            }
         }
 
         /** 滑动窗口里分片总数会变，进度分母跟着更新 */
@@ -353,6 +489,14 @@ object PagePuller {
             }
         }
 
+        /** 原子终止写入并清理残片，避免迟到的 JS 回调在删文件后复活临时文件 */
+        fun cancelAndDrop() {
+            synchronized(ioLock) {
+                finished = true
+                dropPartialLocked()
+            }
+        }
+
         private fun dropPartialLocked() {
             closeQuietly()
             val len = out.length()
@@ -429,6 +573,35 @@ object PagePuller {
             iv[15] = seq.toByte()
             return iv
         }
+
+        /** 供 WebMessageListener 隔离通道转发 JSON 消息 */
+        internal fun dispatchMessage(raw: String?) {
+            dispatchMessageOp(raw)
+        }
+
+        /** 转发 JSON 消息并返回操作类型，供背压通道仅对分片消息回发 ACK */
+        internal fun dispatchMessageOp(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val nonce = obj.optString("nonce", "")
+            val op = obj.optString("op")
+            when (op) {
+                "start" -> start(obj.optString("info", ""), nonce)
+                "key" -> key(obj.optString("key", ""), nonce)
+                "log" -> log(obj.optString("msg", ""), nonce)
+                "total" -> total(obj.optInt("n", 0), nonce)
+                "seg" -> seg(
+                    index = obj.optInt("index", 0),
+                    b64 = obj.optString("b64", ""),
+                    seq = obj.optInt("seq", 0),
+                    status = obj.optInt("status", 200),
+                    nonce = nonce
+                )
+                "done" -> done(obj.optInt("n", 0), nonce)
+                "fail" -> fail(obj.optString("msg", ""), nonce)
+            }
+            return op
+        }
     }
 
     /**
@@ -448,58 +621,69 @@ object PagePuller {
     ): File? {
         val dynamicMaxBytes = withContext(Dispatchers.IO) { computeMaxBytes(out) }
         val nonce = generateNonce()
-        return withContext(Dispatchers.Main) {
-            suspendCancellableCoroutine { cont ->
+        val wakeTickRef = AtomicReference<(() -> Unit)?>(null)
+        val bridge = Bridge(
+            out = out,
+            onLog = onLog,
+            onProgress = onProgress,
+            onStateChanged = { wakeTickRef.get()?.invoke() },
+            expectedNonce = nonce,
+            maxBytes = dynamicMaxBytes
+        )
+        var resultFile: File? = null
+        try {
+            resultFile = withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine<File?> { cont ->
                 val handler = android.os.Handler(android.os.Looper.getMainLooper())
-                var wakeTick: (() -> Unit)? = null
-                val bridge = Bridge(
-                    out = out,
-                    onLog = onLog,
-                    onProgress = onProgress,
-                    onStateChanged = { wakeTick?.invoke() },
-                    expectedNonce = nonce,
-                    maxBytes = dynamicMaxBytes
-                )
                 val startedAt = SystemClock.elapsedRealtime()
                 val script = pullJs(playlistUrls, nonce)
+                val effectivePageUrl = AtomicReference(pageUrl)
 
                 var finished = false
                 var webView: WebView? = null
+                var usingWebMessageListener = false
+                var msgExecutor: ExecutorService? = null
                 var pageLoaded = false
                 var pageStartedAt = 0L
                 var loadedAt = 0L
                 var injectedAt = 0L
+                var lastInjectAttemptAt = 0L
+                var injectRetries = 0
                 var pageError: String? = null
+                val pendingMsgBytes = AtomicLong(0L)
+                val pageIsLocal = isLocalDebugUrl(pageUrl)
 
                 fun finish(result: File?) {
                     if (finished) return
                     finished = true
+                    wakeTickRef.set(null)
                     handler.removeCallbacksAndMessages(null)
-                    webView?.let { WindowSniffer.unmount(it) }
-                    runCatching {
-                        webView?.stopLoading()
-                        webView?.removeJavascriptInterface(BRIDGE)
-                        webView?.loadUrl("about:blank")
-                        webView?.destroy()
+                    webView?.let {
+                        WindowSniffer.unmount(it)
+                        WebViewExtractor.destroyWebViewSafely(
+                            it,
+                            jsBridgeName = BRIDGE,
+                            usingWebMessageListener = usingWebMessageListener,
+                            loadBlank = true
+                        )
                     }
                     webView = null
-                    // 没产出完整文件就把临时 .ts 删掉，切到 IO 避免主线程争抢 ioLock 触发 ANR
-                    if (result == null) {
-                        Dispatchers.IO.dispatch(EmptyCoroutineContext) {
-                            runCatching { bridge.dropPartial() }
-                        }
-                    }
+                    msgExecutor?.shutdownNow()
+                    msgExecutor = null
                     if (cont.isActive) cont.resume(result)
                 }
 
                 fun tryInjectScript(now: Long): Boolean {
                     val curUrl = runCatching { webView?.url }.getOrNull()
-                    if (!isSameTargetSite(curUrl, pageUrl)) {
+                    if (!isSameTargetSite(curUrl, effectivePageUrl.get())) {
                         onLog("当前页面已跳转到非目标站点（${curUrl?.take(80) ?: "unknown"}），拒绝注入拉片脚本")
                         finish(null)
                         return false
                     }
-                    injectedAt = now
+                    val isRetry = injectedAt > 0L
+                    injectedAt = anchorInjectedAt(injectedAt, now)
+                    lastInjectAttemptAt = now
+                    if (isRetry) injectRetries++
                     runCatching { webView?.evaluateJavascript(script, null) }
                     return true
                 }
@@ -537,7 +721,7 @@ object PagePuller {
                                 finish(null)
                             }
 
-                            bridge.written > 0L && now - bridge.lastAt > IDLE_TIMEOUT_MS -> {
+                            injectedAt > 0L && now - maxOf(injectedAt, bridge.lastAt) > IDLE_TIMEOUT_MS -> {
                                 onLog("页面内取分片卡住了（${IDLE_TIMEOUT_MS / 1000}s 没有新分片）")
                                 finish(null)
                             }
@@ -560,8 +744,16 @@ object PagePuller {
                                 // 页面加载完等 800ms 即启动（若遇 Cloudflare 401，JS 内置 tryText 会自动重试）
                                 if (pageLoaded && injectedAt == 0L && now - loadedAt > 800) {
                                     if (!tryInjectScript(now)) return
-                                } else if (pageLoaded && bridge.count == 0 && now - injectedAt > 8_000) {
-                                    // 上一轮还没开始就哑了，再催一次（JS 里有防重入）
+                                } else if (shouldRetryInject(
+                                        pageLoaded = pageLoaded,
+                                        bridgeCount = bridge.count,
+                                        injectedAt = injectedAt,
+                                        lastInjectAttemptAt = lastInjectAttemptAt,
+                                        injectRetries = injectRetries,
+                                        now = now
+                                    )
+                                ) {
+                                    // 上一轮还没开始就哑了，按 8 秒节流再催一次（最多重注 2 次，JS 里有防重入）
                                     if (!tryInjectScript(now)) return
                                 }
                                 handler.postDelayed(this, 500)
@@ -582,15 +774,141 @@ object PagePuller {
                 }
 
                 webView = wv
+                wv.settings.allowFileAccess = false
+                wv.settings.allowContentAccess = false
                 if (host != null) WindowSniffer.mount(host, wv)
-                wv.addJavascriptInterface(bridge, BRIDGE)
+
+                fun registerWebMessageListener(targetWv: WebView, targetUrl: String, replaceExisting: Boolean): Boolean {
+                    val rules = allowedOriginRulesFor(targetUrl)
+                    val exec = msgExecutor
+                    if (rules.isEmpty() || exec == null) return false
+                    if (replaceExisting) {
+                        runCatching { WebViewCompat.removeWebMessageListener(targetWv, BRIDGE) }
+                    }
+                    WebViewCompat.addWebMessageListener(
+                        targetWv,
+                        BRIDGE,
+                        rules
+                    ) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+                        if (!isMainFrame) return@addWebMessageListener
+                        if (!isSameTargetSite(sourceOrigin.toString(), effectivePageUrl.get())) return@addWebMessageListener
+                        val payload = message.data
+                        val payloadBytes = (payload?.length?.toLong() ?: 0L) * 2L
+                        if (!exec.isShutdown && !finished && !bridge.finished) {
+                            val nextPending = pendingMsgBytes.addAndGet(payloadBytes)
+                            if (nextPending > MSG_MAX_PENDING_BYTES) {
+                                pendingMsgBytes.addAndGet(-payloadBytes)
+                                onLog("页面拉片待处理消息超过内存上限（${MSG_MAX_PENDING_BYTES / (1024 * 1024)} MB），已触发背压保护")
+                                finish(null)
+                                return@addWebMessageListener
+                            }
+                            try {
+                                exec.execute {
+                                    var op: String? = null
+                                    try {
+                                        op = bridge.dispatchMessageOp(payload)
+                                    } finally {
+                                        pendingMsgBytes.addAndGet(-payloadBytes)
+                                        if (op == "seg" && !finished && !bridge.finished) {
+                                            handler.post {
+                                                if (!finished && !bridge.finished) {
+                                                    runCatching { replyProxy.postMessage("ack") }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (_: RejectedExecutionException) {
+                                pendingMsgBytes.addAndGet(-payloadBytes)
+                                if (!exec.isShutdown && !finished && !bridge.finished) {
+                                    onLog("页面拉片消息队列已满（$MSG_QUEUE_CAPACITY），已触发背压保护")
+                                    finish(null)
+                                }
+                            }
+                        }
+                    }
+                    return true
+                }
+
+                val originRules = allowedOriginRulesFor(pageUrl)
+                if (originRules.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                    msgExecutor = ThreadPoolExecutor(
+                        1,
+                        1,
+                        0L,
+                        TimeUnit.MILLISECONDS,
+                        ArrayBlockingQueue(MSG_QUEUE_CAPACITY),
+                        ThreadPoolExecutor.AbortPolicy()
+                    )
+                    usingWebMessageListener = registerWebMessageListener(wv, pageUrl, replaceExisting = false)
+                } else {
+                    wv.addJavascriptInterface(bridge, BRIDGE)
+                    usingWebMessageListener = false
+                }
+
                 wv.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
-                        val scheme = request?.url?.scheme?.lowercase()
-                        return scheme != null && scheme != "http" && scheme != "https"
+                        val reqUrl = request?.url?.toString()
+                        val scheme = request?.url?.scheme?.lowercase(Locale.ROOT)
+                        if (scheme != null && scheme != "http" && scheme != "https") return true
+                        if (request?.isForMainFrame == true && !isSameTargetSite(reqUrl, effectivePageUrl.get())) {
+                            val isRedirect = request.isRedirect
+                            val curUri = runCatching { URI(effectivePageUrl.get()) }.getOrNull()
+                            val curHost = curUri?.host?.lowercase(Locale.ROOT)
+                            val curScheme = curUri?.scheme?.lowercase(Locale.ROOT)
+                            val reqHost = runCatching { URI(reqUrl.orEmpty()).host?.lowercase(Locale.ROOT) }.getOrNull()
+                            // 仅放行同主域或明确白名单镜像家族跨 TLD 重定向（如 media.example.org -> media.example.net），严禁向任意第三方域重绑通信桥与注入 NONCE
+                            val isMirrorRedirect = isAllowedMirrorRedirect(curHost, reqHost)
+                            if (isRedirect && isMirrorRedirect && !reqUrl.isNullOrBlank() &&
+                                !WebViewExtractor.shouldBlockNavigation(
+                                    reqUrl,
+                                    curHost,
+                                    isForMainFrame = true,
+                                    isRedirect = true,
+                                    pageScheme = curScheme
+                                )
+                            ) {
+                                effectivePageUrl.set(reqUrl)
+                                if (usingWebMessageListener && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                                    runCatching { registerWebMessageListener(wv, reqUrl, replaceExisting = true) }
+                                }
+                                onLog("放行主帧镜像重定向：${reqUrl.take(80)}")
+                                return false
+                            }
+                            onLog("拦截跨域重定向：${reqUrl?.take(80) ?: "unknown"}")
+                            return true
+                        }
+                        if (request?.isForMainFrame == true && !reqUrl.isNullOrBlank()) {
+                            val curUri = runCatching { URI(effectivePageUrl.get()) }.getOrNull()
+                            val reqUri = runCatching { URI(reqUrl) }.getOrNull()
+                            val curScheme = curUri?.scheme?.lowercase(Locale.ROOT)
+                            val reqScheme = reqUri?.scheme?.lowercase(Locale.ROOT)
+                            val curPort = curUri?.port ?: -1
+                            val reqPort = reqUri?.port ?: -1
+                            if (curScheme != null && reqScheme != null && (curScheme != reqScheme || curPort != reqPort)) {
+                                val curHost = curUri.host?.lowercase(Locale.ROOT)
+                                if (WebViewExtractor.shouldBlockNavigation(
+                                        reqUrl,
+                                        curHost,
+                                        isForMainFrame = true,
+                                        isRedirect = request.isRedirect,
+                                        pageScheme = curScheme
+                                    )
+                                ) {
+                                    onLog("拦截主帧协议/端口异常跳转：${reqUrl.take(80)}")
+                                    return true
+                                }
+                                effectivePageUrl.set(reqUrl)
+                                if (usingWebMessageListener && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                                    runCatching { registerWebMessageListener(wv, reqUrl, replaceExisting = true) }
+                                }
+                                onLog("主帧同站协议/端口升级，已重绑通信桥：${reqUrl.take(80)}")
+                            }
+                        }
+                        return false
                     }
 
                     override fun shouldInterceptRequest(
@@ -598,23 +916,27 @@ object PagePuller {
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val rawUrl = request?.url?.toString() ?: return null
-                        val u = rawUrl.lowercase()
+                        val u = rawUrl.lowercase(Locale.ROOT)
+                        if (!pageIsLocal &&
+                            (u.startsWith("http://") || u.startsWith("https://")) &&
+                            !NetClient.isPublicHttpUrl(rawUrl)
+                        ) {
+                            return WebResourceResponse(
+                                "text/plain",
+                                "utf-8",
+                                403,
+                                "Forbidden",
+                                emptyMap(),
+                                java.io.ByteArrayInputStream(ByteArray(0))
+                            )
+                        }
                         // 严禁拦截伪装成 .png/.jpg/.gif 等图片后缀的 HLS 播放列表与媒体分片
-                        val looksLikeMedia = u.contains("/hls/") || u.contains("m3u8") ||
-                            u.contains("/api/hls/") || u.contains("/stream/") ||
-                            u.contains("auth=") || u.contains("exp=") ||
-                            u.contains("token=") || u.contains("sign=") ||
-                            playlistUrls.any { it.equals(rawUrl, ignoreCase = true) }
-                        if (looksLikeMedia) return null
-                        val path = u.substringBefore('?')
-                        val staticExt = path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
-                            path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg") ||
-                            path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") ||
-                            path.endsWith(".css") || path.endsWith(".ico")
-                        val adHost = u.contains("playhubconnect") || u.contains("bkcdn.net") ||
-                            u.contains("adnet-a") || u.contains("adnet-b") ||
-                            u.contains("doubleclick") || u.contains("googlesyndication")
-                        if (staticExt || adHost) {
+                        if (u.contains("/stream/") || playlistUrls.any { it.equals(rawUrl, ignoreCase = true) }) {
+                            return null
+                        }
+                        if (WebViewExtractor.shouldShortCircuitStaticRequest(rawUrl, request.requestHeaders) ||
+                            u.contains("playhubconnect") || u.contains("bkcdn.net")
+                        ) {
                             return WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
                         }
                         return null
@@ -654,6 +976,16 @@ object PagePuller {
                             pageError = "HTTP ${errorResponse?.statusCode}"
                         }
                     }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?
+                    ): Boolean {
+                        Log.w(TAG, "puller webview render process gone")
+                        onLog("浏览器渲染进程异常退出，已终止拉片")
+                        finish(null)
+                        return true
+                    }
                 }
 
                 cont.invokeOnCancellation { handler.post { finish(null) } }
@@ -666,20 +998,20 @@ object PagePuller {
                     return@suspendCancellableCoroutine
                 }
 
-                wakeTick = { handler.post { tick.run() } }
+                wakeTickRef.set { handler.post { tick.run() } }
                 handler.postDelayed(tick, 250)
+                }
+            }
+            return resultFile
+        } finally {
+            // 没产出完整文件时在返回前同步完成清理，杜绝迟到清理误删回退下载器复用的目标文件
+            if (resultFile == null) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { bridge.cancelAndDrop() }
+                }
             }
         }
     }
-
-    private fun jsQuote(s: String): String =
-        "\"" + s
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("\r", "\\r")
-            .replace("\n", "\\n")
-            .replace("\u2028", "\\u2028")
-            .replace("\u2029", "\\u2029") + "\""
 
     /**
      * 全部逻辑放在页面里：取播放列表 → 解析 → 取密钥/初始化段 → 并发 fetch 分片 → 严格按序交给本机。
@@ -690,7 +1022,7 @@ object PagePuller {
      * 或累计时长到 25 分钟。
      */
     private fun pullJs(urls: List<String>, nonce: String): String {
-        val arr = urls.joinToString(",") { jsQuote(it) }
+        val arr = urls.joinToString(",") { WebViewExtractor.jsQuote(it) }
         return """
 (function(){
   if (window.__vsPull) return 'busy';
@@ -699,11 +1031,75 @@ object PagePuller {
   var NONCE = "$nonce";
   var LIST = [$arr];
   var SEG_CONC = 10;
+  var MAX_UNACKED_SEGS = 8;
+  var MAX_BUFFERED_BYTES = 24 * 1024 * 1024;
+  var MAX_UNACKED_BYTES = $JS_MAX_UNACKED_MSG_BYTES;
   var began = false;
   var segIndex = 0;   // 跨轮次的全局分片下标，给进度和「前 3 个」日志用
   var fetched = 0;    // 已经交给本机的分片数
+  var keyCache = {};  // uri -> base64 key，支持滑动窗口与单列表密钥轮换
+  var activeKeySig = 'NONE||';
+  var HAS_PM = !!(VS && typeof VS.postMessage === 'function');
+  var unackedSegs = 0;
+  var unackedBytes = 0;
+  var unackedQueue = [];
+  var onAckCallbacks = [];
+  if (HAS_PM) {
+    VS.onmessage = function(ev){
+      var d = ev && ev.data;
+      if (d === 'ack') {
+        if (unackedSegs > 0) unackedSegs--;
+        if (unackedQueue.length > 0) {
+          unackedBytes -= unackedQueue.shift();
+          if (unackedBytes < 0) unackedBytes = 0;
+        }
+        var cbs = onAckCallbacks.splice(0, onAckCallbacks.length);
+        for (var k = 0; k < cbs.length; k++) {
+          try { cbs[k](); } catch (e) {}
+        }
+      }
+    };
+  }
 
-  function log(m){ try { VS.log(String(m), NONCE); } catch (e) {} }
+  function send(op, payload, legacyFn){
+    if (HAS_PM) {
+      payload.op = op;
+      payload.nonce = NONCE;
+      var wire = JSON.stringify(payload);
+      VS.postMessage(wire);
+      return wire.length * 2;
+    } else {
+      legacyFn();
+      return 0;
+    }
+  }
+  function vsStart(info){ send('start', {info:info}, function(){ VS.start(info, NONCE); }); }
+  function vsKey(keyJson){ send('key', {key:keyJson}, function(){ VS.key(keyJson, NONCE); }); }
+  function log(m){ try { var s = String(m); send('log', {msg:s}, function(){ VS.log(s, NONCE); }); } catch (e) {} }
+  function vsTotal(n){ send('total', {n:n}, function(){ VS.total(n, NONCE); }); }
+  function vsSeg(idx, data, seq, st){ return send('seg', {index:idx, b64:data, seq:seq, status:st}, function(){ VS.seg(idx, data, seq, st, NONCE); }); }
+  function vsDone(n){ send('done', {n:n}, function(){ VS.done(n, NONCE); }); }
+  function vsFail(msg){ var s = String(msg); send('fail', {msg:s}, function(){ VS.fail(s, NONCE); }); }
+
+  var PAGE_HOST = (function(){ try { return String(location.hostname || '').toLowerCase(); } catch(e){ return ''; } })();
+  var PAGE_IS_LOCAL = (PAGE_HOST === 'localhost' || PAGE_HOST === '127.0.0.1' || PAGE_HOST === '::1' || PAGE_HOST === '[::1]');
+  function isPrivateHost(h){
+    h = String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '').split('%')[0];
+    if (!h || h === 'localhost' || h.slice(-10) === '.localhost' || h === '::1' || h === '::' || h === '0.0.0.0') return true;
+    return /^(127\.|10\.|0\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(h) ||
+      (h.indexOf(':') >= 0 && /^(fc|fd|fe[89ab])/.test(h)) || /^::ffff:/i.test(h);
+  }
+  function assertSafeUrl(u){
+    var parsed;
+    try { parsed = new URL(u, location.href); } catch(e) { throw new Error('非法地址'); }
+    var proto = (parsed.protocol || '').toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:') throw new Error('不支持的协议: ' + proto);
+    if (!PAGE_IS_LOCAL && isPrivateHost(parsed.hostname)) {
+      throw new Error('拒绝访问内网或回环地址: ' + parsed.hostname);
+    }
+    return parsed.href;
+  }
+
   function b64(u8){
     var CH = 0x8000, parts = [];
     for (var i = 0; i < u8.length; i += CH) {
@@ -726,9 +1122,11 @@ object PagePuller {
   }
   function wait(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
   function fetchFlex(u){
-    return fetch(u, {credentials:'include'}).catch(function(){
+    var safeUrl;
+    try { safeUrl = assertSafeUrl(u); } catch(e) { return Promise.reject(e); }
+    return fetch(safeUrl, {credentials:'include'}).catch(function(){
       // CDN 返回 Access-Control-Allow-Origin: * 时，credentials:'include' 会直接抛 Failed to fetch
-      return fetch(u, {credentials:'omit'});
+      return fetch(safeUrl, {credentials:'omit'});
     });
   }
   function getText(u){
@@ -760,9 +1158,38 @@ object PagePuller {
     });
   }
 
+  function keySigOf(k){
+    if (!k || !k.method || k.method === 'NONE') return 'NONE||';
+    return k.method + '|' + (k.uri || '') + '|' + (k.iv || '');
+  }
+
+  function ensureKeysLoaded(segList){
+    var needed = [];
+    var seen = {};
+    for (var i = 0; i < segList.length; i++) {
+      var k = segList[i] && segList[i].key;
+      if (k && k.method && k.method !== 'NONE' && k.uri && !keyCache[k.uri] && !seen[k.uri]) {
+        seen[k.uri] = 1;
+        needed.push(k.uri);
+      }
+    }
+    if (!needed.length) return Promise.resolve();
+    var tasks = [];
+    for (var j = 0; j < needed.length; j++) {
+      (function(keyUrl){
+        tasks.push(
+          tryBytes(keyUrl, 2).then(function(g){
+            keyCache[keyUrl] = b64(new Uint8Array(g.ab));
+          })
+        );
+      })(needed[j]);
+    }
+    return Promise.all(tasks);
+  }
+
   function parse(body, base){
     var lines = body.split('\n');
-    var segs = [], variants = [], key = null, init = null;
+    var segs = [], variants = [], firstKey = null, curKey = null, init = null;
     var mediaSeq = 0, endlist = false, type = '', target = 0, duration = 0, lastInf = 0;
     for (var i = 0; i < lines.length; i++) {
       var l = lines[i].trim();
@@ -786,18 +1213,15 @@ object PagePuller {
       } else if (l.indexOf('#EXT-X-KEY') === 0) {
         var mm = /METHOD=([^,]+)/.exec(l);
         var mu = /URI="([^"]+)"/.exec(l);
-        var mv = /IV=0x([0-9a-fA-F]+)/.exec(l);
+        var mv = /IV=0x([0-9a-fA-F]+)/i.exec(l);
         var km = mm ? mm[1].replace(/\s+/g, '').toUpperCase() : 'NONE';
-        var ku = mu ? mu[1] : null;
+        var ku = mu ? abs(mu[1], base) : null;
         var kv = mv ? mv[1] : null;
-        if (km === 'NONE' && !ku) {
-          // 纯 METHOD=NONE：还没设过真密钥就当没看见，已经设过也不覆盖
-        } else if (key === null) {
-          key = {method: km, uri: ku, iv: kv};
-        } else if (key.method === km && key.uri === ku && key.iv === kv) {
-          // 同一把密钥在同段里重复声明：幂等跳过
+        if (km === 'NONE') {
+          curKey = {method: 'NONE', uri: null, iv: null};
         } else {
-          throw new Error('播放列表里有多个不同的密钥，暂不支持');
+          curKey = {method: km, uri: ku, iv: kv};
+          if (firstKey === null) firstKey = curKey;
         }
       } else if (l.indexOf('#EXT-X-MAP') === 0) {
         var mi = /URI="([^"]+)"/.exec(l);
@@ -805,12 +1229,12 @@ object PagePuller {
       } else if (l.indexOf('#EXTINF') === 0) {
         lastInf = parseFloat(val) || 0;
       } else if (l.charAt(0) !== '#') {
-        segs.push({uri: abs(l, base), seq: mediaSeq + segs.length, dur: lastInf});
+        segs.push({uri: abs(l, base), seq: mediaSeq + segs.length, dur: lastInf, key: curKey});
         duration += lastInf;
         lastInf = 0;
       }
     }
-    return {segs: segs, variants: variants, key: key, init: init, base: base,
+    return {segs: segs, variants: variants, key: firstKey, init: init, base: base,
             endlist: endlist, type: type, mediaSeq: mediaSeq, target: target, duration: duration};
   }
 
@@ -830,27 +1254,78 @@ object PagePuller {
     };
   }
 
-  // 有界并发拉分片 + 严格按序刷入本机桥（兼顾吞吐、内存上限与序号连续性）
+  // 有界并发拉分片 + 严格按序刷入本机桥（兼顾吞吐、内存上限、UTF-16 字节对齐背压、密钥轮换与序号连续性）
   function takeSegs(list){
     if (!list.length) return Promise.resolve();
+    return ensureKeysLoaded(list).then(function(){
     return new Promise(function(resolve, reject){
       var total = list.length;
       var nextLaunch = 0;
       var nextFlush = 0;
       var inFlight = 0;
+      var readyBytes = 0;
       var failed = false;
+      var ackWaiting = false;
       var ready = {};
+
+      function estimateWireUtf16Bytes(rawBytes){
+        // 与 Kotlin 侧 (payload.length * 2L) 对齐：Base64 膨胀约 4/3，叠加 JSON 外壳后乘以 2
+        var b64Len = Math.ceil(rawBytes / 3) * 4;
+        return (b64Len + 160) * 2;
+      }
+
+      function canSendSeg(nextWireBytes){
+        if (!HAS_PM) return true;
+        if (unackedSegs >= MAX_UNACKED_SEGS) return false;
+        if (unackedSegs > 0 && (unackedBytes + nextWireBytes) > MAX_UNACKED_BYTES) return false;
+        return true;
+      }
+
+      function onAckResume(){
+        ackWaiting = false;
+        if (failed) return;
+        flush();
+        pump();
+      }
 
       function flush(){
         while (!failed && Object.prototype.hasOwnProperty.call(ready, nextFlush)) {
+          var peek = ready[nextFlush];
+          var peekRawBytes = (peek && peek.ab && peek.ab.byteLength) ? peek.ab.byteLength : 0;
+          var estWireBytes = estimateWireUtf16Bytes(peekRawBytes);
+          if (!canSendSeg(estWireBytes)) {
+            if (!ackWaiting) {
+              ackWaiting = true;
+              onAckCallbacks.push(onAckResume);
+            }
+            return;
+          }
           var g = ready[nextFlush];
           delete ready[nextFlush];
+          var segBytes = peekRawBytes;
+          readyBytes -= segBytes;
+          if (readyBytes < 0) readyBytes = 0;
           var s = list[nextFlush];
           nextFlush++;
           var idx = segIndex++;
           fetched++;
           try {
-            VS.seg(idx, b64(new Uint8Array(g.ab)), s.seq, g.st, NONCE);
+            var segKeySig = keySigOf(s.key);
+            if (segKeySig !== activeKeySig) {
+              var kObj = (!s.key || !s.key.method || s.key.method === 'NONE')
+                ? {method: 'NONE', iv: null, b64: ''}
+                : {method: s.key.method, iv: s.key.iv, b64: keyCache[s.key.uri] || ''};
+              vsKey(JSON.stringify(kObj));
+              activeKeySig = segKeySig;
+              log('检测到 #EXT-X-KEY 密钥轮换：' + kObj.method);
+            }
+            var wireBytes = vsSeg(idx, b64(new Uint8Array(g.ab)), s.seq, g.st);
+            if (HAS_PM) {
+              var tracked = wireBytes > 0 ? wireBytes : estWireBytes;
+              unackedSegs++;
+              unackedBytes += tracked;
+              unackedQueue.push(tracked);
+            }
           } catch (e) {
             failed = true;
             reject(e);
@@ -863,7 +1338,9 @@ object PagePuller {
       }
 
       function pump(){
-        while (!failed && inFlight < SEG_CONC && nextLaunch < total && (nextLaunch - nextFlush) < SEG_CONC * 2) {
+        while (!failed && inFlight < SEG_CONC && nextLaunch < total &&
+               (nextLaunch - nextFlush) < SEG_CONC * 2 &&
+               (readyBytes < MAX_BUFFERED_BYTES || (nextLaunch === nextFlush && inFlight === 0))) {
           (function(slot){
             var s = list[slot];
             inFlight++;
@@ -871,6 +1348,7 @@ object PagePuller {
               inFlight--;
               if (failed) return;
               ready[slot] = g;
+              readyBytes += (g && g.ab && g.ab.byteLength) ? g.ab.byteLength : 0;
               flush();
               pump();
             }, function(e){
@@ -886,12 +1364,13 @@ object PagePuller {
 
       pump();
     });
+    });
   }
 
   // 滑动窗口：没有 ENDLIST 就每 4 秒重取一次，只补 seq 比 lastSeq 大的新分片
   function follow(url, lastSeq, durSoFar){
     var dry = 0;
-    function stop(msg){ log(msg); VS.done(0, NONCE); return null; }
+    function stop(msg){ log(msg); vsDone(0); return null; }
     function round(){
       if (dry >= 6) return stop('连续 6 轮没有新分片，按滑动窗口结束');
       if (durSoFar >= 1500) return stop('累计时长到 25 分钟上限，按滑动窗口结束');
@@ -899,12 +1378,15 @@ object PagePuller {
         return tryText(url, 2).then(function(g){
           var body = cleanM3u(g.text);
           if (body.indexOf('#EXTM3U') !== 0) throw new Error('重新取到的不是播放列表');
-          var q = parse(body, url);
+          var q = parse(body, g.finalUrl || url);
           var fresh = [], j;
           for (j = 0; j < q.segs.length; j++) {
             if (q.segs[j].seq > lastSeq) fresh.push(q.segs[j]);
           }
           if (!fresh.length) {
+            if (q.endlist) {
+              return stop('出现 #EXT-X-ENDLIST，取完了');
+            }
             dry++;
             return round();
           }
@@ -915,12 +1397,12 @@ object PagePuller {
           return takeSegs(fresh).then(function(){
             lastSeq = fresh[fresh.length - 1].seq;
             durSoFar += addDur;
-            VS.total(fetched, NONCE);
+            vsTotal(fetched);
             log('滑动窗口新增 ' + fresh.length + ' 个分片，累计 ' + fetched +
                 ' 个 / ' + Math.round(durSoFar) + ' 秒');
             if (q.endlist) {
               log('出现 #EXT-X-ENDLIST，取完了');
-              VS.done(0, NONCE);
+              vsDone(0);
               return null;
             }
             return round();
@@ -933,14 +1415,8 @@ object PagePuller {
 
   function proceed(p, diag){
     var info = {count: p.segs.length, key: null, init: null, diag: diag};
-    var tasks = [];
-    if (p.key && p.key.uri) {
-      tasks.push(
-        getBytes(abs(p.key.uri, p.base)).then(function(g){
-          info.key = {method: p.key.method, iv: p.key.iv, b64: b64(new Uint8Array(g.ab))};
-        })
-      );
-    }
+    var firstSegKey = (p.segs.length && p.segs[0].key) ? p.segs[0].key : p.key;
+    var tasks = [ensureKeysLoaded(p.segs)];
     if (p.init) {
       tasks.push(
         getBytes(abs(p.init, p.base)).then(function(g){
@@ -949,10 +1425,20 @@ object PagePuller {
       );
     }
     return Promise.all(tasks).then(function(){
+      if (firstSegKey && firstSegKey.method && firstSegKey.method !== 'NONE' && firstSegKey.uri) {
+        info.key = {
+          method: firstSegKey.method,
+          iv: firstSegKey.iv,
+          b64: keyCache[firstSegKey.uri] || ''
+        };
+        activeKeySig = keySigOf(firstSegKey);
+      } else {
+        activeKeySig = 'NONE||';
+      }
       began = true;
-      VS.start(JSON.stringify(info), NONCE);
+      vsStart(JSON.stringify(info));
       return takeSegs(p.segs).then(function(){
-        if (diag.endlist) { VS.done(p.segs.length, NONCE); return null; }
+        if (diag.endlist) { vsDone(p.segs.length); return null; }
         log('这份播放列表没有 #EXT-X-ENDLIST，按滑动窗口继续追（每 4 秒一轮，最多 6 轮无新增）');
         return follow(p.base, p.segs[p.segs.length - 1].seq, p.duration);
       });
@@ -1014,11 +1500,11 @@ object PagePuller {
   try {
     runAll(0).catch(function(e){
       window.__vsPull = 0;
-      VS.fail(String(e && e.message ? e.message : e), NONCE);
+      vsFail(String(e && e.message ? e.message : e));
     });
   } catch (e) {
     window.__vsPull = 0;
-    VS.fail(String(e && e.message ? e.message : e), NONCE);
+    vsFail(String(e && e.message ? e.message : e));
   }
   return 'started';
 })()

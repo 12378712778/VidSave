@@ -15,9 +15,11 @@ import com.vidsave.app.util.PagePuller
 import com.vidsave.app.util.VaultStore
 import com.vidsave.app.util.WindowSniffer
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -326,6 +328,7 @@ class VidSaveE2ETest {
         }
 
         val out = File(VaultStore.dir(ctx), "e2e_pull_${System.currentTimeMillis()}.ts")
+        val mp4 = File(VaultStore.dir(ctx), "e2e_pull_${System.currentTimeMillis()}.mp4")
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
             instr.waitForIdleSync()
@@ -362,17 +365,15 @@ class VidSaveE2ETest {
             )
 
             // 重封装成 mp4 再验时长
-            val mp4 = File(VaultStore.dir(ctx), "e2e_pull_${System.currentTimeMillis()}.mp4")
             val r = Mp4Mux.remuxToMp4(out, mp4)
             assertTrue("重封装失败：${r.message}，日志：\n$dump", r.ok)
             assertTrue("mp4 里没有画面轨", Mp4Mux.hasVideo(mp4))
             val secs = Mp4Mux.durationSeconds(mp4)
             assertTrue("时长只有 $secs 秒，不够 4 秒", secs >= 4.0)
             assertTrue("mp4 体积异常：${mp4.length()}", mp4.length() > 100_000L)
-
-            out.delete()
-            mp4.delete()
         } finally {
+            runCatching { out.delete() }
+            runCatching { mp4.delete() }
             scenario.close()
             server.close()
         }
@@ -431,10 +432,11 @@ class VidSaveE2ETest {
             }
             val dump = logs.joinToString("\n")
             assertNotNull("没写 IV 的播放列表应该能解开，日志：\n$dump", got)
-            assertEquals("解密后必须和母片逐字节一样", ts.size.toLong(), out.length())
+            assertEquals("解密后体积必须和母片一致", ts.size.toLong(), out.length())
+            assertArrayEquals("解密后必须和母片逐字节一样", ts, out.readBytes())
             assertTrue("没有画面轨，日志：\n$dump", Mp4Mux.hasVideo(out))
-            out.delete()
         } finally {
+            runCatching { out.delete() }
             scenario.close()
             server.close()
         }
@@ -489,6 +491,7 @@ class VidSaveE2ETest {
             val left = vaultDir.listFiles()?.filter { it.name.endsWith(".ts") } ?: emptyList()
             assertTrue("私密目录里不该留残片，实际还有：${left.map { it.name }}", left.isEmpty())
         } finally {
+            runCatching { out.delete() }
             scenario.close()
             server.close()
         }
@@ -499,32 +502,47 @@ class VidSaveE2ETest {
     @Test
     fun vaultStore_realMediaHeaderRoundtrip() {
         val ts = File(ctx.cacheDir, "e2e_src_${System.currentTimeMillis()}.ts")
-        ts.writeBytes(sampleTs())
-
         val mp4 = File(ctx.cacheDir, "e2e_src_${System.currentTimeMillis()}.mp4")
-        val r = Mp4Mux.remuxToMp4(ts, mp4)
-        assertTrue("先把真 TS 重封装成 mp4 失败：${r.message}", r.ok)
-        assertTrue("mp4 里没有画面轨", Mp4Mux.hasVideo(mp4))
-
         val id = VaultStore.newId()
         val inVault = File(VaultStore.dir(ctx), "$id.mp4")
-        mp4.copyTo(inVault, overwrite = true)
+        try {
+            ts.writeBytes(sampleTs())
+            val r = Mp4Mux.remuxToMp4(ts, mp4)
+            assertTrue("先把真 TS 重封装成 mp4 失败：${r.message}", r.ok)
+            assertTrue("mp4 里没有画面轨", Mp4Mux.hasVideo(mp4))
 
-        val item = VaultStore.register(ctx, id, inVault, "e2e-${id.take(6)}.mp4")
-        assertEquals("mp4", item.ext)
-        assertFalse(item.encrypted)
-        assertEquals("video/mp4", item.mime)
+            mp4.copyTo(inVault, overwrite = true)
 
-        val path = VaultStore.playablePath(ctx, item)
-        assertNotNull("真实 mp4 头应该能播（playablePath 不能返回 null）", path)
-        assertEquals(inVault.absolutePath, path)
+            val item = VaultStore.register(ctx, id, inVault, "e2e-${id.take(6)}.mp4")
+            assertEquals("mp4", item.ext)
+            assertTrue("新入库视频必须走 VSE3 加密落盘", item.encrypted)
+            assertEquals("video/mp4", item.mime)
+            assertFalse("加密完成后原明文文件必须被删除", inVault.exists())
 
-        assertTrue("列表里应该有这一条", VaultStore.all(ctx).any { it.id == id })
-        assertTrue("delete 应该删掉文件", VaultStore.delete(ctx, item))
-        assertFalse("文件应该真的没了", inVault.exists())
-        assertFalse("元数据也应清掉", VaultStore.all(ctx).any { it.id == id })
+            val storedFile = VaultStore.dataFile(ctx, item)
+            assertTrue("加密后的 .vse 文件必须存在", storedFile.isFile)
+            assertNull("VSE3 加密文件不应暴露明文 playablePath", VaultStore.playablePath(ctx, item))
 
-        ts.delete()
-        mp4.delete()
+            val ds = VaultStore.openMediaSource(ctx, item)
+            assertNotNull("VaultStore.openMediaSource 应能打开 VSE3 分块密文", ds)
+            try {
+                assertEquals("流式数据源大小应等于原始 MP4 字节数", mp4.length(), ds!!.size)
+                val head = ByteArray(16)
+                val read = ds.readAt(0L, head, 0, head.size)
+                assertEquals("应完整读出前 16 字节 MP4 文件头", head.size, read)
+                assertEquals("MP4 偏移 4 处应为 ftyp box", "ftyp", String(head, 4, 4, Charsets.US_ASCII))
+            } finally {
+                runCatching { ds?.close() }
+            }
+
+            assertTrue("列表里应该有这一条", VaultStore.all(ctx).any { it.id == id })
+            assertTrue("delete 应该删掉文件", VaultStore.delete(ctx, item))
+            assertFalse("加密数据文件应该真的没了", storedFile.exists())
+            assertFalse("元数据也应清掉", VaultStore.all(ctx).any { it.id == id })
+        } finally {
+            runCatching { inVault.delete() }
+            runCatching { ts.delete() }
+            runCatching { mp4.delete() }
+        }
     }
 }

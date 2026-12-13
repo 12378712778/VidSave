@@ -6,19 +6,22 @@ L4：正式发布包的二进制核验。
 不改包、不猜，全部按字节查：
   1. output-metadata.json 的 versionCode / versionName（与 app/build.gradle.kts 对齐）
   2. `lib/` 下只允许 arm64-v8a 与 armeabi-v7a（出现 x86_64 直接判死）
-  3. `classes*.dex` 里能搜到本轮/上轮的关键中文字符串（说明新代码真的打进去了）
+  3. `classes*.dex` 里能搜到本轮/上轮的关键字符串探针，并支持可选读取 R8 `mapping.txt`
+     配合核验混淆后的核心类符号（兼容开启全量混淆的 Release APK）
   4. 算 SHA-256，并把包复制成工作区根目录的 `VidSave-<version>-arm64.apk`
 
-跑法：python tools/verify_release.py [版本号]
+跑法：python tools/verify_release.py [版本号] [--mapping <mapping.txt路径>]
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import zipfile
 
@@ -26,15 +29,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GRADLE_FILE = os.path.join(ROOT, "app", "build.gradle.kts")
 APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-release.apk")
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
+DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.4.9"
-DEFAULT_VERSION_CODE = 80
+DEFAULT_VERSION_NAME = "4.6.2"
+DEFAULT_VERSION_CODE = 94
 ALLOWED_ABI = {"arm64-v8a", "armeabi-v7a"}
 
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
 PROBES = [
     "直连快通道命中",               # 2.4.6：X/Telegram 纯 Kotlin 直连快通道
-    "播放列表里有多个不同的密钥",   # 2.4.5：EXT-X-KEY 重复声明容错
+    "直连 HLS 密钥数超过上限",       # 4.6.2：多密钥播放列表按分片各自取密钥（旧 2.4.5 文案已下线）
     "已删除未完成的临时文件",       # 2.4.4：失败清残片
     "滑动窗口新增",                 # 2.4.4：无 ENDLIST 追片
     "分片序号不连续",               # 2.4.4：序号连续性校验
@@ -45,7 +49,22 @@ PROBES = [
     "com.subnova.app",              # 4.4.4：SubNova 目标包名
     "VSE3",                         # 4.4.7/4.4.8：私密空间 VSE3 加密格式
     "前台下载已达系统时长上限",       # 4.4.8：Android 14+ 前台服务超时处理
+    "磁盘空间不足，无法继续写入",     # 4.5.5：直链下载磁盘满止损（DirectDownloader）
+    "私密索引解密失败",               # 4.5.5/4.5.6：私密空间索引防损防覆盖（VaultStore）
+    "VidSave:DownloadWakeLock",      # 4.5.6：前台下载局部唤醒锁（DownloadService）
 ]
+
+# 当提供 R8 mapping.txt 时，额外核验核心业务类已编译进混淆后的 DEX
+MAPPING_SYMBOL_PROBES = [
+    "com.vidsave.app.DownloadService",
+    "com.vidsave.app.util.DownloadEngine",
+    "com.vidsave.app.util.HlsDownloader",
+    "com.vidsave.app.util.FastExtractors",
+    "com.vidsave.app.util.VaultChunked",
+    "com.vidsave.app.util.VaultChunkedDataSource",
+]
+
+CLASS_MAP_RE = re.compile(r"^([A-Za-z0-9_.$]+)\s+->\s+([A-Za-z0-9_.$]+):$")
 
 fails: list[str] = []
 
@@ -66,9 +85,104 @@ def read_expected_version_code() -> int:
     return DEFAULT_VERSION_CODE
 
 
-def main() -> int:
-    want = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_VERSION_NAME
+def read_expected_version_name() -> str:
+    if os.path.isfile(GRADLE_FILE):
+        with open(GRADLE_FILE, "r", encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'\bversionName\s*=\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+    return DEFAULT_VERSION_NAME
+
+
+def parse_mapping(mapping_path: str) -> dict[str, str]:
+    """解析 R8 mapping.txt，返回 {原类名: 混淆后类名}。"""
+    class_map: dict[str, str] = {}
+    with open(mapping_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or raw_line.startswith(" "):
+                continue
+            m = CLASS_MAP_RE.match(line)
+            if m:
+                class_map[m.group(1)] = m.group(2)
+    return class_map
+
+
+def class_to_dex_descriptor(class_name: str) -> bytes:
+    return ("L" + class_name.replace(".", "/") + ";").encode("utf-8")
+
+
+def find_apksigner() -> str | None:
+    """按 PATH -> ANDROID_HOME/ANDROID_SDK_ROOT 下最新 build-tools 顺序查找 apksigner。"""
+    direct = shutil.which("apksigner") or shutil.which("apksigner.bat")
+    if direct:
+        return direct
+    candidates: list[tuple[tuple[int, ...], str]] = []
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk_root = os.environ.get(env_key, "").strip()
+        if not sdk_root:
+            continue
+        bt_dir = os.path.join(sdk_root, "build-tools")
+        if not os.path.isdir(bt_dir):
+            continue
+        for entry in os.listdir(bt_dir):
+            ver_dir = os.path.join(bt_dir, entry)
+            if not os.path.isdir(ver_dir):
+                continue
+            for bin_name in ("apksigner", "apksigner.bat"):
+                bin_path = os.path.join(ver_dir, bin_name)
+                if os.path.isfile(bin_path):
+                    nums = tuple(int(x) for x in re.findall(r"\d+", entry))
+                    candidates.append((nums, bin_path))
+                    break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None) -> None:
+    """核验 Release APK 已签名且不是 Android Debug 调试证书（fail-closed，必须通过 apksigner）。"""
+    apksigner = find_apksigner()
+    if not apksigner:
+        ok(
+            False,
+            "apksigner 可用并完成密码学验签（fail-closed）",
+            "未在 PATH 或 ANDROID_HOME/ANDROID_SDK_ROOT/build-tools 中找到 apksigner，拒绝跳过密码学验签",
+        )
+        return
+
+    proc = subprocess.run(
+        [apksigner, "verify", "--verbose", "--print-certs", apk_path],
+        capture_output=True,
+        text=True,
+    )
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    ok(proc.returncode == 0, "apksigner 签名完整性校验通过", output.strip().splitlines()[-1] if output.strip() else "exit != 0")
+    is_debug_cert = "CN=Android Debug" in output
+    ok(not is_debug_cert, "Release APK 非 Android Debug 调试签名", "检测到 CN=Android Debug")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="VidSave L4 正式包二进制核验")
+    parser.add_argument("version", nargs="?", default=None, help="期望的 versionName（默认从 app/build.gradle.kts 读取）")
+    parser.add_argument(
+        "--mapping",
+        default=None,
+        help="可选 R8 mapping.txt 路径（未指定时默认检测 app/build/outputs/mapping/release/mapping.txt）",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    fails.clear()
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    want = args.version or read_expected_version_name()
+    explicit_mapping = args.mapping is not None
+    mapping_path = args.mapping if explicit_mapping else DEFAULT_MAPPING
     want_code = read_expected_version_code()
+
     print("=" * 72)
     print(f"VidSave L4 · 正式包二进制核验（期望 {want} / versionCode {want_code}）")
     print("=" * 72)
@@ -78,16 +192,18 @@ def main() -> int:
         return 1
 
     # ---------- 1. 版本
-    with open(META, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-    el = meta["elements"][0]
-    code = int(el["versionCode"])
-    name = str(el["versionName"])
-    print(f"  output-metadata: versionCode={code} versionName={name}")
-    ok(code == want_code, f"versionCode == {want_code}", str(code))
-    ok(name == want, f"versionName == {want}", name)
+    ok(os.path.isfile(META), "output-metadata.json 存在", META)
+    if os.path.isfile(META):
+        with open(META, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        el = meta["elements"][0]
+        code = int(el["versionCode"])
+        name = str(el["versionName"])
+        print(f"  output-metadata: versionCode={code} versionName={name}")
+        ok(code == want_code, f"versionCode == {want_code}", str(code))
+        ok(name == want, f"versionName == {want}", name)
 
-    # ---------- 2. ABI
+    # ---------- 2. ABI & DEX
     with zipfile.ZipFile(APK) as z:
         names = z.namelist()
         abis = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2})
@@ -99,10 +215,35 @@ def main() -> int:
         ok(len(dexes) > 0, "APK 里有 dex", str(dexes))
         blob = b"".join(z.read(d) for d in dexes)
 
-    for p in PROBES:
-        ok(p.encode("utf-8") in blob, f"dex 里含「{p}」")
+    # ---------- 2.5 签名与非调试证书核验
+    verify_apk_signature(APK, names)
 
-    # ---------- 3. SHA-256 + 交付名
+    # ---------- 3. 强制读取 R8 mapping.txt 辅助核验混淆后的核心类
+    class_map: dict[str, str] = {}
+    if mapping_path and os.path.isfile(mapping_path):
+        class_map = parse_mapping(mapping_path)
+        print(f"  已加载 R8 mapping.txt（共映射 {len(class_map)} 个类）：{mapping_path}")
+        for orig_cls in MAPPING_SYMBOL_PROBES:
+            obf_cls = class_map.get(orig_cls)
+            if obf_cls is None:
+                ok(False, f"mapping.txt 包含核心类「{orig_cls}」", "未在 mapping.txt 中找到")
+            else:
+                desc = class_to_dex_descriptor(obf_cls)
+                ok(
+                    desc in blob,
+                    f"dex 含映射类「{orig_cls}」->「{obf_cls}」",
+                    f"未找到 DEX 描述符 {desc.decode('utf-8')}",
+                )
+    else:
+        ok(False, "R8 mapping.txt 存在", mapping_path)
+
+    for p in PROBES:
+        found = p.encode("utf-8") in blob
+        if not found and p in class_map:
+            found = class_to_dex_descriptor(class_map[p]) in blob
+        ok(found, f"dex 里含「{p}」")
+
+    # ---------- 4. SHA-256 + 交付名
     h = hashlib.sha256()
     with open(APK, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -111,6 +252,14 @@ def main() -> int:
     size_mb = os.path.getsize(APK) / 1048576
     print(f"  SHA-256 = {digest}")
     print(f"  体积 = {size_mb:.1f} MB")
+
+    if fails:
+        print("\n" + "=" * 72)
+        print(f"L4 结果：FAIL（{len(fails)} 项），已跳过复制坏包到工作区根目录")
+        for x in fails:
+            print("  · " + x)
+        print("=" * 72)
+        return 1
 
     dst = os.path.join(ROOT, f"VidSave-{want}-arm64.apk")
     shutil.copyfile(APK, dst)
@@ -128,6 +277,7 @@ def main() -> int:
         print(f"L4 结果：FAIL（{len(fails)} 项）")
         for x in fails:
             print("  · " + x)
+        print("=" * 72)
         return 1
     print("L4 结果：PASS")
     print("=" * 72)

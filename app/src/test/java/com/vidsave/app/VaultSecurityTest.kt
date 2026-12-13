@@ -12,6 +12,8 @@ import com.vidsave.app.util.VaultAuth
 import com.vidsave.app.util.VaultChunked
 import com.vidsave.app.util.VaultChunkedDataSource
 import com.vidsave.app.util.VaultSessionLock
+import com.vidsave.app.util.VaultStore
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -20,6 +22,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Assume
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -54,6 +57,9 @@ class VaultSecurityTest {
         VaultAuth.bootCountProvider = { 1 }
         VaultAuth.reset(context)
         VaultSessionLock.lock()
+        VaultStore.testKeyProvider = null
+        VaultStore.clearAll(context)
+        VaultStore.clearTransientCaches(context, includeHandoff = true)
     }
 
     @After
@@ -71,6 +77,9 @@ class VaultSecurityTest {
         }
         VaultAuth.reset(context)
         VaultSessionLock.lock()
+        VaultStore.testKeyProvider = null
+        VaultStore.clearAll(context)
+        VaultStore.clearTransientCaches(context, includeHandoff = true)
         tmpDir.deleteRecursively()
     }
 
@@ -258,15 +267,10 @@ class VaultSecurityTest {
         VaultAuth.elapsedMs = { monoNow }
         VaultAuth.bootCountProvider = { bootCount }
         VaultAuth.setPassword(context, "real_pass")
-        VaultAuth.setDecoyPassword(context, "decoy_pass")
-
-        // verifyDecoy 准确校验伪装密码
-        assertTrue(VaultAuth.verifyDecoy(context, "decoy_pass"))
-        assertFalse(VaultAuth.verifyDecoy(context, "real_pass"))
 
         // 前 4 次输错不触发冷却（验证 isRealPassword 同样累加失败计数）
         repeat(3) { i ->
-            assertEquals(VaultAuth.RESULT_FAIL, VaultAuth.verifyMode(context, "wrong_$i"))
+            assertFalse(VaultAuth.verify(context, "wrong_$i"))
             assertEquals(0L, VaultAuth.cooldownRemainingMs(context))
         }
         assertFalse(VaultAuth.isRealPassword(context, "wrong_via_isReal"))
@@ -274,7 +278,7 @@ class VaultSecurityTest {
         assertEquals(0L, VaultAuth.cooldownRemainingMs(context))
 
         // 第 5 次输错触发 30 秒冷却
-        assertEquals(VaultAuth.RESULT_FAIL, VaultAuth.verifyMode(context, "wrong_5"))
+        assertFalse(VaultAuth.verify(context, "wrong_5"))
         assertEquals(5, VaultAuth.failCount(context))
         assertEquals(30_000L, VaultAuth.cooldownRemainingMs(context))
 
@@ -283,7 +287,6 @@ class VaultSecurityTest {
         assertEquals(30_000L, VaultAuth.cooldownRemainingMs(context))
 
         // 冷却期内即使输入正确密码也必须拒绝（包括 isRealPassword）
-        assertEquals(VaultAuth.RESULT_FAIL, VaultAuth.verifyMode(context, "real_pass"))
         assertFalse(VaultAuth.verify(context, "real_pass"))
         assertFalse(VaultAuth.isRealPassword(context, "real_pass"))
 
@@ -294,21 +297,23 @@ class VaultSecurityTest {
             if (VaultAuth.cooldownRemainingMs(context) > 0L) {
                 monoNow += VaultAuth.cooldownRemainingMs(context) + 1L
             }
-            assertEquals(VaultAuth.RESULT_FAIL, VaultAuth.verifyMode(context, "wrong_tier2_$i"))
+            assertFalse(VaultAuth.verify(context, "wrong_tier2_$i"))
         }
         assertEquals(10, VaultAuth.failCount(context))
         assertEquals(5 * 60_000L, VaultAuth.cooldownRemainingMs(context))
 
-        // 模拟设备重启（bootCount 变化、单调时钟归零），剩余冷却钳制 <= 5 分钟
+        // 模拟设备重启（bootCount 变化、单调时钟归零），剩余冷却重新锚定到单调时钟且无法靠拨快壁钟绕过
         bootCount += 1
         monoNow = 1_000L
         val remAfterReboot = VaultAuth.cooldownRemainingMs(context)
-        assertTrue(remAfterReboot in 1L..(5 * 60_000L))
+        assertEquals(5 * 60_000L, remAfterReboot)
+        wallNow += 3_600_000L
+        assertEquals(5 * 60_000L, VaultAuth.cooldownRemainingMs(context))
 
-        // 冷却结束后输入正确密码通过并清零计数与冷却
-        wallNow += 5 * 60_000L + 1L
+        // 单调时钟走完冷却期后输入正确密码通过并清零计数与冷却
+        monoNow += 5 * 60_000L + 1L
         assertEquals(0L, VaultAuth.cooldownRemainingMs(context))
-        assertEquals(VaultAuth.RESULT_REAL, VaultAuth.verifyMode(context, "real_pass"))
+        assertTrue(VaultAuth.verify(context, "real_pass"))
         assertEquals(0, VaultAuth.failCount(context))
         assertEquals(0L, VaultAuth.cooldownRemainingMs(context))
     }
@@ -352,5 +357,172 @@ class VaultSecurityTest {
         val restored = File(tmpDir, "legacy_out.mp4")
         assertTrue(VaultChunked.decryptAllWithKey(vse2File, restored, header, testKek, parallel = true))
         assertArrayEquals(plain, restored.readBytes())
+    }
+
+    // ---------------------------------------------------------------- VaultStore / VaultAuth 回归（4.4.9 / 4.5.0 / 4.5.5）
+
+    private fun fakeMp4Bytes(size: Int): ByteArray {
+        val b = ByteArray(size) { ((it * 17) and 0xFF).toByte() }
+        b[0] = 0
+        b[1] = 0
+        b[2] = 0
+        b[3] = 0x18
+        b[4] = 'f'.code.toByte()
+        b[5] = 't'.code.toByte()
+        b[6] = 'y'.code.toByte()
+        b[7] = 'p'.code.toByte()
+        return b
+    }
+
+    @Test
+    fun vaultStore_clearTransientCachesExemptsActiveSubNovaHandoffUntilCleared() {
+        val handoffFile = File(VaultStore.tmpDir(context), "subnova_handoff.mp4").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val normalTmp = File(VaultStore.tmpDir(context), "other_tmp.mp4").apply {
+            writeBytes(byteArrayOf(5, 6, 7, 8))
+        }
+        val thumbFile = VaultStore.thumbFile(context, "vid001").apply {
+            writeBytes(byteArrayOf(9, 10))
+        }
+
+        // 跳转 SubNova 前标记活跃交接文件
+        VaultStore.markActiveHandoff(handoffFile)
+
+        // 切后台触发常规瞬态缓存清理
+        VaultStore.clearTransientCaches(context)
+        assertTrue("活跃 SubNova 交接文件在切后台时应被豁免", handoffFile.exists())
+        assertFalse("普通 vault_tmp 缓存必须立即删除", normalTmp.exists())
+        assertFalse("vault_thumbs 缩略图缓存必须立即删除", thumbFile.exists())
+
+        // 回到 VidSave 前台触发清理交接文件
+        VaultStore.clearActiveHandoff(context)
+        assertFalse("回到前台调用 clearActiveHandoff 后交接文件必须立即删除", handoffFile.exists())
+    }
+
+    @Test
+    fun vaultAuth_cleansLegacyDecoyKeysOnFirstPrefsRead() {
+        val rawPrefs = context.getSharedPreferences("vidsave_vault_auth", Context.MODE_PRIVATE)
+        assertTrue(
+            rawPrefs.edit()
+                .putString("decoy_salt", "legacy_salt_b64")
+                .putString("decoy_hash", "legacy_hash_b64")
+                .commit()
+        )
+        assertTrue(rawPrefs.contains("decoy_salt"))
+        assertTrue(rawPrefs.contains("decoy_hash"))
+
+        // 重置进程级一次性清理标记，模拟老版本升级后的首次读取
+        val cleanedField = VaultAuth::class.java.getDeclaredField("legacyKeysCleaned").apply {
+            isAccessible = true
+        }
+        cleanedField.setBoolean(VaultAuth, false)
+
+        // 首次访问 VaultAuth 时应自动清理遗留的 decoy_salt 与 decoy_hash
+        VaultAuth.isConfigured(context)
+
+        assertFalse("首次读取后应移除遗留 decoy_salt", rawPrefs.contains("decoy_salt"))
+        assertFalse("首次读取后应移除遗留 decoy_hash", rawPrefs.contains("decoy_hash"))
+    }
+
+    @Test
+    fun vaultStore_productionFailClosed_throwsOnRegisterAndReturnsNullOnImport() {
+        // 生产模式：不注入 testKeyProvider，Robolectric 环境中无 AndroidKeyStore
+        VaultStore.testKeyProvider = null
+
+        val vaultDir = VaultStore.dir(context)
+        val plainInVault = File(vaultDir, "fc_reg_01.mp4").apply {
+            writeBytes(fakeMp4Bytes(1024))
+        }
+
+        var caughtIo = false
+        try {
+            VaultStore.register(context, "fc_reg_01", plainInVault, "机密视频.mp4")
+        } catch (_: IOException) {
+            caughtIo = true
+        }
+        assertTrue("生产模式无 Keystore 时 register() 必须严格抛 IOException", caughtIo)
+        assertTrue("加密失败后不应写入元数据索引", VaultStore.all(context).isEmpty())
+        assertFalse("加密失败后不应残留明文原文件", plainInVault.exists())
+        assertFalse("加密失败后不应残留 .vse 文件", File(vaultDir, "fc_reg_01.vse").exists())
+
+        val importSrc = File(context.cacheDir, "fc_import_src.mp4").apply {
+            writeBytes(fakeMp4Bytes(1024))
+        }
+        val imported = runBlocking {
+            VaultStore.importFile(context, importSrc, "导入机密.mp4")
+        }
+        assertNull("生产模式无 Keystore 时 importFile() 必须返回 null", imported)
+        assertTrue("importFile 失败后不应写入元数据索引", VaultStore.all(context).isEmpty())
+        val leakedPlain = vaultDir.listFiles()?.any { it.isFile && it.name != ".nomedia" } ?: false
+        assertFalse("importFile 失败后绝不允许在私密目录落明文", leakedPlain)
+        runCatching { importSrc.delete() }
+    }
+
+    @Test
+    fun vaultStore_corruptedIndex_registerThrowsIoExceptionAndDoesNotOverwrite() {
+        VaultStore.testKeyProvider = { testKek }
+        val indexFile = File(VaultStore.dir(context), ".vault_index.enc")
+        val corruptedBytes = "CORRUPTED_VAULT_INDEX_GARBAGE_BYTES_455".toByteArray(Charsets.UTF_8)
+        indexFile.writeBytes(corruptedBytes)
+
+        val srcFile = File(tmpDir, "clip.mp4").apply {
+            writeBytes(
+                byteArrayOf(0, 0, 0, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte()) +
+                    ByteArray(64) { 0x33 }
+            )
+        }
+
+        try {
+            VaultStore.register(context, VaultStore.newId(), srcFile, "clip.mp4")
+            fail("损坏的 .vault_index.enc 必须导致 register() 抛出 IOException")
+        } catch (_: IOException) {
+            // 符合预期：拒绝覆盖损坏索引
+        }
+
+        assertTrue(".vault_index.enc 文件应保留在磁盘上", indexFile.isFile)
+        assertArrayEquals(
+            "register() 失败后绝不能覆盖磁盘上原有的 .vault_index.enc",
+            corruptedBytes,
+            indexFile.readBytes()
+        )
+    }
+
+    @Test
+    fun vaultStore_internalDirAlwaysOverridesLegacyExternalNonVseFile() {
+        val internalDir = VaultStore.dir(context)
+        val extRoot = context.getExternalFilesDir(null)
+        Assume.assumeTrue("JVM/Robolectric 测试环境未提供外部存储目录，显式跳过", extRoot != null)
+        val legacyDir = File(extRoot!!, "vault").apply { mkdirs() }
+        Assume.assumeTrue(
+            "外置旧目录与内部目录路径相同，无法验证覆盖优先级，显式跳过",
+            legacyDir.absolutePath != internalDir.absolutePath
+        )
+
+        val id = "prio_test_458"
+        val legacyFile = File(legacyDir, "$id.mp4").apply { writeBytes(ByteArray(32) { 0x11 }) }
+        val internalFile = File(internalDir, "$id.mp4").apply { writeBytes(ByteArray(64) { 0x22 }) }
+        try {
+            // 强制触发目录索引刷新（先扫外置，再扫内部覆盖）
+            val item = VaultStore.Item(
+                id = id,
+                name = "prio",
+                sizeBytes = 64L,
+                addedAt = System.currentTimeMillis(),
+                mime = "video/mp4",
+                ext = "",
+                encrypted = false
+            )
+            VaultStore.all(context)
+            val resolved = VaultStore.dataFile(context, item)
+            assertEquals(
+                "内部存储同名非 .vse 文件必须优先覆盖旧外置目录文件",
+                internalFile.canonicalPath,
+                resolved.canonicalPath
+            )
+        } finally {
+            runCatching { legacyFile.delete() }
+            runCatching { internalFile.delete() }
+        }
     }
 }

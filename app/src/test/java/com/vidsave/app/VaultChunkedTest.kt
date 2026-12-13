@@ -158,4 +158,65 @@ class VaultChunkedTest {
             ds.close()
         }
     }
+
+    @Test
+    fun mediaSource_concurrentReadsWithSingleSlotLru_neverReturnZeroedChunk() {
+        val chunkSize = 64 * 1024
+        val plainBytes = ByteArray(chunkSize * 5 + 7_777)
+        Random(99L).nextBytes(plainBytes)
+        // 确保每个分片首字节非零，便于捕获 Use-After-Zero
+        for (i in 0 until 6) {
+            val pos = i * chunkSize
+            if (pos < plainBytes.size && plainBytes[pos] == 0.toByte()) {
+                plainBytes[pos] = 0x5A
+            }
+        }
+        val src = File(tmpDir, "concurrent_src.mp4").apply { writeBytes(plainBytes) }
+        val enc = File(tmpDir, "concurrent_src.vse")
+        assertTrue(VaultChunked.encryptWithKey(src, enc, "", testKey, chunkSize, parallel = true))
+        val header = VaultChunked.openHeader(enc)!!
+
+        // cacheSlots <= 0 必须 fail-fast
+        var rejectedInvalidSlots = false
+        try {
+            VaultChunked.MediaSource(enc, header, cacheSlots = 0, kek = testKey).close()
+        } catch (_: IllegalArgumentException) {
+            rejectedInvalidSlots = true
+        }
+        assertTrue("cacheSlots <= 0 应抛出 IllegalArgumentException", rejectedInvalidSlots)
+
+        // cacheSlots = 1 叠加多轮并发跨块读取，验证预取 + LRU 清零不会产生全零损坏数据
+        val ms = VaultChunked.MediaSource(enc, header, cacheSlots = 1, kek = testKey)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val threads = (0 until 3).map { tid ->
+            Thread {
+                val buf = ByteArray(16 * 1024)
+                val rnd = Random(1000L + tid)
+                try {
+                    repeat(40) {
+                        val start = rnd.nextInt(plainBytes.size - 4096)
+                        val len = minOf(buf.size, plainBytes.size - start)
+                        val n = ms.readAt(start.toLong(), buf, 0, len)
+                        assertEquals(len, n)
+                        val expected = plainBytes.copyOfRange(start, start + len)
+                        assertArrayEquals("并发预取+LRU淘汰下读到损坏数据(start=$start)", expected, buf.copyOf(len))
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }.apply { start() }
+        }
+        try {
+            threads.forEachIndexed { idx, thread ->
+                thread.join(15_000)
+                assertFalse("并发读取线程 #$idx 超时未结束（可能发生死锁或卡顿）", thread.isAlive)
+            }
+            if (errors.isNotEmpty()) {
+                throw AssertionError("并发读取出现异常: ${errors.first()}", errors.first())
+            }
+        } finally {
+            threads.forEach { if (it.isAlive) it.interrupt() }
+            ms.close()
+        }
+    }
 }

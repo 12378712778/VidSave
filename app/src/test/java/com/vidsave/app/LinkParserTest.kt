@@ -2,6 +2,7 @@ package com.vidsave.app
 
 import com.vidsave.app.util.LinkParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -122,9 +123,68 @@ class LinkParserTest {
         assertEquals(100, LinkParser.sniffPriority("https://a.com/x.mp4?token=zzz"))
     }
 
+    // ---------------------------------------------------------------- example-media.* 网页 HLS 站与番号提取（4.5.1）
+
     @Test
-    fun twitterVideoHost_isRecognized() {
-        assertTrue(LinkParser.isTwitterVideoHost("https://video.twimg.com/ext_tw_video/1.mp4"))
-        assertTrue(!LinkParser.isTwitterVideoHost("https://pbs.twimg.com/media/1.jpg"))
+    fun linkParser_recognizesexample-mediaMirrorsAndExtractsVideoCode() {
+        assertTrue(LinkParser.isWebHlsSite("https://media.example.org/cn/v/fc2-ppv-4413473"))
+        assertTrue(LinkParser.isWebHlsSite("https://www.media.example.com/ja/v/abw-123"))
+        assertTrue(LinkParser.isWebHlsSite("https://media.example.net/en/v/ssni-999"))
+        assertFalse(LinkParser.isWebHlsSite("https://video.example.com/v/abc123"))
+        assertFalse(LinkParser.isWebHlsSite("https://fakemedia.example.org/v/abc"))
+
+        assertEquals(
+            "fc2-ppv-4413473",
+            LinkParser.extractVideoCode("https://media.example.org/cn/v/fc2-ppv-4413473")
+        )
+        assertEquals(
+            "ssni-999",
+            LinkParser.extractVideoCode("SSNI-999 高清中文")
+        )
+    }
+
+    // ---------------------------------------------------------------- X 代理域名与状态路径变体（4.5.6）
+
+    @Test
+    fun kindOf_recognizesXProxyDomainsAndDistinguishesOfficialHosts() {
+        assertEquals(LinkParser.Kind.X, LinkParser.kindOf("https://vxtwitter.com/user/status/1234567890"))
+        assertEquals(LinkParser.Kind.X, LinkParser.kindOf("https://fxtwitter.com/user/status/1234567890"))
+        assertEquals(LinkParser.Kind.X, LinkParser.kindOf("https://fixupx.com/user/status/1234567890"))
+        assertTrue(LinkParser.isXOrTwitterHost("vxtwitter.com"))
+        assertTrue(LinkParser.isXOrTwitterHost("fxtwitter.com"))
+        assertTrue(LinkParser.isXOrTwitterHost("fixupx.com"))
+        assertFalse(LinkParser.isOfficialXOrTwitterHost("vxtwitter.com"))
+        assertFalse(LinkParser.isOfficialXOrTwitterHost("fxtwitter.com"))
+        assertFalse(LinkParser.isOfficialXOrTwitterHost("fixupx.com"))
+        assertTrue(LinkParser.isOfficialXOrTwitterHost("x.com"))
+        assertTrue(LinkParser.isOfficialXOrTwitterHost("twitter.com"))
+    }
+
+    @Test
+    fun classify_recognizesXStatusVariantsAndProxyDomains() {
+        assertEquals(
+            LinkParser.VideoConfidence.HIGH,
+            LinkParser.classify("https://x.com/i/web/status/1890123456789012345")
+        )
+        assertEquals(
+            LinkParser.VideoConfidence.HIGH,
+            LinkParser.classify("https://twitter.com/elonmusk/statuses/1890123456789012345")
+        )
+        assertEquals(
+            LinkParser.VideoConfidence.HIGH,
+            LinkParser.classify("https://vxtwitter.com/tester/status/1890123456789012345")
+        )
+        assertEquals(
+            LinkParser.VideoConfidence.HIGH,
+            LinkParser.classify("https://fxtwitter.com/tester/statuses/1890123456789012345")
+        )
+        assertEquals(
+            LinkParser.VideoConfidence.HIGH,
+            LinkParser.classify("https://fixupx.com/i/web/status/1890123456789012345")
+        )
+        assertEquals(
+            LinkParser.VideoConfidence.IGNORE,
+            LinkParser.classify("https://vxtwitter.com/home")
+        )
     }
 }

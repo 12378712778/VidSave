@@ -5,9 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.net.URI
 
 /**
@@ -49,7 +47,11 @@ object TelegramChannel {
     fun channelOf(raw: String): String? {
         val t = raw.trim()
         if (t.isEmpty()) return null
-        if (t.startsWith("@")) return t.removePrefix("@").takeIf { NAME_RE.matches(it) }
+        if (t.startsWith("@")) {
+            val name = t.removePrefix("@")
+            if (name.lowercase() in RESERVED) return null
+            return name.takeIf { NAME_RE.matches(it) }
+        }
 
         val uri = runCatching { URI(LinkParser.normalize(t)) }.getOrNull() ?: return null
         val host = (uri.host ?: "").lowercase()
@@ -77,6 +79,10 @@ object TelegramChannel {
         onPageVideos: ((List<Post>) -> Unit)? = null,
         onLog: (String) -> Unit
     ): List<Post> = withContext(Dispatchers.IO) {
+        if (!NAME_RE.matches(channel)) {
+            onLog("频道名格式非法，已拒绝请求")
+            return@withContext emptyList()
+        }
         val out = LinkedHashMap<Long, Post>()
         val root = baseUrl.trimEnd('/')
         var before: Long? = null
@@ -142,9 +148,11 @@ object TelegramChannel {
             val hasVideo = hitIdx in start until limit
             var videoUrl: String? = null
             if (hasVideo) {
-                val sliceEnd = minOf(limit, hitIdx + 1024)
-                val mSrc = INLINE_VIDEO_SRC_RE.find(html.substring(maxOf(start, hitIdx - 256), sliceEnd))
-                videoUrl = mSrc?.groupValues?.get(1)?.replace("&amp;", "&")
+                val mSrc = INLINE_VIDEO_SRC_RE.find(html.substring(maxOf(start, hitIdx - 256), limit))
+                videoUrl = mSrc?.groupValues?.get(1)
+                    ?.replace("&amp;", "&")
+                    ?.trim()
+                    ?.takeIf { VideoJson.isSafeMediaUrl(it) }
             }
             out.add(Post(ch, id, hasVideo, videoUrl))
         }
@@ -152,52 +160,26 @@ object TelegramChannel {
     }
 
     private suspend fun fetchWithBackoff(url: String, onLog: (String) -> Unit): String? {
-        val client = NetClient.withTimeouts(20_000L, 20_000L)
-        val maxBytes = 4 * 1024 * 1024
         for (attempt in 0..2) {
             currentCoroutineContext().ensureActive()
-            var retry429WaitMs = -1L
-            try {
-                val req = NetClient.browserRequest(url, accept = "text/html,*/*;q=0.8").build()
-                val resp = NetClient.executeCancellable(req, client)
-                val cancelClose = currentCoroutineContext().job.invokeOnCancellation {
-                    runCatching { resp.close() }
-                }
-                try {
-                    resp.use { r ->
-                        if (r.code == 429 && attempt < 2) {
-                            retry429WaitMs = 2000L * (1 shl attempt)
-                            return@use
-                        }
-                        if (!r.isSuccessful) return null
-                        val body = r.body ?: return null
-                        val baos = ByteArrayOutputStream(128 * 1024)
-                        val buf = ByteArray(32 * 1024)
-                        body.byteStream().use { ins ->
-                            var total = 0
-                            while (total < maxBytes) {
-                                currentCoroutineContext().ensureActive()
-                                val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
-                                if (n <= 0) break
-                                baos.write(buf, 0, n)
-                                total += n
-                            }
-                        }
-                        return baos.toString(Charsets.UTF_8.name())
-                    }
-                } finally {
-                    cancelClose.dispose()
-                }
+            val res = try {
+                NetClient.getTextResponseCancellable(
+                    url = url,
+                    connectMs = 20_000L,
+                    readMs = 20_000L,
+                    maxBytes = 4 * 1024 * 1024,
+                    accept = "text/html,*/*;q=0.8"
+                )
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Throwable) {
-                currentCoroutineContext().ensureActive()
-                return null
+            } ?: return null
+            if (res.code == 429 && attempt < 2) {
+                val waitMs = 2000L * (1 shl attempt)
+                onLog("Telegram 限流（429），退避 ${waitMs / 1000} 秒后重试…")
+                delay(waitMs)
+                continue
             }
-            if (retry429WaitMs > 0L) {
-                onLog("Telegram 限流（429），退避 ${retry429WaitMs / 1000} 秒后重试…")
-                delay(retry429WaitMs)
-            }
+            return if (res.code in 200..299) res.body else null
         }
         return null
     }

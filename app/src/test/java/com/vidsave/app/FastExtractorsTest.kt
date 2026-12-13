@@ -1,15 +1,16 @@
 package com.vidsave.app
 
 import com.vidsave.app.util.FastExtractors
+import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.json.JSONObject
 import org.junit.Before
 import org.junit.Test
 
@@ -62,7 +63,7 @@ class FastExtractorsTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody(html))
 
         val base = server.url("/").toString().trimEnd('/')
-        val res = FastExtractors.extractTelegramPost("https://t.me/demochan/99", base)
+        val res = runBlocking { FastExtractors.extractTelegramPostCancellable("https://t.me/demochan/99", base) }
         assertNotNull(res)
         assertEquals("https://cdn4.telesco.pe/file/demo.mp4?a=1&b=2", res!!.mediaUrl)
         assertTrue(res.title.contains("demochan_99"))
@@ -91,7 +92,7 @@ class FastExtractorsTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody(json))
 
         val base = server.url("/").toString().trimEnd('/')
-        val res = FastExtractors.extractXPost("https://x.com/tester/status/1890123456789012345", base)
+        val res = runBlocking { FastExtractors.extractXPostCancellable("https://x.com/tester/status/1890123456789012345", base) }
         assertNotNull(res)
         assertEquals("https://video.twimg.com/high.mp4", res!!.mediaUrl)
         assertEquals("tester_Cool clip", res.title)
@@ -111,7 +112,7 @@ class FastExtractorsTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody(json))
 
         val base = server.url("/").toString().trimEnd('/')
-        assertNull(FastExtractors.extractXPost("https://x.com/tester/status/1890123456789012345", base))
+        assertNull(runBlocking { FastExtractors.extractXPostCancellable("https://x.com/tester/status/1890123456789012345", base) })
     }
 
     @Test
@@ -174,13 +175,15 @@ class FastExtractorsTest {
             ct0 = "csrf",
             cookieHeader = "auth_token=token; ct0=csrf"
         )
-        val res = FastExtractors.extractXPostAll(
-            rawUrl = "https://x.com/adultuser/status/1890123456789012345",
-            baseUrlOverride = root,
-            xAuth = auth,
-            graphqlQueryId = "QID_42",
-            graphqlBaseUrlOverride = root
-        )
+        val res = runBlocking {
+            FastExtractors.extractXPostAllCancellable(
+                rawUrl = "https://x.com/adultuser/status/1890123456789012345",
+                baseUrlOverride = root,
+                xAuth = auth,
+                graphqlQueryId = "QID_42",
+                graphqlBaseUrlOverride = root
+            )
+        }
 
         assertEquals(1, res.size)
         assertEquals("https://video.twimg.com/high.mp4", res[0].mediaUrl)
@@ -203,13 +206,15 @@ class FastExtractorsTest {
 
         val root = server.url("/").toString().trimEnd('/')
         val auth = com.vidsave.app.util.CookieStore.XAuth("t", "c", "auth_token=t; ct0=c")
-        val res = FastExtractors.extractXPostAll(
-            rawUrl = "https://x.com/adultuser/status/1890123456789012345",
-            baseUrlOverride = root,
-            xAuth = auth,
-            graphqlQueryId = "OLD_QID",
-            graphqlBaseUrlOverride = root
-        )
+        val res = runBlocking {
+            FastExtractors.extractXPostAllCancellable(
+                rawUrl = "https://x.com/adultuser/status/1890123456789012345",
+                baseUrlOverride = root,
+                xAuth = auth,
+                graphqlQueryId = "OLD_QID",
+                graphqlBaseUrlOverride = root
+            )
+        }
         assertTrue("400 不应抛异常，应静默回落", res.isEmpty())
     }
 

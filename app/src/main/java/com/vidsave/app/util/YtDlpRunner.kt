@@ -1,16 +1,18 @@
 package com.vidsave.app.util
 
 import android.content.Context
-import android.util.Log
-import com.vidsave.app.util.MediaExport
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -31,12 +33,10 @@ class YtDlpRunner(private val context: Context) {
     /** 已发出取消信号的进程 tombstone，消除 run() 与 kill() 之间的 TOCTOU 竞态 */
     private val cancelledProcs = HashSet<String>()
 
-    fun activeProcIds(): List<String> = synchronized(procLock) { activeProcs.toList() }
-
     fun kill(procId: String) {
         synchronized(procLock) {
             cancelledProcs.add(procId)
-            activeProcs.remove(procId)
+            // 不在进程真正终止前将 procId 移出 activeProcs，保留至 run() finally 清理，防止建连挂起漏杀产生孤儿进程
         }
         runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
     }
@@ -54,10 +54,8 @@ class YtDlpRunner(private val context: Context) {
     /** 一键杀掉所有活跃 yt-dlp 进程（例如 DownloadService.onDestroy() 时调用） */
     fun killAll() {
         val snapshot = synchronized(procLock) {
-            val list = activeProcs.toList()
-            cancelledProcs.addAll(list)
-            activeProcs.clear()
-            list
+            cancelledProcs.addAll(activeProcs)
+            (activeProcs + cancelledProcs).toList()
         }
         snapshot.forEach { pid -> runCatching { YoutubeDL.getInstance().destroyProcessById(pid) } }
     }
@@ -68,6 +66,142 @@ class YtDlpRunner(private val context: Context) {
         else -> ""
     }
 
+    /**
+     * 通过 `CookieStore.withTempCookieFile(context)` 在加密存储上生成临时明文 Cookie 文件，
+     * 供 yt-dlp `--cookies` 参数读取并在块结束后立即删除，避免明文常驻磁盘。
+     */
+    private fun <T> withCookieFile(useCookies: Boolean, block: (File?) -> T): T {
+        if (!useCookies) return block(null)
+        return CookieStore.withTempCookieFile(context, block)
+    }
+
+    private fun attachCookieOption(req: YoutubeDLRequest, useCookies: Boolean, cookieFile: File?) {
+        if (!useCookies) return
+        if (cookieFile != null && cookieFile.isFile && cookieFile.length() > 0L) {
+            req.addOption("--cookies", cookieFile.absolutePath)
+        }
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.ROOT)
+            .removePrefix("[").removeSuffix("]")
+            .trimEnd('.')
+        return h == "localhost" || h == "127.0.0.1" || h == "::1"
+    }
+
+    /**
+     * 校验 URL 是否为合法的公网 HTTP/HTTPS 地址：
+     * - 基于 [NetClient.isPublicHttpUrl] 拦截非 http(s) 协议、控制字符与本机/私网字面量（保留 Fake-IP 兼容）；
+     * - 仅在本地单测显式开启 [NetClient.allowLoopbackForTest] 时放行回环主机。
+     */
+    internal fun isPublicHttpUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        if (trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\u0000')) return false
+        if (NetClient.isPublicHttpUrl(trimmed)) return true
+        if (!NetClient.allowLoopbackForTest) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host ?: return false
+        return isLoopbackHost(host)
+    }
+
+    /**
+     * 启动 yt-dlp 子进程前的 DNS 级公网主机校验（拦截解析到内网/回环地址的域名，兼容 Fake-IP 与单测回环开关）。
+     */
+    internal fun isPublicTargetHost(url: String): Boolean {
+        if (!isPublicHttpUrl(url)) return false
+        val trimmed = url.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return false
+        if (NetClient.allowLoopbackForTest && isLoopbackHost(host)) return true
+        return NetClient.isPublicHost(host)
+    }
+
+    internal fun sanitizeHeaderValue(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace("\u0000", "")
+            .trim()
+        return cleaned.takeIf { it.isNotEmpty() }
+    }
+
+    private fun sanitizeCookieField(raw: String): String =
+        raw.replace("\t", "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace("\u0000", "")
+            .trim()
+
+    private fun extractCookieHostAndSecure(targetUrl: String): Pair<String, Boolean>? {
+        val trimmed = targetUrl.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val rawHost = uri?.host?.takeIf { it.isNotBlank() }
+            ?: LinkParser.hostOf(trimmed).takeIf { it.isNotBlank() }
+            ?: INLINE_HOST_RE.find(trimmed)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: return null
+        val host = sanitizeCookieField(rawHost).lowercase(Locale.ROOT)
+        if (host.isEmpty()) return null
+        val isHttps = uri?.scheme?.equals("https", ignoreCase = true)
+            ?: trimmed.startsWith("https://", ignoreCase = true)
+        return host to isHttps
+    }
+
+    /**
+     * 将单次 HLS 请求携带的 HTTP `Cookie` 头写入仅限目标主机的 Netscape 临时 Cookie 文件，
+     * 通过 `--cookies` 传给 yt-dlp（避免 `--add-header Cookie:` 全局广播到跨域分片/重定向目标），
+     * 并在 `finally` 中安全删除临时文件。
+     */
+    private inline fun <T> withInlineCookieFile(
+        targetUrl: String,
+        rawCookie: String?,
+        block: (File?) -> T
+    ): T {
+        val cleanCookie = sanitizeHeaderValue(rawCookie) ?: return block(null)
+        val (host, isHttps) = extractCookieHostAndSecure(targetUrl) ?: return block(null)
+        val secureFlag = if (isHttps) "TRUE" else "FALSE"
+
+        val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+        var count = 0
+        for (part in cleanCookie.split(';')) {
+            val idx = part.indexOf('=')
+            if (idx <= 0) continue
+            val name = sanitizeCookieField(part.substring(0, idx))
+            val value = sanitizeCookieField(part.substring(idx + 1))
+            if (name.isEmpty() || value.isEmpty()) continue
+            sb.append(host)
+                .append("\tFALSE\t/\t")
+                .append(secureFlag)
+                .append("\t0\t")
+                .append(name)
+                .append('\t')
+                .append(value)
+                .append('\n')
+            count++
+        }
+        if (count == 0) return block(null)
+
+        val tmpDir = File(context.cacheDir, "cookie_tmp").apply { mkdirs() }
+        val tmp = File(tmpDir, "ytdlp_hls_${System.nanoTime()}_${Thread.currentThread().id}.txt")
+        return try {
+            tmp.createNewFile()
+            runCatching {
+                tmp.setReadable(false, false)
+                tmp.setReadable(true, true)
+                tmp.setWritable(false, false)
+                tmp.setWritable(true, true)
+                tmp.setExecutable(false, false)
+            }
+            tmp.writeText(sb.toString(), Charsets.UTF_8)
+            block(tmp)
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+
     // ---------------------------------------------------------------- 请求构建
 
     fun buildRequest(
@@ -76,8 +210,11 @@ class YtDlpRunner(private val context: Context) {
         stem: String,
         referer: String?,
         useCookies: Boolean,
-        preferBest: Boolean
-    ): YoutubeDLRequest = YoutubeDLRequest(url).apply {
+        preferBest: Boolean,
+        cookieFile: File? = null
+    ): YoutubeDLRequest {
+        require(isPublicHttpUrl(url)) { "Only public http/https URLs are allowed" }
+        return YoutubeDLRequest(url.trim()).apply {
         addOption("-o", File(outDir, "$stem.%(ext)s").absolutePath)
 
         val hFilter = qualityHeightFilter()
@@ -97,21 +234,12 @@ class YtDlpRunner(private val context: Context) {
             addOption("-f", fmt)
         }
 
-        addOption("--no-mtime")
-        addOption("--no-playlist")
-        addOption("--no-warnings")
         addOption("--merge-output-format", "mp4")
-        addOption("--concurrent-fragments", "8")
-        addOption("--buffer-size", "256K")
-        addOption("--retries", "10")
-        addOption("--fragment-retries", "20")
-        addOption("--socket-timeout", "30")
+        applyCommonOptions(this, withFragments = true)
         addOption("--extractor-retries", "3")
 
         applyHeaders(this, referer)
-        if (useCookies) {
-            val cf = CookieStore.file(context)
-            if (cf.isFile) addOption("--cookies", cf.absolutePath)
+        attachCookieOption(this, useCookies, cookieFile)
         }
     }
 
@@ -121,8 +249,11 @@ class YtDlpRunner(private val context: Context) {
         stem: String,
         referer: String?,
         useCookies: Boolean,
-        kind: String
-    ): YoutubeDLRequest = YoutubeDLRequest(url).apply {
+        kind: String,
+        cookieFile: File? = null
+    ): YoutubeDLRequest {
+        require(isPublicHttpUrl(url)) { "Only public http/https URLs are allowed" }
+        return YoutubeDLRequest(url.trim()).apply {
         val tag = if (kind == "v") "v" else "a"
         val hFilter = qualityHeightFilter()
         addOption("-o", File(outDir, "$stem.$tag.%(ext)s").absolutePath)
@@ -140,20 +271,11 @@ class YtDlpRunner(private val context: Context) {
             "ba[acodec^=mp4a][protocol^=http]/ba[acodec^=mp4a]/ba[protocol^=http]/ba/b"
         }
         addOption("-f", fmt)
-        addOption("--no-mtime")
-        addOption("--no-playlist")
-        addOption("--no-warnings")
-        addOption("--concurrent-fragments", "8")
-        addOption("--buffer-size", "256K")
-        addOption("--retries", "10")
-        addOption("--fragment-retries", "20")
-        addOption("--socket-timeout", "30")
+        applyCommonOptions(this, withFragments = true)
         addOption("--extractor-retries", "3")
 
         applyHeaders(this, referer)
-        if (useCookies) {
-            val cf = CookieStore.file(context)
-            if (cf.isFile) addOption("--cookies", cf.absolutePath)
+        attachCookieOption(this, useCookies, cookieFile)
         }
     }
 
@@ -162,8 +284,11 @@ class YtDlpRunner(private val context: Context) {
         outDir: File,
         stem: String,
         referer: String?,
-        useCookies: Boolean
-    ): YoutubeDLRequest = YoutubeDLRequest(url).apply {
+        useCookies: Boolean,
+        cookieFile: File? = null
+    ): YoutubeDLRequest {
+        require(isPublicHttpUrl(url)) { "Only public http/https URLs are allowed" }
+        return YoutubeDLRequest(url.trim()).apply {
         val hFilter = qualityHeightFilter()
         addOption("-o", File(outDir, "$stem.%(ext)s").absolutePath)
         val fmt = if (hFilter.isNotEmpty()) {
@@ -172,24 +297,26 @@ class YtDlpRunner(private val context: Context) {
             "b[protocol^=http]/b"
         }
         addOption("-f", fmt)
-        addOption("--no-mtime")
-        addOption("--no-playlist")
-        addOption("--no-warnings")
-        addOption("--retries", "10")
-        addOption("--socket-timeout", "30")
+        applyCommonOptions(this, withFragments = false)
 
         applyHeaders(this, referer)
-        if (useCookies) {
-            val cf = CookieStore.file(context)
-            if (cf.isFile) addOption("--cookies", cf.absolutePath)
+        attachCookieOption(this, useCookies, cookieFile)
         }
     }
 
-    fun buildHlsRequest(found: WebViewExtractor.Found, outDir: File, base: String): YoutubeDLRequest =
-        YoutubeDLRequest(found.url).apply {
+    suspend fun buildHlsRequest(
+        found: WebViewExtractor.Found,
+        outDir: File,
+        base: String,
+        cookieFile: File? = null
+    ): YoutubeDLRequest {
+        require(isPublicHttpUrl(found.url)) { "Only public http/https URLs are allowed" }
+        val ffmpegUsable = withTimeoutOrNull(3_000L) {
+            withContext(Dispatchers.IO) { FfmpegCheck.status(context).usable }
+        } ?: false
+        return YoutubeDLRequest(found.url.trim()).apply {
             addOption("-o", File(outDir, "$base.%(ext)s").absolutePath)
             val hFilter = qualityHeightFilter()
-            val ffmpegUsable = FfmpegCheck.status(context).usable
             val fmt = if (ffmpegUsable) {
                 if (hFilter.isNotEmpty()) "bv*$hFilter+ba/b$hFilter/bv*+ba/b" else "bv*+ba/b"
             } else {
@@ -201,51 +328,65 @@ class YtDlpRunner(private val context: Context) {
             } else {
                 addOption("--hls-prefer-native")
             }
-            addOption("--no-mtime")
-            addOption("--no-playlist")
-            addOption("--no-warnings")
-            addOption("--concurrent-fragments", "8")
-            addOption("--fragment-retries", "20")
-            addOption("--buffer-size", "256K")
-            addOption("--retries", "10")
-            addOption("--socket-timeout", "30")
+            applyCommonOptions(this, withFragments = true)
+            addOption("--user-agent", NetClient.MOBILE_UA)
 
-            found.referer?.let {
-                addOption("--add-header", "Referer:$it")
-                addOption("--add-header", "Origin:${originOf(it)}")
-            }
-            found.cookie?.let { addOption("--add-header", "Cookie:$it") }
+            applyHeaders(this, found.referer)
+            attachCookieOption(this, useCookies = cookieFile != null, cookieFile = cookieFile)
         }
+    }
+
+    private fun applyCommonOptions(req: YoutubeDLRequest, withFragments: Boolean) {
+        req.addOption("--proto", "http,https")
+        req.addOption("--no-mtime")
+        req.addOption("--no-playlist")
+        req.addOption("--no-warnings")
+        req.addOption("--retries", "10")
+        req.addOption("--socket-timeout", "30")
+        if (withFragments) {
+            req.addOption("--concurrent-fragments", "8")
+            req.addOption("--buffer-size", "256K")
+            req.addOption("--fragment-retries", "20")
+        }
+    }
 
     private fun applyHeaders(req: YoutubeDLRequest, referer: String?) {
-        if (!referer.isNullOrBlank()) {
-            req.addOption("--add-header", "Referer:$referer")
-            req.addOption("--add-header", "Origin:${originOf(referer)}")
+        val cleanReferer = sanitizeHeaderValue(referer) ?: return
+        req.addOption("--add-header", "Referer:$cleanReferer")
+        val cleanOrigin = sanitizeHeaderValue(FormatUtil.originOf(cleanReferer))
+        if (!cleanOrigin.isNullOrBlank()) {
+            req.addOption("--add-header", "Origin:$cleanOrigin")
         }
     }
 
     // ---------------------------------------------------------------- 执行
 
     /**
-     * 包一层 execute：退出码非 0 收成 [Run]；用户取消则转成 [kotlinx.coroutines.CancellationException]。
+     * 包一层 execute：退出码非 0 收成 [Run]；用户取消则转成 [CancellationException]。
      */
     fun run(
         request: YoutubeDLRequest,
         procId: String,
+        targetUrl: String? = null,
         onLine: (Float, Long, String?) -> Unit
     ): Run {
         synchronized(procLock) {
             if (cancelledProcs.contains(procId)) {
                 cancelledProcs.remove(procId)
-                throw kotlinx.coroutines.CancellationException("已取消")
+                throw CancellationException("已取消")
             }
             activeProcs.add(procId)
         }
         return try {
-            // 注册后再次复核 tombstone，防止 kill() 抢跑导致孤儿进程
-            val alreadyCancelled = synchronized(procLock) { cancelledProcs.contains(procId) }
-            if (alreadyCancelled) {
-                throw kotlinx.coroutines.CancellationException("已取消")
+            if (targetUrl != null && !isPublicTargetHost(targetUrl)) {
+                return Run(1, "拒绝访问内网或回环地址")
+            }
+            // 完成阻塞 DNS 校验、真正调用 execute() 前二次锁内复检 cancelledProcs 并确保注册 activeProcs
+            synchronized(procLock) {
+                if (cancelledProcs.contains(procId)) {
+                    throw CancellationException("已取消")
+                }
+                activeProcs.add(procId)
             }
             val r = YoutubeDL.getInstance().execute(request, procId) { p, eta, line ->
                 if (synchronized(procLock) { cancelledProcs.contains(procId) }) {
@@ -253,12 +394,18 @@ class YtDlpRunner(private val context: Context) {
                 }
                 onLine(p, eta, line)
             }
+            if (synchronized(procLock) { cancelledProcs.contains(procId) }) {
+                throw CancellationException("已取消")
+            }
             Run(r.exitCode, "")
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
-        } catch (e: YoutubeDL.CanceledException) {
-            throw kotlinx.coroutines.CancellationException("已取消")
+        } catch (_: YoutubeDL.CanceledException) {
+            throw CancellationException("已取消")
         } catch (t: Throwable) {
+            if (synchronized(procLock) { cancelledProcs.contains(procId) }) {
+                throw CancellationException("已取消")
+            }
             Run(1, t.message ?: t.javaClass.simpleName)
         } finally {
             synchronized(procLock) {
@@ -288,18 +435,19 @@ class YtDlpRunner(private val context: Context) {
         keepVaultIds: Set<String> = emptySet()
     ): Outcome {
         var lastError = ""
+        if (!isPublicHttpUrl(url)) {
+            log("拒绝非法或内网链接（仅允许公网 http/https）")
+            return Outcome(null, "不支持的地址：仅允许公网 http/https 链接")
+        }
+        currentCoroutineContext().ensureActive()
+        val hostAllowed = withContext(Dispatchers.IO) { isPublicTargetHost(url) }
+        currentCoroutineContext().ensureActive()
+        if (!hostAllowed) {
+            log("拒绝解析到内网或回环地址的链接")
+            return Outcome(null, "拒绝访问内网或回环地址")
+        }
 
-        fun freshFiles(): List<File> = (outDir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.length() > 0 && it.name !in before }
-            .filter { vaultId == null || it.name.startsWith("$vaultId.") }
-            .filter {
-                !it.name.endsWith(".part") &&
-                    !it.name.contains(".part-Frag") &&
-                    !it.name.endsWith(".meta") &&
-                    !it.name.endsWith(".ytdl") &&
-                    !it.name.endsWith(".temp") &&
-                    !it.name.endsWith(".hls_tmp.ts")
-            }
+        fun freshFiles(): List<File> = listFreshFiles(outDir, before, vaultId)
 
         stage("探测 ffmpeg")
         val ffmpeg = withTimeoutOrNull(12_000) {
@@ -314,29 +462,44 @@ class YtDlpRunner(private val context: Context) {
         if (ffmpeg.usable) {
             currentCoroutineContext().ensureActive()
             stage("yt-dlp 开始解析并下载")
-            var run = run(buildRequest(url, outDir, stem, referer, useCookies, true), procId) { p, eta, line ->
-                onLine(p, eta, line)
+            var run = withCookieFile(useCookies) { cf ->
+                run(buildRequest(url, outDir, stem, referer, useCookies, true, cf), procId, url) { p, eta, line ->
+                    onLine(p, eta, line)
+                }
             }
+            currentCoroutineContext().ensureActive()
 
             // 最高画质那路是 HLS 分片，断流就换单文件重来 —— 宁可码率低点也要下完
-            if (run.exitCode != 0 && needsMp4Fallback(lastError.ifBlank { run.error })) {
+            if (run.exitCode != 0 && needsMp4Fallback(run.error)) {
                 currentCoroutineContext().ensureActive()
                 log("最高画质走的是 HLS 分片，断流了。改用单文件 mp4 重试…")
                 if (vaultId != null) {
-                    if (parallelWorkers <= 1) VaultStore.cleanPartials(context, keepVaultIds)
+                    val keepOtherVaultIds = keepVaultIds - vaultId
+                    if (parallelWorkers <= 1) {
+                        VaultStore.cleanPartials(context, keepOtherVaultIds)
+                    }
+                    cleanVaultAttemptPartials(outDir, before, vaultId)
                 } else {
                     MediaExport.cleanWorkDir(outDir)
                 }
                 currentCoroutineContext().ensureActive()
-                run = run(buildRequest(url, outDir, stem, referer, useCookies, false), procId) { p, eta, line ->
-                    onLine(p, eta, line)
+                run = withCookieFile(useCookies) { cf ->
+                    run(buildRequest(url, outDir, stem, referer, useCookies, false, cf), procId, url) { p, eta, line ->
+                        onLine(p, eta, line)
+                    }
                 }
+                currentCoroutineContext().ensureActive()
             }
 
             if (run.error.isNotBlank() && lastError.isBlank()) lastError = run.error
             log("yt-dlp 退出码 = ${run.exitCode}")
-            if (run.exitCode != 0 && run.error.isNotBlank()) {
-                log("yt-dlp 报错：${extractErrorLine(run.error)}")
+            if (run.exitCode != 0) {
+                if (run.error.isNotBlank()) {
+                    log("yt-dlp 报错：${extractErrorLine(run.error)}")
+                }
+                // 非零退出码时可能残留未合并的无声视频轨或损坏中间文件，严禁当成成品交付并同步清理残片
+                freshFiles().forEach { runCatching { it.delete() } }
+                return Outcome(null, lastError)
             }
             return Outcome(freshFiles().maxByOrNull { it.length() }, lastError)
         }
@@ -344,12 +507,22 @@ class YtDlpRunner(private val context: Context) {
         // ---- 没有 ffmpeg：画面/声音分开下 + MediaMuxer 合流
         currentCoroutineContext().ensureActive()
         stage("下载画面流")
-        val vRes = run(buildStreamRequest(url, outDir, stem, referer, useCookies, "v"), procId) { p, eta, line ->
-            onLine(p, eta, line)
+        val vRes = withCookieFile(useCookies) { cf ->
+            run(buildStreamRequest(url, outDir, stem, referer, useCookies, "v", cf), procId, url) { p, eta, line ->
+                onLine(p, eta, line)
+            }
         }
         if (vRes.error.isNotBlank() && lastError.isBlank()) lastError = vRes.error
         log("画面流退出码 = ${vRes.exitCode}")
         currentCoroutineContext().ensureActive()
+        if (vRes.exitCode != 0) {
+            if (vRes.error.isNotBlank()) {
+                log("画面流报错：${extractErrorLine(vRes.error)}")
+            }
+            // 非零退出码严禁交付残缺画面文件，清理残留后返回失败
+            freshFiles().filter { it.name.contains(".v.") }.forEach { runCatching { it.delete() } }
+            return Outcome(null, lastError)
+        }
 
         val vPart = freshFiles().filter { it.name.contains(".v.") }.maxByOrNull { it.length() }
 
@@ -359,12 +532,23 @@ class YtDlpRunner(private val context: Context) {
         if (vPart != null && !vHasAudio) {
             currentCoroutineContext().ensureActive()
             stage("下载声音流")
-            val aRes = run(buildStreamRequest(url, outDir, stem, referer, useCookies, "a"), procId) { p, eta, line ->
-                onLine(p, eta, line)
+            val aRes = withCookieFile(useCookies) { cf ->
+                run(buildStreamRequest(url, outDir, stem, referer, useCookies, "a", cf), procId, url) { p, eta, line ->
+                    onLine(p, eta, line)
+                }
             }
             if (aRes.error.isNotBlank() && lastError.isBlank()) lastError = aRes.error
             log("声音流退出码 = ${aRes.exitCode}")
             currentCoroutineContext().ensureActive()
+            if (aRes.exitCode != 0) {
+                if (aRes.error.isNotBlank()) {
+                    log("声音流报错：${extractErrorLine(aRes.error)}")
+                }
+                // 声音流退出码非 0 严禁交付残缺产物，清理中间文件后返回失败
+                freshFiles().filter { it.name.contains(".a.") || it.name.contains(".v.") }
+                    .forEach { runCatching { it.delete() } }
+                return Outcome(null, lastError)
+            }
             aPart = freshFiles().filter { it.name.contains(".a.") }.maxByOrNull { it.length() }
         }
 
@@ -380,11 +564,12 @@ class YtDlpRunner(private val context: Context) {
         } else if (aPart != null) {
             currentCoroutineContext().ensureActive()
             val dst = File(outDir, "$baseName.mp4")
-            log("画面 ${humanSize(vPart.length())} + 声音 ${humanSize(aPart.length())}，本机合并中…")
+            log("画面 ${FormatUtil.humanSize(vPart.length())} + 声音 ${FormatUtil.humanSize(aPart.length())}，本机合并中…")
             stage("本机合并中")
-            val r = Mp4Mux.mux(vPart, aPart, dst)
+            val ctx = currentCoroutineContext()
+            val r = Mp4Mux.mux(vPart, aPart, dst) { !ctx.isActive }
             if (r.ok) {
-                log("已合并成一个 mp4（${humanSize(dst.length())}）")
+                log("已合并成一个 mp4（${FormatUtil.humanSize(dst.length())}）")
                 runCatching { vPart.delete() }
                 runCatching { aPart.delete() }
                 dst
@@ -395,12 +580,27 @@ class YtDlpRunner(private val context: Context) {
                 runCatching { vPart.delete() }
                 runCatching { aPart.delete() }
                 currentCoroutineContext().ensureActive()
-                run(buildSimpleRequest(url, outDir, stem, referer, useCookies), procId) { p, eta, line ->
-                    onLine(p, eta, line)
+                val simpleRes = withCookieFile(useCookies) { cf ->
+                    run(buildSimpleRequest(url, outDir, stem, referer, useCookies, cf), procId, url) { p, eta, line ->
+                        onLine(p, eta, line)
+                    }
                 }
-                freshFiles()
-                    .filter { !it.name.contains(".v.") && !it.name.contains(".a.") }
-                    .maxByOrNull { it.length() }
+                currentCoroutineContext().ensureActive()
+                if (simpleRes.error.isNotBlank()) lastError = simpleRes.error
+                log("单文件回退退出码 = ${simpleRes.exitCode}")
+                if (simpleRes.exitCode != 0) {
+                    if (simpleRes.error.isNotBlank()) {
+                        log("单文件回退报错：${extractErrorLine(simpleRes.error)}")
+                    }
+                    freshFiles()
+                        .filter { !it.name.contains(".v.") && !it.name.contains(".a.") }
+                        .forEach { runCatching { it.delete() } }
+                    null
+                } else {
+                    freshFiles()
+                        .filter { !it.name.contains(".v.") && !it.name.contains(".a.") }
+                        .maxByOrNull { it.length() }
+                }
             }
         } else {
             log("这条只有画面、没有独立音轨，直接用画面文件")
@@ -421,9 +621,22 @@ class YtDlpRunner(private val context: Context) {
         vaultId: String? = null
     ): File? {
         currentCoroutineContext().ensureActive()
+        if (!isPublicHttpUrl(found.url)) {
+            log("拒绝非法或内网 HLS 链接（仅允许公网 http/https）")
+            return null
+        }
+        val hostAllowed = withContext(Dispatchers.IO) { isPublicTargetHost(found.url) }
+        currentCoroutineContext().ensureActive()
+        if (!hostAllowed) {
+            log("拒绝解析到内网或回环地址的 HLS 链接")
+            return null
+        }
         log("走 HLS：交给 yt-dlp 拼分片…")
-        val res = run(buildHlsRequest(found, outDir, base), procId) { p, eta, line ->
-            onLine(p, eta, line)
+        val res = withInlineCookieFile(found.url, found.cookie) { cf ->
+            val hlsReq = buildHlsRequest(found, outDir, base, cf)
+            run(hlsReq, procId, found.url) { p, eta, line ->
+                onLine(p, eta, line)
+            }
         }
         currentCoroutineContext().ensureActive()
         log("HLS 退出码 = ${res.exitCode}")
@@ -431,23 +644,22 @@ class YtDlpRunner(private val context: Context) {
             log("HLS 报错：${extractErrorLine(res.error)}")
         }
 
-        val got = pickNew(outDir, before, vaultId)
-        // yt-dlp 失败时会把已经收到的分片留在磁盘上。以前不管退出码直接 pickNew，
-        // 于是 6KB 的残片被当成成品写进私密空间。现在残片一律丢弃。
-        val g = got ?: run {
-            if (res.exitCode != 0) log("下载没走完，没有产物")
+        // 统一要求 exitCode == 0 才交付成品；非 0 时一律丢弃全部新产生残片，严禁把残缺产物当成成功交付
+        if (res.exitCode != 0) {
+            listFreshFiles(outDir, before, vaultId).forEach { partial ->
+                log("HLS 下载未成功（退出码 ${res.exitCode}），丢弃残片：${partial.name}（${FormatUtil.humanSize(partial.length())}）")
+                runCatching { partial.delete() }
+            }
             return null
         }
-        if (res.exitCode != 0) {
-            if (g.length() < MIN_PLAUSIBLE_BYTES) {
-                log("下载没走完，丢弃残片：${g.name}（${humanSize(g.length())}）")
-                runCatching { g.delete() }
-                return null
-            }
-            log("退出码非 0，但产物有 ${humanSize(g.length())}，继续校验")
+
+        val g = pickNew(outDir, before, vaultId) ?: run {
+            log("HLS 下载完成但未找到输出文件")
+            return null
         }
-        currentCoroutineContext().ensureActive()
-        return maybeRemuxTs(g, outDir, base, log)
+        val ctx = currentCoroutineContext()
+        ctx.ensureActive()
+        return maybeRemuxTs(g, outDir, base, log) { !ctx.isActive }
     }
 
     // ---------------------------------------------------------------- 判定与文案
@@ -515,15 +727,21 @@ class YtDlpRunner(private val context: Context) {
 
     // ---------------------------------------------------------------- 小工具
 
-    fun maybeRemuxTs(f: File?, outDir: File, base: String, log: (String) -> Unit): File? {
+    fun maybeRemuxTs(
+        f: File?,
+        outDir: File,
+        base: String,
+        log: (String) -> Unit,
+        isCancelled: () -> Boolean = { false }
+    ): File? {
         if (f == null) return null
         if (!f.extension.equals("ts", true)) return f
 
         val dst = File(outDir, "$base.mp4")
         log("HLS 落的是 TS 分片，正在重封装成 mp4…")
-        val r = Mp4Mux.remuxToMp4(f, dst)
+        val r = Mp4Mux.remuxToMp4(f, dst, isCancelled)
         return if (r.ok) {
-            log("重封装完成（${humanSize(dst.length())}）")
+            log("重封装完成（${FormatUtil.humanSize(dst.length())}）")
             runCatching { f.delete() }
             dst
         } else {
@@ -532,7 +750,13 @@ class YtDlpRunner(private val context: Context) {
         }
     }
 
-    private fun pickNew(outDir: File, before: Set<String>, vaultId: String? = null): File? =
+    private fun cleanVaultAttemptPartials(outDir: File, before: Set<String>, vaultId: String) {
+        (outDir.listFiles() ?: emptyArray())
+            .filter { it.isFile && it.name !in before && it.name.startsWith("$vaultId.") }
+            .forEach { runCatching { it.delete() } }
+    }
+
+    private fun listFreshFiles(outDir: File, before: Set<String>, vaultId: String? = null): List<File> =
         (outDir.listFiles() ?: emptyArray())
             .filter { it.isFile && it.length() > 0 && it.name !in before }
             .filter { vaultId == null || it.name.startsWith("$vaultId.") }
@@ -544,7 +768,9 @@ class YtDlpRunner(private val context: Context) {
                     !it.name.endsWith(".temp") &&
                     !it.name.endsWith(".hls_tmp.ts")
             }
-            .maxByOrNull { it.length() }
+
+    private fun pickNew(outDir: File, before: Set<String>, vaultId: String? = null): File? =
+        listFreshFiles(outDir, before, vaultId).maxByOrNull { it.length() }
 
     private fun extractErrorLine(raw: String): String =
         raw.lineSequence()
@@ -552,19 +778,10 @@ class YtDlpRunner(private val context: Context) {
             .firstOrNull { it.startsWith("ERROR", ignoreCase = true) }
             ?: raw.trim()
 
-    private fun originOf(referer: String): String = runCatching {
-        val u = java.net.URI(referer)
-        "${u.scheme}://${u.host}"
-    }.getOrDefault(referer)
-
-    private fun humanSize(bytes: Long): String = when {
-        bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / 1024.0 / 1024 / 1024)
-        bytes >= 1024L * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024)
-        bytes >= 1024 -> String.format("%.0f KB", bytes / 1024.0)
-        else -> "$bytes B"
-    }
-
     companion object {
+        private val INLINE_HOST_RE =
+            Regex("""^https?://(?:[^/@\s]+@)?(\[[^\]\s]+\]|[^/:?\s#]+)""", RegexOption.IGNORE_CASE)
+
         /** 小于这个体积的不可能是完整视频，只会是 HLS 残片 */
         const val MIN_PLAUSIBLE_BYTES = 300_000L
 

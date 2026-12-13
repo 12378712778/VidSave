@@ -29,6 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAIN = os.path.join(ROOT, "app", "src", "main", "java", "com", "vidsave", "app")
 PAGE_PULLER = os.path.join(MAIN, "util", "PagePuller.kt")
 WEBVIEW_EXTRACTOR = os.path.join(MAIN, "util", "WebViewExtractor.kt")
+SNIFF_ACTIVITY = os.path.join(MAIN, "SniffActivity.kt")
 
 FAILED: list[str] = []
 PASSED: list[str] = []
@@ -70,9 +71,17 @@ def const_js(src: str, name: str) -> str:
     return m.group(1)
 
 
+def val_js(src: str, name: str) -> str:
+    m = re.search(r'(?:private\s+)?val\s+' + name + r'\s*(?::\s*String)?\s*=\s*"""(.*?)"""', src, re.S)
+    if not m:
+        raise RuntimeError(f"源码里找不到 {name}")
+    return m.group(1)
+
+
 def load_scripts():
     puller = read_src(PAGE_PULLER)
     extractor = read_src(WEBVIEW_EXTRACTOR)
+    sniff = read_src(SNIFF_ACTIVITY)
 
     return {
         "pull": triple_after(puller, "private fun pullJs(urls: List<String>, nonce: String): String"),
@@ -80,6 +89,9 @@ def load_scripts():
         "hook": const_js(extractor, "HOOK_JS"),
         "scan": const_js(extractor, "SCAN_JS"),
         "probe": triple_after(extractor, "private fun probeJs(urls: List<String>): String"),
+        "sniff_hook": val_js(sniff, "hookJs"),
+        "sniff_scroll": val_js(sniff, "scrollJs"),
+        "sniff_stop_scroll": val_js(sniff, "stopScrollJs"),
     }
 
 
@@ -103,7 +115,12 @@ def fill_pull(js: str, urls: list[str], nonce: str = TEST_NONCE) -> str:
     out = fill_list(js, urls)
     if '"$nonce"' not in out:
         raise RuntimeError('pullJs 里没有找到 Kotlin 插值占位 "$nonce"')
-    return out.replace('"$nonce"', js_quote(nonce))
+    out = out.replace('"$nonce"', js_quote(nonce))
+    # Kotlin 编译期常量插值：JS_MAX_UNACKED_MSG_BYTES = 36L * 1024 * 1024（PagePuller.kt:71）
+    out = out.replace("$JS_MAX_UNACKED_MSG_BYTES", str(36 * 1024 * 1024))
+    if "$JS_MAX_UNACKED_MSG_BYTES" in out:
+        raise RuntimeError("pullJs 里仍有未替换的 Kotlin 常量插值")
+    return out
 
 
 # --------------------------------------------------------------------------- 真实 MPEG-TS 母本
@@ -240,7 +257,7 @@ BRIDGE_JS = r"""
   var state = {
     starts: [], segs: [], logs: [], errors: null, nonceRejects: [],
     doneCount: null, chunks: [], expect: null, count: 0, startInfo: null,
-    gatePassed: false
+    gatePassed: false, postMessages: 0, acksSent: 0
   };
   window.__vs = state;
   function checkNonce(method, nonce){
@@ -259,6 +276,33 @@ BRIDGE_JS = r"""
     return out;
   }
   window.VS = {
+    onmessage: null,
+    postMessage: function(raw){
+      state.postMessages++;
+      var obj = JSON.parse(String(raw));
+      var op = obj.op;
+      var nonce = obj.nonce;
+      if (op === 'start') {
+        window.VS.start(obj.info, nonce);
+      } else if (op === 'log') {
+        window.VS.log(obj.msg, nonce);
+      } else if (op === 'total') {
+        window.VS.total(obj.n, nonce);
+      } else if (op === 'seg') {
+        window.VS.seg(obj.index, obj.b64, obj.seq, obj.status, nonce);
+        if (state.errors === null && typeof window.VS.onmessage === 'function') {
+          var cb = window.VS.onmessage;
+          Promise.resolve().then(function(){
+            state.acksSent++;
+            try { cb({data: 'ack'}); } catch (e) {}
+          });
+        }
+      } else if (op === 'done') {
+        window.VS.done(obj.n, nonce);
+      } else if (op === 'fail') {
+        window.VS.fail(obj.msg, nonce);
+      }
+    },
     start: function(j, nonce){
       if (!checkNonce('start', nonce)) return;
       var o = JSON.parse(j);
@@ -270,7 +314,8 @@ BRIDGE_JS = r"""
     },
     seg: function(index, b64, seq, status, nonce){
       if (!checkNonce('seg', nonce)) return;
-      var isSliding = !!(state.startInfo && state.startInfo.endlist === false);
+      var diag = state.startInfo && state.startInfo.diag;
+      var isSliding = !!(diag ? diag.endlist === false : (state.startInfo && state.startInfo.endlist === false));
       if (state.expect !== null && seq !== state.expect) {
         if (isSliding && seq > state.expect) {
           state.logs.push('滑动窗口跳过丢失分片：期望 ' + state.expect + ' 实际 ' + seq);
@@ -348,6 +393,11 @@ def scenario_1(page, cdn, ts: bytes, parts: list[bytes], scripts):
     check(len(starts) == 1 and starts[0]["count"] == len(parts),
           "场景1 桥收到的分片数正确", f"starts={starts}")
     check(starts[0]["key"] is None, "场景1 明文播放列表不该上报密钥")
+    pm_count = page.evaluate("() => window.__vs.postMessages")
+    ack_count = page.evaluate("() => window.__vs.acksSent")
+    check(pm_count > 0 and ack_count >= len(parts),
+          "场景1 走 WebMessageListener 主通道（postMessage + ack）",
+          f"postMessages={pm_count} acksSent={ack_count}")
 
 
 def scenario_2(page, cdn, scripts):
@@ -468,6 +518,45 @@ def scenario_4c(page, cdn, scripts):
     check("不是播放列表" in err, "场景4c 拦截页被识破", err)
 
 
+def scenario_4d(page, cdn, scripts):
+    """HLS VOD（含 #EXT-X-ENDLIST）分片断号/缺片必须报错，绝不允许跳号拼残片。"""
+    print("\n[场景 4d] HLS VOD 分片断号与缺片拦截")
+    page.goto(cdn.page_origin + "/page/4d", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s4d/index.m3u8"]))
+    wait_settled(page, timeout=120_000)
+
+    st = page.evaluate("() => window.__vs")
+    err = st.get("errors") or ""
+    seqs = [s["seq"] for s in st.get("segs", [])]
+    check("HTTP 404" in err, "场景4d VOD 中间分片 404 必须报错", err)
+    check(st.get("doneCount") is None, "场景4d VOD 缺片时不得触发 done", str(st.get("doneCount")))
+    check(2 not in seqs, "场景4d VOD 缺片时后续分片 seg2 不得越过缺口落盘", str(seqs))
+
+    # 再直接验证 VOD 模式下桥层对断号（seq 0 -> 2）的严格拒绝
+    page.goto(cdn.page_origin + "/page/4d_gap", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    gap_err = page.evaluate(
+        """(nonce) => {
+            window.VS.postMessage(JSON.stringify({
+                op: 'start',
+                info: JSON.stringify({count: 3, key: null, init: null, diag: {endlist: true, duration: 12}}),
+                nonce: nonce
+            }));
+            window.VS.postMessage(JSON.stringify({op: 'seg', index: 0, b64: btoa('seg0'), seq: 0, status: 200, nonce: nonce}));
+            try {
+                window.VS.postMessage(JSON.stringify({op: 'seg', index: 1, b64: btoa('seg2'), seq: 2, status: 200, nonce: nonce}));
+            } catch (e) {
+                return String(e && e.message ? e.message : e);
+            }
+            return window.__vs.errors || '';
+        }""",
+        TEST_NONCE,
+    )
+    check("分片序号不连续" in gap_err and "期望 1 实际 2" in gap_err,
+          "场景4d VOD 模式 seq 0->2 断号必须被桥层严格拦截", gap_err)
+
+
 def scenario_5(page, cdn, scripts):
     """GATE_JS 点掉前置遮罩 + HOOK_JS 抓到无后缀播放列表 + probeJs + SCAN_JS。"""
     print("\n[场景 5] 前置遮罩 / fetch 钩子 / 页面内探测 / DOM 扫描")
@@ -504,6 +593,56 @@ def scenario_5(page, cdn, scripts):
           "场景5 SCAN_JS 带回了页面内探测成功的播放列表", str(data["k"]))
     check(data["t"].startswith("VidSave E2E"), "场景5 标题读对了", data["t"])
     check(data["n"] >= 1, "场景5 钩子请求计数 > 0", str(data["n"]))
+
+
+def scenario_6(page, cdn, scripts):
+    """SniffActivity.kt 真实 hookJs / scrollJs / stopScrollJs 抽取与行为校验。"""
+    print("\n[场景 6] SniffActivity.kt JS 抽取与 GraphQL 钩子/自动滚动校验")
+    check(len(scripts["sniff_hook"]) > 100 and "VidSaveBridge" in scripts["sniff_hook"],
+          "场景6 从 SniffActivity.kt 抽出真实 hookJs")
+    check(len(scripts["sniff_scroll"]) > 80 and "__vsScrollState" in scripts["sniff_scroll"],
+          "场景6 从 SniffActivity.kt 抽出真实 scrollJs")
+    check(len(scripts["sniff_stop_scroll"]) > 30 and "__vsScrollState" in scripts["sniff_stop_scroll"],
+          "场景6 从 SniffActivity.kt 抽出真实 stopScrollJs")
+
+    page.goto(cdn.page_origin + "/page/6", wait_until="load")
+    page.evaluate(
+        """() => {
+            window.__sniffMsgs = [];
+            window.VidSaveBridge = {
+                postMessage: function(raw) {
+                    window.__sniffMsgs.push(JSON.parse(String(raw)));
+                }
+            };
+        }"""
+    )
+    page.evaluate(scripts["sniff_hook"])
+    page.evaluate(
+        """() => {
+            fetch('/i/api/graphql/testOp/TweetResultByRestId');
+            fetch('/i/api/graphql/testOp/NoVideo');
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', '/i/api/graphql/testOp/TweetResultByRestId?via=xhr');
+            xhr.send();
+        }"""
+    )
+    page.wait_for_function("() => (window.__sniffMsgs || []).length >= 2", timeout=15_000)
+    # 稍等确认 NoVideo 请求不会误上报
+    time.sleep(0.3)
+    msgs = page.evaluate("() => window.__sniffMsgs")
+    check(len(msgs) == 2, "场景6 hookJs 仅上报含 video_info 的 fetch + XHR 两条 GraphQL 响应", str(len(msgs)))
+    check(all(m.get("type") == "payload" and "video_info" in m.get("text", "") for m in msgs),
+          "场景6 上报消息格式为 {type:'payload', text:...} 且含 video_info", str([m.get("type") for m in msgs]))
+
+    page.evaluate(scripts["sniff_scroll"])
+    running_state = page.evaluate("() => ({state: window.__vsScrollState, active: !!window.__vsScroll})")
+    check(running_state["state"] == "running" and running_state["active"] is True,
+          "场景6 scrollJs 启动后状态为 running 且定时器已挂起", str(running_state))
+
+    page.evaluate(scripts["sniff_stop_scroll"])
+    stopped_state = page.evaluate("() => ({state: window.__vsScrollState, active: !!window.__vsScroll})")
+    check(stopped_state["state"] == "stopped" and stopped_state["active"] is False,
+          "场景6 stopScrollJs 执行后状态为 stopped 且定时器已清理", str(stopped_state))
 
 
 # --------------------------------------------------------------------------- 路由
@@ -695,6 +834,30 @@ class Cdn(BaseMock):
                  "text/html", self.cors_headers(handler))
             return
 
+        # ---------- 场景 4d：HLS VOD（含 ENDLIST）中间分片 404 断号
+        if path == "/hls/s4d/index.m3u8":
+            body = (
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:3\n"
+                "#EXT-X-TARGETDURATION:4\n"
+                "#EXT-X-MEDIA-SEQUENCE:0\n"
+                "#EXTINF:4.0,\nseg0.ts\n"
+                "#EXTINF:4.0,\nseg1.ts\n"
+                "#EXTINF:4.0,\nseg2.ts\n"
+                "#EXT-X-ENDLIST\n"
+            )
+            self.serve_media(handler, path, body, "application/vnd.apple.mpegurl")
+            return
+        if path == "/hls/s4d/seg0.ts":
+            self.serve_media(handler, path, self.s3_segs[0])
+            return
+        if path == "/hls/s4d/seg1.ts":
+            send(handler, 404, "missing segment", "text/plain", self.cors_headers(handler))
+            return
+        if path == "/hls/s4d/seg2.ts":
+            self.serve_media(handler, path, self.s3_segs[2])
+            return
+
         # ---------- 场景 5：probeJs 用的播放列表
         if path == "/hls/s5/index.m3u8":
             self.serve_media(handler, path, "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n",
@@ -735,6 +898,17 @@ class Pages(BaseMock):
             send(handler, 200, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
                  "text/plain; charset=utf-8")
             return
+        if path == "/i/api/graphql/testOp/TweetResultByRestId":
+            send(
+                handler,
+                200,
+                '{"data":{"video_info":{"variants":[{"bitrate":2176000,"url":"https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/demo.mp4"}]}}}',
+                "application/json; charset=utf-8",
+            )
+            return
+        if path == "/i/api/graphql/testOp/NoVideo":
+            send(handler, 200, '{"data":{"text":"no video here"}}', "application/json; charset=utf-8")
+            return
         send(handler, 404, "not found")
 
 
@@ -748,7 +922,9 @@ def main() -> int:
     scripts = load_scripts()
     print(f"已从 Kotlin 源码抽出真实 JS：pullJs {len(scripts['pull'])} 字符 / "
           f"GATE_JS {len(scripts['gate'])} / HOOK_JS {len(scripts['hook'])} / "
-          f"SCAN_JS {len(scripts['scan'])} / probeJs {len(scripts['probe'])}")
+          f"SCAN_JS {len(scripts['scan'])} / probeJs {len(scripts['probe'])} / "
+          f"SniffActivity(hookJs {len(scripts['sniff_hook'])}, scrollJs {len(scripts['sniff_scroll'])}, "
+          f"stopScrollJs {len(scripts['sniff_stop_scroll'])})")
 
     print("正在用 av 现编真实 MPEG-TS 母本…")
     ts = make_ts(seconds=5, fps=25, width=320, height=240)
@@ -834,7 +1010,15 @@ def main() -> int:
             page.close()
 
             page = ctx.new_page()
+            scenario_4d(page, cdn, scripts)
+            page.close()
+
+            page = ctx.new_page()
             scenario_5(page, cdn, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_6(page, cdn, scripts)
             page.close()
         finally:
             ctx.close()

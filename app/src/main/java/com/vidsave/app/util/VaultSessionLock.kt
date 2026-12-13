@@ -15,11 +15,18 @@ object VaultSessionLock {
         locked = false
     }
 
+    fun unlock() {
+        locked = false
+    }
+
     fun lock() {
         locked = true
     }
 
     fun isLocked(): Boolean = locked
+
+    /** 兼容旧调用方（如 VaultPlayerActivity） */
+    fun isRealUnlocked(): Boolean = !locked
 
     fun onAppBackgrounded() {
         locked = true

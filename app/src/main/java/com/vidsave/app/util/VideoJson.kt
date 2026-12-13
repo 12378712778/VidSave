@@ -1,6 +1,8 @@
 package com.vidsave.app.util
 
 import org.json.JSONObject
+import java.net.URI
+import java.util.Locale
 
 /**
  * X（Twitter）GraphQL 响应解析。
@@ -95,6 +97,26 @@ object VideoJson {
         return -1
     }
 
+    /**
+     * 校验解析器出口提取出的媒体 URL：
+     * 1) 拒绝包含控制字符（如 \r / \n / \u0000）的输入；
+     * 2) 必须通过公网 HTTP(S) 校验（仅在本地 MockWebServer 单测环境放行回环主机）。
+     */
+    internal fun isSafeMediaUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        for (c in url) {
+            if (c == '\r' || c == '\n' || c == '\u0000' || c.code < 0x20) return false
+        }
+        if (NetClient.isPublicHttpUrl(url)) return true
+        if (NetClient.allowLoopbackForTest &&
+            (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))
+        ) {
+            val host = runCatching { URI(url).host?.lowercase(Locale.ROOT)?.trim('[', ']', '.') }.getOrNull()
+            if (host == "127.0.0.1" || host == "localhost" || host == "::1") return true
+        }
+        return false
+    }
+
     private fun parseInfo(info: JSONObject, out: MutableMap<String, Hit>) {
         val variants = info.optJSONArray("variants") ?: return
 
@@ -103,8 +125,8 @@ object VideoJson {
 
         for (i in 0 until variants.length()) {
             val v = variants.optJSONObject(i) ?: continue
-            val url = v.optString("url")
-            if (url.isBlank()) continue
+            val url = v.optString("url").trim()
+            if (!isSafeMediaUrl(url)) continue
 
             val ct = v.optString("content_type")
             val looksMp4 = ct.contains("mp4", ignoreCase = true) || url.contains(".mp4")

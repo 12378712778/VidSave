@@ -11,6 +11,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -19,6 +20,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -385,33 +387,6 @@ class HlsDownloaderTest {
     }
 
     @Test
-    fun decryptAes128WithImageHeaderFallback_stripsOuterPngHeader() {
-        val key = ByteArray(16) { (it + 3).toByte() }
-        val iv = ByteArray(16) { 0x01 }
-        val spec = SecretKeySpec(key, "AES")
-        val plainTs = ByteArray(188 * 2) { 0x22 }.apply {
-            this[0] = 0x47
-            this[188] = 0x47
-        }
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, spec, IvParameterSpec(iv))
-        val encrypted = cipher.doFinal(plainTs)
-
-        // 构造带 PNG 魔数与 IEND + 4 字节 CRC 的伪装外包头
-        val fakePng = byteArrayOf(
-            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x00,
-            0x49, 0x45, 0x4E, 0x44, // IEND
-            0xAE.toByte(), 0x42, 0x60, 0x82.toByte() // CRC
-        )
-        val wrapped = fakePng + encrypted
-
-        val (decrypted, stripped) = HlsDownloader.decryptAes128WithImageHeaderFallback(wrapped, spec, iv)
-        assertEquals(fakePng.size, stripped)
-        assertArrayEquals(plainTs, decrypted)
-    }
-
-    @Test
     fun cleanM3u_stripsFakePngHeaderBeforeExtm3u() {
         val fakeWrapped = "\u0089PNG\r\n\u001a\nIHDRxxxxIDAT#EXTM3U\n#EXTINF:4.0,\ns0.png\n#EXT-X-ENDLIST"
         val cleaned = HlsDownloader.cleanM3u(fakeWrapped)
@@ -428,5 +403,206 @@ class HlsDownloaderTest {
         assertEquals("https://a.com/1080.m3u8", HlsDownloader.pickVariant(variants, Prefs.QUALITY_BEST).uri)
         assertEquals("https://a.com/720.m3u8", HlsDownloader.pickVariant(variants, Prefs.QUALITY_720).uri)
         assertEquals("https://a.com/480.m3u8", HlsDownloader.pickVariant(variants, Prefs.QUALITY_480).uri)
+    }
+
+    @Test
+    fun hlsDownloader_nonRangeCdnReturns200WithPartialTmp_recoversWithoutDeadlock() = runBlocking {
+        val fullSeg = ByteArray(188 * 4) { idx -> ((idx * 13) and 0xFF).toByte() }.apply {
+            this[0] = 0x47
+            this[188] = 0x47
+            this[376] = 0x47
+            this[564] = 0x47
+        }
+        val sawRangeHeader = AtomicBoolean(false)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/hls/index.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXT-X-TARGETDURATION:4
+                        #EXTINF:4.0,
+                        seg0.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/hls/seg0.ts" -> {
+                        if (!request.getHeader("Range").isNullOrBlank()) {
+                            sawRangeHeader.set(true)
+                        }
+                        // 模拟非 Range CDN：忽略 Range 请求头，始终返回 200 与完整分片
+                        MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Length", fullSeg.size)
+                            .setBody(Buffer().write(fullSeg))
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val baseName = "non_range_video"
+        val sourceKey = "patch455_non_range_source"
+        val segUrl = server.url("/hls/seg0.ts").toString()
+        val cacheDir = HlsDownloader.cacheDirFor(outDir, baseName, sourceKey).apply { mkdirs() }
+        File(cacheDir, "manifest.meta").writeText(
+            "count=1\nfirst=$segUrl\nlast=$segUrl",
+            Charsets.UTF_8
+        )
+        // 预先写入半截 .seg.tmp 触发 existingOffset > 0
+        File(cacheDir, "000000.seg.tmp").writeBytes(fullSeg.copyOfRange(0, 188))
+
+        val logs = ArrayList<String>()
+        val outFile = HlsDownloader.download(
+            playlistUrl = server.url("/hls/index.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = baseName,
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> },
+            sourceKey = sourceKey
+        )
+
+        assertTrue("应先发起携带 Range 头的断点续传请求", sawRangeHeader.get())
+        assertNotNull("非 Range CDN 返回 200 不应死锁失败：${logs.joinToString()}", outFile)
+        assertTrue("产出文件应存在", outFile!!.isFile)
+        assertArrayEquals("最终产出内容应与完整分片一致", fullSeg, outFile.readBytes())
+    }
+
+    @Test
+    fun download_picksHighestBandwidthIgnoringAverageBandwidthPrefix() = runBlocking {
+        val lowSeg = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x10 }
+        val hdSeg = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x20 }
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/master_avg.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=5000000,BANDWIDTH=800000
+                        low.m3u8
+                        #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1500000,BANDWIDTH=2500000
+                        hd.m3u8
+                        """.trimIndent()
+                    )
+                    "/low.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXTINF:4.0,
+                        low0.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/hd.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXTINF:4.0,
+                        hd0.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/low0.ts" -> MockResponse().setBody(Buffer().write(lowSeg))
+                    "/hd0.ts" -> MockResponse().setBody(Buffer().write(hdSeg))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val logs = ArrayList<String>()
+        val file = HlsDownloader.download(
+            playlistUrl = server.url("/master_avg.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "avg_bw_test",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> },
+            qualityPref = Prefs.QUALITY_BEST
+        )
+
+        assertNotNull("应按真实 BANDWIDTH 选中高码率流：${logs.joinToString()}", file)
+        assertArrayEquals("不应被 AVERAGE-BANDWIDTH 误导选成低码率流", hdSeg, file!!.readBytes())
+        assertTrue(logs.any { it.contains("BANDWIDTH=2500000") })
+    }
+
+    @Test
+    fun download_ignoresNonIdentityKeyFormatAfterAes128() = runBlocking {
+        val key = ByteArray(16) { (it + 9).toByte() }
+        val plain0 = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x33 }
+        val iv0 = ByteArray(16)
+        val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        c.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv0))
+        val enc0 = c.doFinal(plain0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/multi_keyformat.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-MEDIA-SEQUENCE:0
+                        #EXT-X-KEY:METHOD=AES-128,URI="k.key"
+                        #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay.example/key",KEYFORMAT="com.apple.streamingkeydelivery"
+                        #EXTINF:4.0,
+                        s0.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/k.key" -> MockResponse().setBody(Buffer().write(key))
+                    "/s0.ts" -> MockResponse().setBody(Buffer().write(enc0))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val logs = ArrayList<String>()
+        val file = HlsDownloader.download(
+            playlistUrl = server.url("/multi_keyformat.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "keyformat_test",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> }
+        )
+
+        assertNotNull("非 identity KEYFORMAT 不应覆盖已有 AES-128 密钥：${logs.joinToString()}", file)
+        assertArrayEquals(plain0, file!!.readBytes())
+    }
+
+    @Test
+    fun cookieForDerivedUrl_clearsCookieAcrossOriginsAndKeepsSameOrigin() {
+        val origin = "https://video.example.com/hls/master.m3u8"
+        val cookie = "session=secret123"
+
+        assertEquals(
+            "同源派生 URL 应保留 Cookie",
+            cookie,
+            HlsDownloader.cookieForDerivedUrl(origin, "https://video.example.com/hls/seg0.ts", cookie)
+        )
+        assertNull(
+            "跨域名派生 URL 必须清空 Cookie",
+            HlsDownloader.cookieForDerivedUrl(origin, "https://cdn.other.com/hls/seg0.ts", cookie)
+        )
+        assertNull(
+            "跨端口派生 URL 必须清空 Cookie",
+            HlsDownloader.cookieForDerivedUrl(origin, "https://video.example.com:8443/hls/seg0.ts", cookie)
+        )
+        assertNull(
+            "协议变化时必须清空 Cookie",
+            HlsDownloader.cookieForDerivedUrl(origin, "http://video.example.com/hls/seg0.ts", cookie)
+        )
+        assertNull(
+            "空白 Cookie 应返回 null",
+            HlsDownloader.cookieForDerivedUrl(origin, "https://video.example.com/hls/seg0.ts", "   ")
+        )
+
+        assertTrue(HlsDownloader.isAllowedDerivedUrl(origin, "https://cdn.other.com/hls/seg0.ts"))
+        assertFalse(HlsDownloader.isAllowedDerivedUrl(origin, "http://video.example.com/hls/seg0.ts"))
+        assertFalse(HlsDownloader.isAllowedDerivedUrl(origin, "https://192.168.1.10/hls/seg0.ts"))
     }
 }

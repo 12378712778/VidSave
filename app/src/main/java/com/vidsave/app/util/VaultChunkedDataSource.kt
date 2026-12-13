@@ -152,12 +152,6 @@ class VaultChunkedDataSource private constructor(
             header: VaultChunked.Header
         ) : this(file, header, null)
 
-        internal constructor(
-            file: File,
-            header: VaultChunked.Header,
-            kek: SecretKey
-        ) : this(file, header, kek)
-
         private val lock = Any()
         @Volatile
         private var released = false

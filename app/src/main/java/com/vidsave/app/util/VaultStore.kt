@@ -1,6 +1,9 @@
 package com.vidsave.app.util
 
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Log
@@ -12,7 +15,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import javax.crypto.Cipher
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -34,8 +41,24 @@ object VaultStore {
     private const val TAG = "VidSave"
     private const val PREF = "vidsave_vault_items"
     private const val KEY = "items"
+    private const val INDEX_FILE_NAME = ".vault_index.enc"
+    private const val INDEX_TRANSFORM = "AES/GCM/NoPadding"
+    private const val INDEX_TAG_BITS = 128
+    private val INDEX_MAGIC = "VSI1".toByteArray(Charsets.US_ASCII)
     private const val HLS_CACHE_PREFIX = ".hls_cache_"
     private const val HLS_CACHE_TTL_MS = 30_000L
+
+    /** 仅供 JVM 单测显式注入测试密钥（生产环境为 null，强制走 Android Keystore Fail-Closed） */
+    @Volatile
+    internal var testKeyProvider: (() -> SecretKey)? = null
+
+    private fun resolveKey(): SecretKey? {
+        val provider = testKeyProvider
+        if (provider != null) {
+            return runCatching { provider() }.getOrNull()
+        }
+        return runCatching { VaultCrypto.obtainKey() }.getOrNull()
+    }
 
     private val TIME_FMT = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat =
@@ -45,15 +68,66 @@ object VaultStore {
     private val FRAGMENT_RE = Regex("""\.f\d+\.""")
     private val SANITIZE_RE = Regex("[\\\\/:*?\"<>|]")
 
-    /** 原子内存快照缓存：避免多线程预热与列表读取时出现撕裂读或重复解析 JSON */
+    /** 原子内存快照缓存：避免多线程预热与列表读取时出现撕裂读或重复解密/解析 JSON */
     private data class CacheSnapshot(
-        val raw: String,
+        val filePath: String,
+        val mtime: Long,
+        val length: Long,
         val items: List<Item>,
         val byId: Map<String, Item> = items.associateBy { it.id }
     )
 
+    private val indexLock = Any()
+
     @Volatile
     private var cache: CacheSnapshot? = null
+
+    /** 按索引路径记录是否发生解密/读取异常，防止将损坏或密钥不匹配的索引误当空库覆写导致全库元数据丢失 */
+    @Volatile
+    private var indexReadCorrupted: Boolean = false
+    @Volatile
+    private var indexCorruptedPath: String = ""
+
+    private fun clearIndexCorrupted(idxPath: String? = null) {
+        if (idxPath == null || indexCorruptedPath.isEmpty() || indexCorruptedPath == idxPath) {
+            indexReadCorrupted = false
+            indexCorruptedPath = ""
+        }
+    }
+
+    private fun isIndexCorruptedFor(idxPath: String): Boolean =
+        indexReadCorrupted && (indexCorruptedPath.isEmpty() || indexCorruptedPath == idxPath)
+
+    private fun checkIndexWritableLocked(idxFile: File) {
+        val idxPath = idxFile.absolutePath
+        if (isIndexCorruptedFor(idxPath)) {
+            throw IOException("私密索引解密失败，已拒绝写入以防覆盖已有视频元数据")
+        }
+        if (idxFile.isFile && idxFile.length() > 0L) {
+            val snap = cache
+            val cacheValid = snap != null &&
+                snap.filePath == idxPath &&
+                snap.mtime == idxFile.lastModified() &&
+                snap.length == idxFile.length()
+            if (!cacheValid) {
+                val checkKey = resolveKey()
+                val checkRaw = if (checkKey != null) readEncryptedIndex(idxFile, checkKey) else null
+                if (checkRaw == null) {
+                    indexReadCorrupted = true
+                    indexCorruptedPath = idxPath
+                    Log.e(TAG, "vault index unreadable (${idxFile.length()}B), refusing write to protect metadata: $idxPath")
+                    throw IOException("私密索引解密失败，已拒绝写入以防覆盖已有视频元数据")
+                }
+            }
+        }
+    }
+
+    internal fun assertIndexWritable(context: Context) {
+        val idxFile = indexFile(context)
+        synchronized(indexLock) {
+            checkIndexWritableLocked(idxFile)
+        }
+    }
 
     /** 进程级文件索引 + 目录时间戳缓存：dataFile() O(1) 命中，消除 O(N^2) listFiles() 扫描 */
     private val fileIndex = ConcurrentHashMap<String, File>()
@@ -135,39 +209,71 @@ object VaultStore {
     fun tmpDir(context: Context): File =
         File(context.cacheDir, "vault_tmp").apply { mkdirs() }
 
+    /** 外部应用交接专用目录（仅此目录经 FileProvider 对外授权，与 vault_tmp/ 严格隔离） */
+    fun handoffDir(context: Context): File =
+        File(context.cacheDir, "vault_handoff").apply { mkdirs() }
+
     /**
      * 外部应用交接（如跳转 SubNova 导字幕）活跃临时文件的短暂豁免记录。
-     * 切后台时仅豁免该单条活跃交接文件（最长 30 分钟），其余 vault_tmp 与全部 vault_thumbs 仍立即清除；
-     * 回到 VidSave 前台、超时或清空私密空间时立刻删除。
+     * 切后台时仅豁免该单条活跃交接文件（最长 30 分钟），其余 vault_tmp、非豁免 vault_handoff 与全部 vault_thumbs 仍立即清除；
+     * 回到 VidSave 前台、超时或清空私密空间时立刻删除并回收 URI 读取权限。
      */
-    @Volatile private var activeHandoffPath: String? = null
-    @Volatile private var activeHandoffAtMs: Long = 0L
+    private data class ActiveHandoff(
+        val path: String,
+        val uri: Uri?,
+        val createdAtMs: Long
+    )
+
+    @Volatile
+    private var activeHandoff: ActiveHandoff? = null
     private const val HANDOFF_TTL_MS = 30L * 60L * 1000L
 
-    fun markActiveHandoff(file: File) {
-        activeHandoffPath = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
-        activeHandoffAtMs = System.currentTimeMillis()
+    fun markActiveHandoff(file: File, uri: Uri? = null, context: Context? = null) {
+        val canonical = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        val next = ActiveHandoff(
+            path = canonical,
+            uri = uri,
+            createdAtMs = System.currentTimeMillis()
+        )
+        val prev = activeHandoff
+        activeHandoff = next
+        if (context != null && prev?.uri != null && prev.uri != uri) {
+            runCatching {
+                context.revokeUriPermission(prev.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
     }
 
     fun clearActiveHandoff(context: Context? = null) {
-        val path = activeHandoffPath
-        activeHandoffPath = null
-        activeHandoffAtMs = 0L
-        if (!path.isNullOrBlank()) {
-            runCatching { File(path).delete() }
+        val prev = activeHandoff
+        activeHandoff = null
+        if (prev == null) return
+        if (context != null && prev.uri != null) {
+            runCatching {
+                context.revokeUriPermission(prev.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        if (prev.path.isNotBlank()) {
+            runCatching { File(prev.path).delete() }
         }
     }
 
-    private fun isExemptHandoff(file: File, now: Long): Boolean {
-        val target = activeHandoffPath ?: return false
-        val age = now - activeHandoffAtMs
+    private fun isExemptHandoff(context: Context?, file: File, now: Long): Boolean {
+        val current = activeHandoff ?: return false
+        val age = now - current.createdAtMs
         if (age !in 0L until HANDOFF_TTL_MS) {
-            activeHandoffPath = null
-            activeHandoffAtMs = 0L
+            if (activeHandoff === current) {
+                activeHandoff = null
+            }
+            if (context != null && current.uri != null) {
+                runCatching {
+                    context.revokeUriPermission(current.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
             return false
         }
         val cand = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
-        return cand == target
+        return cand == current.path
     }
 
     /** 列表缩略图磁盘缓存目录（避免每次重进私密空间重复解码视频帧） */
@@ -198,9 +304,13 @@ object VaultStore {
                 if (dot > 0) {
                     val id = name.substring(0, dot)
                     val prev = target[id]
-                    if (prev == null || (overwriteExisting && prev.extension.equals("vse", ignoreCase = true))) {
-                        target[id] = f
-                    } else if (overwriteExisting && f.extension.equals("vse", ignoreCase = true)) {
+                    val shouldReplace = when {
+                        prev == null -> true
+                        overwriteExisting && prev.parentFile != d -> true
+                        f.extension.equals("vse", ignoreCase = true) -> true
+                        else -> false
+                    }
+                    if (shouldReplace) {
                         target[id] = f
                     }
                 }
@@ -232,7 +342,7 @@ object VaultStore {
             val freshMap = HashMap<String, File>()
             // 先扫旧外置目录作为只读兜底，再扫内部存储目录覆盖（内部目录优先）
             if (legacy != null && legacy.isDirectory) {
-                scanDirIntoMap(legacy, freshMap, overwriteExisting = true)
+                scanDirIntoMap(legacy, freshMap, overwriteExisting = false)
             }
             scanDirIntoMap(d, freshMap, overwriteExisting = true)
             fileIndex.clear()
@@ -377,41 +487,167 @@ object VaultStore {
         }
     }
 
-    // ---------------------------------------------------------------- 元数据
+    // ---------------------------------------------------------------- 元数据（AES-256-GCM 加密索引）
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
-    fun all(context: Context): List<Item> {
-        val raw = prefs(context).getString(KEY, null) ?: return emptyList()
-        val snap = cache
-        if (snap != null && snap.raw == raw) return snap.items
-        val parsed = runCatching {
-            val arr = JSONArray(raw)
-            val out = ArrayList<Item>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id")
-                if (id.isBlank()) continue
-                val ext = o.optString("ext", "")
-                // 老记录没有 ext/encrypted 字段，一律视为加密遗留
-                val encrypted = o.optBoolean("encrypted", ext.isBlank())
-                val durationMs = o.optLong("durationMs", -1L)
-                out += Item(
-                    id = id,
-                    name = o.optString("name"),
-                    sizeBytes = o.optLong("sizeBytes"),
-                    addedAt = o.optLong("addedAt"),
-                    mime = o.optString("mime", "video/mp4"),
-                    ext = ext,
-                    encrypted = encrypted,
-                    durationMs = durationMs,
-                    starred = o.optBoolean("starred", false)
-                )
+    private fun indexFile(context: Context): File = File(dir(context), INDEX_FILE_NAME)
+
+    private fun parseItemsJson(raw: String): List<Item> = runCatching {
+        val arr = JSONArray(raw)
+        val out = ArrayList<Item>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            if (id.isBlank()) continue
+            val ext = o.optString("ext", "")
+            // 老记录没有 ext/encrypted 字段，一律视为加密遗留
+            val encrypted = o.optBoolean("encrypted", ext.isBlank())
+            val durationMs = o.optLong("durationMs", -1L)
+            out += Item(
+                id = id,
+                name = o.optString("name"),
+                sizeBytes = o.optLong("sizeBytes"),
+                addedAt = o.optLong("addedAt"),
+                mime = o.optString("mime", "video/mp4"),
+                ext = ext,
+                encrypted = encrypted,
+                durationMs = durationMs,
+                starred = o.optBoolean("starred", false)
+            )
+        }
+        out.sortedByDescending { it.addedAt }
+    }.getOrDefault(emptyList())
+
+    private fun writeEncryptedIndex(context: Context, json: String, key: SecretKey): Boolean {
+        val target = indexFile(context)
+        val tmp = File(target.parentFile, ".vault_index.${System.nanoTime()}.enc.tmp")
+        return try {
+            val cipher = Cipher.getInstance(INDEX_TRANSFORM)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD(INDEX_MAGIC)
+            val iv = cipher.iv
+            require(iv.size in 1..32) { "unexpected index iv size ${iv.size}" }
+            val ct = cipher.doFinal(json.toByteArray(Charsets.UTF_8))
+            FileOutputStream(tmp).use { out ->
+                out.write(INDEX_MAGIC)
+                out.write(iv.size)
+                out.write(iv)
+                out.write(ct)
+                out.flush()
             }
-            out.sortedByDescending { it.addedAt }
-        }.getOrDefault(emptyList())
-        cache = CacheSnapshot(raw, parsed)
-        return parsed
+            if (!FormatUtil.atomicMove(tmp, target)) {
+                throw IOException("atomic rename failed for vault index")
+            }
+            true
+        } catch (e: Throwable) {
+            Log.e(TAG, "writeEncryptedIndex failed", e)
+            false
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
+    private fun readEncryptedIndex(file: File, key: SecretKey): String? {
+        if (!file.isFile || file.length() < INDEX_MAGIC.size + 1 + 12 + 16) return null
+        return try {
+            val all = file.readBytes()
+            for (i in INDEX_MAGIC.indices) {
+                if (all[i] != INDEX_MAGIC[i]) return null
+            }
+            val ivLen = all[INDEX_MAGIC.size].toInt() and 0xFF
+            if (ivLen !in 1..32) return null
+            val ctStart = INDEX_MAGIC.size + 1 + ivLen
+            if (ctStart >= all.size) return null
+            val iv = all.copyOfRange(INDEX_MAGIC.size + 1, ctStart)
+            val cipher = Cipher.getInstance(INDEX_TRANSFORM)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(INDEX_TAG_BITS, iv))
+            cipher.updateAAD(INDEX_MAGIC)
+            val plain = cipher.doFinal(all, ctStart, all.size - ctStart)
+            String(plain, Charsets.UTF_8)
+        } catch (e: Throwable) {
+            Log.e(TAG, "readEncryptedIndex failed", e)
+            null
+        }
+    }
+
+    fun all(context: Context): List<Item> {
+        val idxFile = indexFile(context)
+        val idxPath = idxFile.absolutePath
+        val legacyRaw = prefs(context).getString(KEY, null)
+
+        if (idxFile.isFile && legacyRaw == null) {
+            val snap = cache
+            if (snap != null &&
+                snap.filePath == idxPath &&
+                snap.mtime == idxFile.lastModified() &&
+                snap.length == idxFile.length()
+            ) {
+                return snap.items
+            }
+        }
+
+        synchronized(indexLock) {
+            val freshLegacy = prefs(context).getString(KEY, null)
+            if (idxFile.isFile) {
+                val mtime = idxFile.lastModified()
+                val len = idxFile.length()
+                val snap = cache
+                if (freshLegacy == null &&
+                    snap != null &&
+                    snap.filePath == idxPath &&
+                    snap.mtime == mtime &&
+                    snap.length == len
+                ) {
+                    return snap.items
+                }
+                val key = resolveKey()
+                if (key == null) {
+                    if (len > 0L) {
+                        indexReadCorrupted = true
+                        indexCorruptedPath = idxPath
+                        Log.e(TAG, "all: vault index exists (${len}B) but encryption key unavailable: $idxPath")
+                    }
+                    return emptyList()
+                }
+                val raw = readEncryptedIndex(idxFile, key)
+                if (raw == null) {
+                    if (len > 0L) {
+                        indexReadCorrupted = true
+                        indexCorruptedPath = idxPath
+                        Log.e(TAG, "all: readEncryptedIndex returned null for non-empty index (${len}B): $idxPath")
+                    }
+                    return emptyList()
+                }
+                if (freshLegacy != null) {
+                    prefs(context).edit().remove(KEY).apply()
+                }
+                val parsed = parseItemsJson(raw)
+                cache = CacheSnapshot(idxPath, mtime, len, parsed)
+                clearIndexCorrupted(idxPath)
+                return parsed
+            }
+
+            if (freshLegacy != null) {
+                val parsed = parseItemsJson(freshLegacy)
+                val key = resolveKey()
+                if (key != null && writeEncryptedIndex(context, freshLegacy, key)) {
+                    prefs(context).edit().remove(KEY).apply()
+                    cache = CacheSnapshot(
+                        idxPath,
+                        idxFile.lastModified(),
+                        idxFile.length(),
+                        parsed
+                    )
+                    clearIndexCorrupted(idxPath)
+                }
+                return parsed
+            }
+
+            cache = null
+            clearIndexCorrupted(idxPath)
+            return emptyList()
+        }
     }
 
     private fun write(context: Context, items: List<Item>) {
@@ -433,8 +669,37 @@ object VaultStore {
             )
         }
         val json = arr.toString()
-        cache = CacheSnapshot(json, sorted)
-        prefs(context).edit().putString(KEY, json).apply()
+        val idxFile = indexFile(context)
+
+        synchronized(indexLock) {
+            checkIndexWritableLocked(idxFile)
+            val key = resolveKey()
+            if (key == null) {
+                if (sorted.isEmpty()) {
+                    runCatching { idxFile.delete() }
+                    if (prefs(context).contains(KEY)) {
+                        prefs(context).edit().remove(KEY).apply()
+                    }
+                    cache = null
+                    clearIndexCorrupted(idxFile.absolutePath)
+                    return
+                }
+                throw IOException("私密空间加密不可用")
+            }
+            if (!writeEncryptedIndex(context, json, key)) {
+                throw IOException("私密空间元数据加密落盘失败")
+            }
+            if (prefs(context).contains(KEY)) {
+                prefs(context).edit().remove(KEY).apply()
+            }
+            cache = CacheSnapshot(
+                idxFile.absolutePath,
+                idxFile.lastModified(),
+                idxFile.length(),
+                sorted
+            )
+            clearIndexCorrupted(idxFile.absolutePath)
+        }
     }
 
     @Synchronized
@@ -451,7 +716,6 @@ object VaultStore {
         return list.firstOrNull { it.id == id }
     }
 
-    fun totalSize(context: Context): Long = all(context).sumOf { it.sizeBytes }
 
     // ---------------------------------------------------------------- 操作
 
@@ -464,10 +728,10 @@ object VaultStore {
      * 若当前环境无 Keystore（如 JVM 单测环境），则保留明文文件兼容。
      */
     fun register(context: Context, id: String, file: File, displayName: String): Item {
+        assertIndexWritable(context)
         val name = displayName.ifBlank { file.name }
         val ext = file.extension.lowercase(Locale.ROOT).ifBlank { "mp4" }
         val mime = MediaExport.mimeOf(file)
-        val plainSize = file.length()
         val vaultDir = dir(context)
 
         // 已是分块密文（VSE2/VSE3）时直接登记
@@ -494,35 +758,77 @@ object VaultStore {
             return item
         }
 
-        val durationMs = probeDurationMs(file)
-        var finalFile = file
-        var encrypted = false
+        return encryptFileToItem(
+            context = context,
+            src = file,
+            displayName = name,
+            id = id,
+            extOverride = ext,
+            registerNow = true,
+            deleteSourceOnSuccess = true,
+            deleteSourceOnFailure = true,
+            throwOnFailure = true
+        )!!
+    }
 
-        if (VaultCrypto.isAvailable()) {
-            if (!file.isFile || plainSize <= 0L) {
-                runCatching { file.delete() }
-                throw IOException("私密空间加密失败")
-            }
-            val dstVse = File(vaultDir, "$id.vse")
-            val tmpVse = File(vaultDir, ".enc_$id.vse.tmp")
-            var encryptError: Throwable? = null
-            val ok = try {
-                VaultChunked.encrypt(file, tmpVse, name) && tmpVse.renameTo(dstVse)
-            } catch (e: Throwable) {
-                encryptError = e
-                Log.e(TAG, "vault register vse3 encrypt failed: $id", e)
-                false
-            } finally {
-                if (tmpVse.exists()) runCatching { tmpVse.delete() }
-            }
-            if (!ok) {
-                runCatching { dstVse.delete() }
-                runCatching { file.delete() }
-                throw IOException("私密空间加密失败", encryptError)
-            }
-            runCatching { file.delete() }
-            finalFile = dstVse
-            encrypted = true
+    /**
+     * 将明文文件以 VSE3 信封加密为 `filesDir/vault/${id}.vse` 并产出 [Item]。
+     *
+     * @param registerNow true 时校验索引可写并立即登记到索引（单条入库）；false 时仅加密落盘供调用方后续 [registerMany] 批量入库
+     */
+    internal fun encryptFileToItem(
+        context: Context,
+        src: File,
+        displayName: String = "",
+        id: String = newId(),
+        extOverride: String? = null,
+        registerNow: Boolean = true,
+        deleteSourceOnSuccess: Boolean = true,
+        deleteSourceOnFailure: Boolean = false,
+        throwOnFailure: Boolean = false
+    ): Item? {
+        if (registerNow) {
+            assertIndexWritable(context)
+        }
+        val plainSize = if (src.isFile) src.length() else 0L
+        val key = resolveKey()
+        if (key == null) {
+            Log.e(TAG, "vault encrypt failed: encryption key unavailable")
+            if (deleteSourceOnFailure) runCatching { src.delete() }
+            if (throwOnFailure) throw IOException("私密空间加密不可用")
+            return null
+        }
+        if (!src.isFile || plainSize <= 0L) {
+            if (deleteSourceOnFailure) runCatching { src.delete() }
+            if (throwOnFailure) throw IOException("私密空间加密失败")
+            return null
+        }
+
+        val name = displayName.ifBlank { src.name }
+        val ext = (extOverride?.takeIf { it.isNotBlank() } ?: src.extension)
+            .lowercase(Locale.ROOT)
+            .ifBlank { "mp4" }
+        val mime = MediaExport.mimeOf(File("x.$ext"))
+        val durationMs = probeDurationMs(src)
+        val vaultDir = dir(context)
+        val dstVse = File(vaultDir, "$id.vse")
+        val tmpVse = File(vaultDir, ".enc_$id.vse.tmp")
+
+        var encryptError: Throwable? = null
+        val ok = try {
+            VaultChunked.encryptWithKey(src, tmpVse, name, key) && FormatUtil.atomicMove(tmpVse, dstVse)
+        } catch (e: Throwable) {
+            encryptError = e
+            Log.e(TAG, "vault vse3 encrypt failed: $id (${src.name})", e)
+            false
+        } finally {
+            if (tmpVse.exists()) runCatching { tmpVse.delete() }
+        }
+        if (!ok) {
+            runCatching { dstVse.delete() }
+            if (deleteSourceOnFailure) runCatching { src.delete() }
+            if (throwOnFailure) throw IOException("私密空间加密失败", encryptError)
+            return null
         }
 
         val item = Item(
@@ -532,11 +838,23 @@ object VaultStore {
             addedAt = System.currentTimeMillis(),
             mime = mime,
             ext = ext,
-            encrypted = encrypted,
+            encrypted = true,
             durationMs = durationMs
         )
-        if (finalFile.isFile) fileIndex[id] = finalFile
-        add(context, item)
+        if (registerNow) {
+            if (dstVse.isFile) fileIndex[id] = dstVse
+            try {
+                add(context, item)
+            } catch (e: Throwable) {
+                fileIndex.remove(id)
+                runCatching { dstVse.delete() }
+                if (deleteSourceOnFailure) runCatching { src.delete() }
+                throw e
+            }
+        }
+        if (deleteSourceOnSuccess) {
+            runCatching { src.delete() }
+        }
         return item
     }
 
@@ -544,6 +862,7 @@ object VaultStore {
     @Synchronized
     fun registerMany(context: Context, items: List<Item>) {
         if (items.isEmpty()) return
+        assertIndexWritable(context)
         val d = dir(context)
         for (item in items) {
             val suffix = if (item.encrypted) "vse" else item.ext.ifBlank { "bin" }
@@ -554,40 +873,44 @@ object VaultStore {
         write(context, items + all(context).filterNot { it.id in incomingIds })
     }
 
+    private inline fun mutateItems(
+        context: Context,
+        transform: (List<Item>) -> List<Item>
+    ): Boolean {
+        val current = all(context)
+        val updated = transform(current)
+        if (updated === current || updated == current) return false
+        write(context, updated)
+        return true
+    }
+
     /** 回填单条记录的时长（供旧记录懒加载或播放器就绪时补齐） */
     @Synchronized
     fun updateDuration(context: Context, id: String, durationMs: Long): Boolean {
         if (id.isBlank() || durationMs < 0L) return false
-        val list = all(context)
-        var changed = false
-        val updated = list.map {
-            if (it.id == id && it.durationMs != durationMs) {
-                changed = true
-                it.copy(durationMs = durationMs)
-            } else {
-                it
+        return mutateItems(context) { list ->
+            list.map {
+                if (it.id == id && it.durationMs != durationMs) it.copy(durationMs = durationMs) else it
             }
         }
-        if (changed) write(context, updated)
-        return changed
     }
 
     /** 批量回填视频时长（单次原子落盘，替代逐条重写 JSON） */
     @Synchronized
     fun updateDurationsMany(context: Context, durations: Map<String, Long>): Int {
         if (durations.isEmpty()) return 0
-        val list = all(context)
         var changedCount = 0
-        val updated = list.map {
-            val dur = durations[it.id]
-            if (dur != null && dur >= 0L && it.durationMs != dur) {
-                changedCount++
-                it.copy(durationMs = dur)
-            } else {
-                it
+        mutateItems(context) { list ->
+            list.map {
+                val dur = durations[it.id]
+                if (dur != null && dur >= 0L && it.durationMs != dur) {
+                    changedCount++
+                    it.copy(durationMs = dur)
+                } else {
+                    it
+                }
             }
         }
-        if (changedCount > 0) write(context, updated)
         return changedCount
     }
 
@@ -595,19 +918,17 @@ object VaultStore {
     @Synchronized
     fun toggleStar(context: Context, id: String): Boolean {
         if (id.isBlank()) return false
-        val list = all(context)
         var newState = false
-        var changed = false
-        val updated = list.map {
-            if (it.id == id) {
-                changed = true
-                newState = !it.starred
-                it.copy(starred = newState)
-            } else {
-                it
+        mutateItems(context) { list ->
+            list.map {
+                if (it.id == id) {
+                    newState = !it.starred
+                    it.copy(starred = newState)
+                } else {
+                    it
+                }
             }
         }
-        if (changed) write(context, updated)
         return newState
     }
 
@@ -615,17 +936,17 @@ object VaultStore {
     @Synchronized
     fun setStarredMany(context: Context, ids: Set<String>, starred: Boolean): Int {
         if (ids.isEmpty()) return 0
-        val list = all(context)
         var changedCount = 0
-        val updated = list.map {
-            if (it.id in ids && it.starred != starred) {
-                changedCount++
-                it.copy(starred = starred)
-            } else {
-                it
+        mutateItems(context) { list ->
+            list.map {
+                if (it.id in ids && it.starred != starred) {
+                    changedCount++
+                    it.copy(starred = starred)
+                } else {
+                    it
+                }
             }
         }
-        if (changedCount > 0) write(context, updated)
         return changedCount
     }
 
@@ -634,26 +955,24 @@ object VaultStore {
     fun rename(context: Context, id: String, newName: String): Boolean {
         val cleaned = newName.trim().replace(SANITIZE_RE, "_").trim()
         if (id.isBlank() || cleaned.isEmpty()) return false
-        val list = all(context)
-        var changed = false
         var targetItem: Item? = null
-        val updated = list.map {
-            if (it.id == id) {
-                changed = true
-                it.copy(name = cleaned).also { renamed -> targetItem = renamed }
-            } else {
-                it
+        val mutated = mutateItems(context) { list ->
+            list.map {
+                if (it.id == id) {
+                    it.copy(name = cleaned).also { renamed -> targetItem = renamed }
+                } else {
+                    it
+                }
             }
         }
-        if (changed) {
-            write(context, updated)
+        if (mutated) {
             val existing = fileIndex[id]
             if (existing == null || !existing.isFile) {
                 fileIndex.remove(id)
                 targetItem?.let { dataFile(context, it) }
             }
         }
-        return changed
+        return targetItem != null
     }
 
     /** 清掉下载中断留下的碎片（.part / .ytdl / .temp / .hls_tmp.ts / .vse.tmp / 僵尸空文件 / yt-dlp 的 .f137.mp4 中间片） */
@@ -665,16 +984,29 @@ object VaultStore {
             dir(context).listFiles()?.forEach { f ->
                 if (!f.isFile) return@forEach
                 val name = f.name
-                if (name == ".nomedia") return@forEach
-                if (keepIds.isNotEmpty() && keepIds.any { id -> id.isNotBlank() && name.startsWith("$id.") }) {
+                if (name == ".nomedia" || name == INDEX_FILE_NAME) return@forEach
+                if (keepIds.isNotEmpty() && keepIds.any { id ->
+                        id.isNotBlank() && (name.startsWith("$id.") || name == ".enc_$id.vse.tmp")
+                    }
+                ) {
                     return@forEach
                 }
                 val staleEmpty = f.length() == 0L && (now - f.lastModified() > zeroByteGraceMs)
+                val staleImportTmp = name.startsWith(".import_") &&
+                    name.endsWith(".tmp") &&
+                    (now - f.lastModified() > zeroByteGraceMs)
+                val staleVseTmp = name.endsWith(".vse.tmp") &&
+                    (now - f.lastModified() > zeroByteGraceMs)
+                val staleIndexTmp = name.startsWith(".vault_index.") &&
+                    name.endsWith(".enc.tmp") &&
+                    (now - f.lastModified() > zeroByteGraceMs)
                 val junk = name.endsWith(".part") ||
                     name.endsWith(".ytdl") ||
                     name.endsWith(".temp") ||
                     name.endsWith(".hls_tmp.ts") ||
-                    name.endsWith(".vse.tmp") ||
+                    staleVseTmp ||
+                    staleImportTmp ||
+                    staleIndexTmp ||
                     staleEmpty ||
                     FRAGMENT_RE.containsMatchIn(name)
                 if (junk && runCatching { f.delete() }.getOrDefault(false)) {
@@ -775,67 +1107,17 @@ object VaultStore {
         src: File,
         displayName: String = ""
     ): Item? = withContext(Dispatchers.IO) {
+        assertIndexWritable(context)
         if (!src.isFile || src.length() == 0L) return@withContext null
-
-        val id = newId()
-        val ext = src.extension.lowercase(Locale.ROOT).ifBlank { "mp4" }
-        val name = displayName.ifBlank { src.name }
-        val mime = MediaExport.mimeOf(src)
-        val plainSize = src.length()
-        val durationMs = probeDurationMs(src)
-        val vaultDir = dir(context)
-
-        if (VaultCrypto.isAvailable()) {
-            val dstVse = File(vaultDir, "$id.vse")
-            val tmpVse = File(vaultDir, ".enc_$id.vse.tmp")
-            val ok = try {
-                VaultChunked.encrypt(src, tmpVse, name) && tmpVse.renameTo(dstVse)
-            } catch (e: Throwable) {
-                Log.e(TAG, "vault import vse3 encrypt failed: ${src.name}", e)
-                false
-            } finally {
-                if (tmpVse.exists()) runCatching { tmpVse.delete() }
-            }
-            if (!ok) {
-                runCatching { dstVse.delete() }
-                return@withContext null
-            }
-            runCatching { src.delete() }
-            val item = Item(
-                id = id,
-                name = name,
-                sizeBytes = plainSize,
-                addedAt = System.currentTimeMillis(),
-                mime = mime,
-                ext = ext,
-                encrypted = true,
-                durationMs = durationMs
-            )
-            fileIndex[id] = dstVse
-            add(context, item)
-            return@withContext item
-        }
-
-        val dst = File(vaultDir, "$id.$ext")
-        val moved = moveInto(src, dst)
-        if (!moved) {
-            Log.e(TAG, "vault import failed: ${src.name}")
-            return@withContext null
-        }
-
-        val item = Item(
-            id = id,
-            name = name,
-            sizeBytes = dst.length(),
-            addedAt = System.currentTimeMillis(),
-            mime = MediaExport.mimeOf(dst),
-            ext = ext,
-            encrypted = false,
-            durationMs = durationMs
+        encryptFileToItem(
+            context = context,
+            src = src,
+            displayName = displayName,
+            registerNow = true,
+            deleteSourceOnSuccess = true,
+            deleteSourceOnFailure = false,
+            throwOnFailure = false
         )
-        fileIndex[id] = dst
-        add(context, item)
-        item
     }
 
     private fun moveInto(src: File, dst: File): Boolean {
@@ -880,19 +1162,51 @@ object VaultStore {
         return if (looksLikeMedia(f)) f.absolutePath else null
     }
 
-    /** 分块加密文件的流式数据源（支持 VSE3 与 VSE2） */
-    fun openMediaSource(context: Context, item: Item): VaultChunked.MediaSource? {
+    /** 分块加密文件的流式数据源（支持 VSE3 与 VSE2，兼容测试注入密钥；可调 cacheSlots 控制预览内存与 I/O 占用） */
+    fun openMediaSource(context: Context, item: Item, cacheSlots: Int = 6): MediaDataSource? {
         val f = dataFile(context, item)
-        if (!f.isFile) return null
+        if (!f.isFile || !VaultChunked.isChunked(f)) return null
+        val testKey = testKeyProvider?.let { runCatching { it() }.getOrNull() }
+        if (cacheSlots == 6) {
+            return VaultChunked.openMediaSource(f, testKey)
+        }
         val header = VaultChunked.openHeader(f) ?: return null
-        return runCatching { VaultChunked.MediaSource(f, header) }.getOrNull()
+        return runCatching {
+            if (testKey != null) VaultChunked.MediaSource(f, header, cacheSlots = cacheSlots, kek = testKey)
+            else VaultChunked.MediaSource(f, header, cacheSlots = cacheSlots)
+        }.getOrNull()
     }
 
-    /** 需要解密才能播放时的兜底：解到缓存目录 */
-    suspend fun openTemp(context: Context, item: Item): File? = withContext(Dispatchers.IO) {
-        val tmp = File(tmpDir(context), "${item.id}_${System.nanoTime()}_${sanitize(item.name)}")
+    private fun decryptFile(
+        src: File,
+        dst: File,
+        isCancelled: () -> Boolean = { false }
+    ): Boolean {
+        val testKey = testKeyProvider?.let { runCatching { it() }.getOrNull() }
+        if (testKey != null) {
+            val header = VaultChunked.openHeader(src) ?: return false
+            return VaultChunked.decryptAllWithKey(
+                src,
+                dst,
+                header,
+                testKey,
+                parallel = true,
+                isCancelled = isCancelled
+            )
+        }
+        return VaultChunked.decryptAll(src, dst, isCancelled)
+    }
+
+    /** 需要解密才能播放或外部交接时的兜底：解到指定缓存目录（默认 vault_tmp） */
+    suspend fun openTemp(
+        context: Context,
+        item: Item,
+        targetDir: File = tmpDir(context)
+    ): File? = withContext(Dispatchers.IO) {
+        targetDir.mkdirs()
+        val tmp = File(targetDir, buildSafeTempName(item))
         try {
-            val ok = VaultChunked.decryptAll(
+            val ok = decryptFile(
                 dataFile(context, item),
                 tmp,
                 isCancelled = { !coroutineContext.isActive }
@@ -912,19 +1226,36 @@ object VaultStore {
     }
 
     /** 导出到 下载/VidSave。明文直接复制，加密的才解密 */
-    suspend fun exportToDownloads(context: Context, item: Item): Uri? =
+    suspend fun exportToDownloads(
+        context: Context,
+        item: Item,
+        shouldContinue: () -> Boolean = { true }
+    ): Uri? =
         withContext(Dispatchers.IO) {
+            if (!coroutineContext.isActive || !shouldContinue()) return@withContext null
             val src = dataFile(context, item)
             if (!src.isFile) return@withContext null
 
             if (looksLikeMedia(src)) {
+                if (!coroutineContext.isActive || !shouldContinue()) return@withContext null
                 return@withContext MediaExport.toDownloads(context, src, item.name)
             }
 
-            val tmp = File(tmpDir(context), "${item.id}_${System.nanoTime()}_${sanitize(item.name)}")
+            val tmp = File(tmpDir(context), buildSafeTempName(item))
             try {
-                if (!VaultChunked.decryptAll(src, tmp)) return@withContext null
+                val ok = decryptFile(
+                    src,
+                    tmp,
+                    isCancelled = { !coroutineContext.isActive || !shouldContinue() }
+                )
+                if (!ok || !coroutineContext.isActive || !shouldContinue()) {
+                    runCatching { tmp.delete() }
+                    return@withContext null
+                }
                 MediaExport.toDownloads(context, tmp, item.name)
+            } catch (e: CancellationException) {
+                runCatching { tmp.delete() }
+                throw e
             } finally {
                 runCatching { tmp.delete() }
             }
@@ -933,11 +1264,11 @@ object VaultStore {
     @Synchronized
     fun delete(context: Context, item: Item): Boolean {
         val target = dataFile(context, item)
+        write(context, all(context).filterNot { it.id == item.id })
         fileIndex.remove(item.id)
         val removed = runCatching { target.delete() }.getOrDefault(false)
         runCatching { thumbFile(context, item.id).delete() }
         Prefs.clearPlaybackPosition(context, item.id)
-        write(context, all(context).filterNot { it.id == item.id })
         return removed
     }
 
@@ -982,7 +1313,7 @@ object VaultStore {
         legacyExternalDir(context)?.let { legacy ->
             runCatching { legacy.listFiles()?.forEach { it.deleteRecursively() } }
         }
-        clearTransientCaches(context)
+        clearTransientCaches(context, includeHandoff = true)
         Prefs.clearAllPlaybackPositions(context)
         fileIndex.clear()
         fileIndexDirPath = ""
@@ -991,7 +1322,10 @@ object VaultStore {
         cachedHlsBytes = -1L
         cachedHlsAtMs = 0L
         cachedHlsBasePath = ""
-        cache = null
+        synchronized(indexLock) {
+            cache = null
+            clearIndexCorrupted()
+        }
         write(context, emptyList())
     }
 
@@ -1003,19 +1337,45 @@ object VaultStore {
         }
         runCatching {
             tmpDir(context).listFiles()?.forEach { f ->
-                if (!includeHandoff && isExemptHandoff(f, now)) return@forEach
+                if (!includeHandoff && isExemptHandoff(context, f, now)) return@forEach
                 f.deleteRecursively()
             }
         }
+        runCatching {
+            handoffDir(context).listFiles()?.forEach { f ->
+                if (!includeHandoff && isExemptHandoff(context, f, now)) return@forEach
+                f.deleteRecursively()
+            }
+        }
+        clearThumbnails(context)
+    }
+
+    /** 立即清空磁盘明文缩略图缓存目录 `cache/vault_thumbs/` */
+    fun clearThumbnails(context: Context) {
         runCatching {
             thumbDir(context).listFiles()?.forEach { it.deleteRecursively() }
         }
     }
 
     /** 连加密密钥一起销毁 */
+    @Synchronized
     fun wipeEverything(context: Context) {
         clearAll(context)
+        // 仅销毁保险箱 KEK（vidsave_vault_v1），不影响 CookieStore 独立密钥（vidsave_cookie_v1）及 cookies.enc
         VaultCrypto.destroyKey()
+        synchronized(indexLock) {
+            val idx = indexFile(context)
+            runCatching { idx.delete() }
+            runCatching {
+                idx.parentFile?.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith(".vault_index.") && f.name.endsWith(".enc.tmp")) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
+            cache = null
+            clearIndexCorrupted()
+        }
         VaultAuth.reset(context)
         clearTransientCaches(context, includeHandoff = true)
     }
@@ -1024,6 +1384,7 @@ object VaultStore {
      * 清理老格式解密产生的临时文件。
      * 默认（force = false，供启动预热等调用）保留 30 分钟内刚生成的临时文件，
      * 防止跳转 SubNova 导字幕时被竞态删掉；锁屏及清空时统一走 [clearTransientCaches]。
+     * 当 `force = true` 时，同步清理 `vault_handoff/` 与 `vault_thumbs/`。
      */
     fun cleanTmp(context: Context, force: Boolean = false) {
         val now = System.currentTimeMillis()
@@ -1037,8 +1398,82 @@ object VaultStore {
                 f.deleteRecursively()
             }
         }
+        if (force) {
+            clearActiveHandoff(context)
+            runCatching {
+                handoffDir(context).listFiles()?.forEach { it.deleteRecursively() }
+            }
+            clearThumbnails(context)
+        } else {
+            runCatching {
+                handoffDir(context).listFiles()?.forEach { f ->
+                    val age = now - f.lastModified()
+                    if (age in 0L until keepWindowMs || isExemptHandoff(context, f, now)) {
+                        return@forEach
+                    }
+                    f.deleteRecursively()
+                }
+            }
+        }
     }
 
-    private fun sanitize(name: String): String =
-        name.replace(SANITIZE_RE, "_").take(80)
+    /** 按最大边界等比缩放位图并在生成新位图时回收原图，供列表缩略图与播放器预览共用 */
+    internal fun scaleDownAndRecycle(bmp: Bitmap, maxEdge: Int, maxHeight: Int = maxEdge): Bitmap {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0 || (w <= maxEdge && h <= maxHeight)) return bmp
+        val ratio = minOf(maxEdge.toFloat() / w.toFloat(), maxHeight.toFloat() / h.toFloat())
+        val dstW = (w * ratio).toInt().coerceAtLeast(1)
+        val dstH = (h * ratio).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(bmp, dstW, dstH, true)
+        if (scaled !== bmp) {
+            bmp.recycle()
+        }
+        return scaled
+    }
+
+    /** 按 UTF-8 字节安全截断（不切裂多字节字符或代理对），防止长中文标题触发 ENAMETOOLONG */
+    private fun truncateUtf8(text: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || text.isEmpty()) return ""
+        val sb = StringBuilder(minOf(text.length, maxBytes))
+        var used = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val byteLen = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (used + byteLen > maxBytes) break
+            sb.appendCodePoint(cp)
+            used += byteLen
+            i += charCount
+        }
+        return sb.toString()
+    }
+
+    /** 构造满足 NAME_MAX(255B) 且保留扩展名的临时文件名（为内部 .<nano>.tmp 留足余量） */
+    internal fun buildSafeTempName(item: Item): String {
+        val rawExt = item.ext.ifBlank { item.name.substringAfterLast('.', "") }
+            .trim()
+            .lowercase(Locale.ROOT)
+            .filter { it in 'a'..'z' || it in '0'..'9' }
+            .take(10)
+            .ifBlank { "mp4" }
+        val cleaned = item.name.trim().replace(SANITIZE_RE, "_").trim()
+        val rawBase = if (cleaned.endsWith(".$rawExt", ignoreCase = true)) {
+            cleaned.dropLast(rawExt.length + 1)
+        } else {
+            cleaned
+        }
+        val safeBase = truncateUtf8(rawBase.trim().trimEnd('.'), 96)
+            .trim()
+            .trimEnd('.')
+            .ifBlank { "video" }
+        val safeId = truncateUtf8(item.id.replace(SANITIZE_RE, "_"), 40).ifBlank { "item" }
+        return "${safeId}_${System.nanoTime()}_${safeBase}.$rawExt"
+    }
 }

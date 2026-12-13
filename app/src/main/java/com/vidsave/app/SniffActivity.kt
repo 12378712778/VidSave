@@ -1,7 +1,5 @@
 package com.vidsave.app
 
-import com.vidsave.app.util.EdgeToEdgeHelper
-
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -13,7 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -28,17 +26,26 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.vidsave.app.databinding.ActivitySniffBinding
 import com.vidsave.app.util.CookieStore
+import com.vidsave.app.util.EdgeToEdgeHelper
 import com.vidsave.app.util.LinkParser
+import com.vidsave.app.util.NetClient
 import com.vidsave.app.util.Prefs
 import com.vidsave.app.util.VideoJson
+import com.vidsave.app.util.WebViewExtractor
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.net.URI
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 内置浏览器 + 双通道嗅探。
@@ -55,18 +62,26 @@ class SniffActivity : AppCompatActivity() {
         private const val MAX_ITEMS = 200
         private const val MAX_PAYLOAD = 3_000_000
         private const val MAX_URL_LENGTH = 4096
+
         /** 主页输入框里已经粘了链接时，直接带过来打开，省得再输一遍 */
         const val EXTRA_START_URL = "start_url"
         private val HANDLE_RE = Regex("^[A-Za-z0-9_]{1,15}$")
+        private val X_ALLOWED_ORIGIN_RULES = setOf(
+            "https://x.com",
+            "https://*.x.com",
+            "https://twitter.com",
+            "https://*.twitter.com"
+        )
 
         internal fun isAllowedXHost(url: String?): Boolean {
             if (url.isNullOrBlank()) return false
             val uri = runCatching { URI(url) }.getOrNull() ?: return false
             if (!uri.scheme.equals("https", ignoreCase = true)) return false
-            val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-            return host == "x.com" || host == "twitter.com" ||
-                host.endsWith(".x.com") || host.endsWith(".twitter.com")
+            return LinkParser.isOfficialXOrTwitterHost(uri.host)
         }
+
+        internal fun isPublicHttpUrl(url: String?): Boolean =
+            NetClient.isPublicHttpUrl(url, MAX_URL_LENGTH)
     }
 
     private lateinit var b: ActivitySniffBinding
@@ -84,17 +99,18 @@ class SniffActivity : AppCompatActivity() {
     private class RowBind(var url: String = "", var referer: String? = null)
 
     private val found = Collections.synchronizedMap(LinkedHashMap<String, Found>())
-    private var uiScheduled = false
+    private val uiScheduled = AtomicBoolean(false)
     private var desktopUa = false
     private var autoScrolling = false
     private var cookiesSynced = false
+    private var usingWebMessageListener = false
+    private var webViewDestroyed = false
 
     @Volatile
     private var currentPageUrl: String? = null
 
-    private val mobileUa =
-        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+    @Volatile
+    private var pendingNavigationUrl: String? = null
 
     private val desktopUaString =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -110,7 +126,7 @@ class SniffActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (b.webView.canGoBack()) {
+                if (!webViewDestroyed && b.webView.canGoBack()) {
                     b.webView.goBack()
                 } else {
                     isEnabled = false
@@ -119,6 +135,7 @@ class SniffActivity : AppCompatActivity() {
             }
         })
 
+        b.btnClose.setOnClickListener { finish() }
         b.btnGo.setOnClickListener { openInput() }
         b.etUrl.setOnEditorActionListener { _, _, _ ->
             openInput()
@@ -134,27 +151,31 @@ class SniffActivity : AppCompatActivity() {
         openUrl(start ?: "https://x.com")
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!webViewDestroyed) b.webView.onResume()
+    }
+
+    override fun onPause() {
+        if (!webViewDestroyed) b.webView.onPause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         parser.shutdownNow()
-        runCatching {
-            val wv = b.webView
-            wv.stopLoading()
-            wv.removeJavascriptInterface(BRIDGE_NAME)
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.destroy()
+        if (!webViewDestroyed) {
+            webViewDestroyed = true
+            WebViewExtractor.destroyWebViewSafely(
+                b.webView,
+                if (usingWebMessageListener) BRIDGE_NAME else null,
+                usingWebMessageListener
+            )
         }
         super.onDestroy()
     }
 
     // ------------------------------------------------------------------ 校验
-
-    private fun isValidHttpUrl(url: String?): Boolean {
-        if (url.isNullOrBlank() || url.length > MAX_URL_LENGTH) return false
-        val uri = runCatching { URI(url) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase(Locale.ROOT)
-        return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
-    }
 
     private fun runOnParser(block: () -> Unit) {
         if (parser.isShutdown) return
@@ -172,19 +193,37 @@ class SniffActivity : AppCompatActivity() {
         val s = b.webView.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
+        s.allowFileAccess = false
+        s.allowContentAccess = false
         s.mediaPlaybackRequiresUserGesture = false
         s.loadsImagesAutomatically = true
         s.useWideViewPort = true
         s.loadWithOverviewMode = true
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-        s.userAgentString = if (desktopUa) desktopUaString else mobileUa
+        s.userAgentString = if (desktopUa) desktopUaString else NetClient.MOBILE_UA
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(b.webView, true)
         }
 
-        b.webView.addJavascriptInterface(Bridge(), BRIDGE_NAME)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                b.webView,
+                BRIDGE_NAME,
+                X_ALLOWED_ORIGIN_RULES
+            ) { _, message, sourceOrigin, isMainFrame, _ ->
+                if (!isMainFrame) return@addWebMessageListener
+                val originStr = sourceOrigin.toString()
+                if (!isAllowedXHost(originStr)) return@addWebMessageListener
+                handleWebMessage(message.data, currentPageUrl?.takeIf { isAllowedXHost(it) } ?: originStr)
+            }
+            usingWebMessageListener = true
+        } else {
+            // 旧 WebView 不支持 WEB_MESSAGE_LISTENER 时不再注册全局 addJavascriptInterface，
+            // 防止第三方 iframe 注入伪造媒体链接，直接降级为纯 shouldInterceptRequest 拦截嗅探
+            usingWebMessageListener = false
+        }
 
         b.webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -193,6 +232,19 @@ class SniffActivity : AppCompatActivity() {
             ): WebResourceResponse? {
                 val u = request?.url?.toString()
                 if (!u.isNullOrBlank()) {
+                    val lower = u.lowercase(Locale.ROOT)
+                    if ((lower.startsWith("http://") || lower.startsWith("https://")) &&
+                        !isPublicHttpUrl(u)
+                    ) {
+                        return WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            403,
+                            "Forbidden",
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
                     // 顺手学习 X 最新的 GraphQL queryId（TweetResultByRestId），供直连快通道使用
                     Prefs.captureXGraphqlQueryId(this@SniffActivity, u)
                     val referer = request.requestHeaders?.get("Referer")
@@ -205,22 +257,37 @@ class SniffActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                if (!url.isNullOrBlank()) currentPageUrl = url
+                if (!url.isNullOrBlank()) {
+                    currentPageUrl = url
+                    pendingNavigationUrl = null
+                }
                 if (isAllowedXHost(url)) {
-                    runCatching { view?.evaluateJavascript(hookJs, null) }
+                    if (usingWebMessageListener) {
+                        runCatching { view?.evaluateJavascript(hookJs, null) }
+                    }
+                } else if (autoScrolling) {
+                    resetAutoScrollUi()
                 }
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
-                if (!url.isNullOrBlank()) currentPageUrl = url
+                if (!url.isNullOrBlank()) {
+                    currentPageUrl = url
+                    pendingNavigationUrl = null
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (!url.isNullOrBlank()) currentPageUrl = url
+                if (!url.isNullOrBlank()) {
+                    currentPageUrl = url
+                    pendingNavigationUrl = null
+                }
                 if (isAllowedXHost(url)) {
                     injectHook()
+                } else if (autoScrolling) {
+                    resetAutoScrollUi()
                 }
                 syncCookies(url)
             }
@@ -229,9 +296,42 @@ class SniffActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                // 拦掉 tg: / intent: / twitter: 等唤起 App 协议，防止 t.me 自动跳转把页面炸成 ERR_UNKNOWN_URL_SCHEME
-                val scheme = request?.url?.scheme?.lowercase()
-                return scheme != null && scheme != "http" && scheme != "https"
+                // 拦掉非 http/https 协议、内网/回环地址以及 HTTPS -> HTTP 降级跳转（含首跳 302）
+                val target = request?.url?.toString()
+                if (!isPublicHttpUrl(target)) return true
+                val cur = currentPageUrl ?: pendingNavigationUrl
+                if (cur != null &&
+                    cur.startsWith("https://", ignoreCase = true) &&
+                    target != null &&
+                    target.startsWith("http://", ignoreCase = true)
+                ) {
+                    return true
+                }
+                return false
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (!webViewDestroyed) {
+                    webViewDestroyed = true
+                    handler.removeCallbacksAndMessages(null)
+                    uiScheduled.set(false)
+                    autoScrolling = false
+                    b.btnAutoScroll.text = "自动滚动"
+                    b.pbLoad.progress = 0
+                    b.pbLoad.visibility = View.GONE
+                    WebViewExtractor.destroyWebViewSafely(
+                        view ?: b.webView,
+                        if (usingWebMessageListener) BRIDGE_NAME else null,
+                        usingWebMessageListener
+                    )
+                    if (!isFinishing && !isDestroyed) {
+                        toast("浏览器渲染进程异常退出，请重新打开嗅探页")
+                    }
+                }
+                return true
             }
         }
 
@@ -260,16 +360,29 @@ class SniffActivity : AppCompatActivity() {
             raw.contains(".") && !raw.contains(" ") -> "https://$raw"
             else -> "https://www.google.com/search?q=" + android.net.Uri.encode(raw)
         }
-        // 导航前先清空，避免 loadUrl 尚未跳转前旧页面或中间页借用新 URL 绕过白名单
+        if (!isPublicHttpUrl(url)) {
+            toast("拒绝访问内网或非法地址")
+            return
+        }
+        if (webViewDestroyed) {
+            toast("浏览器渲染进程已退出，请重新打开嗅探页")
+            return
+        }
+        // 导航前清空 currentPageUrl 并记录 pendingNavigationUrl，确保首跳 https -> http 302 降级仍被拦截
         currentPageUrl = null
+        pendingNavigationUrl = url
         b.etUrl.setText(url)
         b.etUrl.clearFocus()
         b.webView.loadUrl(url)
     }
 
     private fun toggleUa() {
+        if (webViewDestroyed) {
+            toast("浏览器渲染进程已退出，请重新打开嗅探页")
+            return
+        }
         desktopUa = !desktopUa
-        b.webView.settings.userAgentString = if (desktopUa) desktopUaString else mobileUa
+        b.webView.settings.userAgentString = if (desktopUa) desktopUaString else NetClient.MOBILE_UA
         b.tvDesktop.text = if (desktopUa) "移动版 UA" else "桌面版 UA"
         b.webView.reload()
         toast(if (desktopUa) "已切桌面版" else "已切回移动版")
@@ -289,6 +402,12 @@ class SniffActivity : AppCompatActivity() {
         val appCtx = applicationContext
         runOnParser {
             runCatching {
+                val cm = CookieManager.getInstance()
+                val hasAuthToken = CookieStore.X_URLS.any { xUrl ->
+                    CookieStore.hasXAuthToken(runCatching { cm.getCookie(xUrl) }.getOrNull())
+                }
+                // 未登录访客仅有 guest_id 等 Cookie 时严禁导出覆盖已导入的 X 登录态
+                if (!hasAuthToken) return@runCatching
                 val r = CookieStore.exportFromWebView(appCtx, CookieStore.X_URLS)
                 if (r.hasAuthToken && !cookiesSynced) {
                     cookiesSynced = true
@@ -299,8 +418,14 @@ class SniffActivity : AppCompatActivity() {
     }
 
     private fun injectHook() {
-        runCatching { b.webView.evaluateJavascript(hookJs, null) }
-        if (autoScrolling) runCatching { b.webView.evaluateJavascript(scrollJs, null) }
+        if (webViewDestroyed) return
+        if (usingWebMessageListener) {
+            runCatching { b.webView.evaluateJavascript(hookJs, null) }
+        }
+        if (autoScrolling) {
+            runCatching { b.webView.evaluateJavascript(scrollJs, null) }
+            scheduleScrollStatusPoll()
+        }
     }
 
     private val hookJs: String = """
@@ -308,7 +433,16 @@ class SniffActivity : AppCompatActivity() {
           if (window.__vsHooked) return;
           window.__vsHooked = true;
           function report(t){
-            try { if (t && t.length < 3000000 && t.indexOf('video_info') >= 0) window.VidSaveBridge.onPayload(t); } catch(e){}
+            try {
+              if (!t || t.length >= 3000000 || t.indexOf('video_info') < 0) return;
+              var br = window.VidSaveBridge;
+              if (!br) return;
+              if (typeof br.postMessage === 'function') {
+                br.postMessage(JSON.stringify({type:'payload', text:t}));
+              } else if (typeof br.onPayload === 'function') {
+                br.onPayload(t);
+              }
+            } catch(e){}
           }
           try {
             var of = window.fetch;
@@ -351,6 +485,7 @@ class SniffActivity : AppCompatActivity() {
     private val scrollJs: String = """
         (function(){
           if (window.__vsScroll) clearInterval(window.__vsScroll);
+          window.__vsScrollState = 'running';
           var steps = 0;
           var maxSteps = 80;
           var lastHeight = 0;
@@ -369,7 +504,13 @@ class SniffActivity : AppCompatActivity() {
             if (steps >= maxSteps || stuckCount >= 5) {
               clearInterval(window.__vsScroll);
               window.__vsScroll = null;
-              try { window.VidSaveBridge.onScrollStopped(); } catch(e){}
+              window.__vsScrollState = 'stopped';
+              try {
+                var br = window.VidSaveBridge;
+                if (br && typeof br.postMessage === 'function') {
+                  br.postMessage(JSON.stringify({type:'scrollStopped'}));
+                }
+              } catch(e){}
               return;
             }
             window.scrollTo(0, h);
@@ -380,66 +521,89 @@ class SniffActivity : AppCompatActivity() {
     private val stopScrollJs: String = """
         (function(){
           if (window.__vsScroll) { clearInterval(window.__vsScroll); window.__vsScroll = null; }
+          window.__vsScrollState = 'stopped';
         })();
     """.trimIndent()
 
-    private inner class Bridge {
-        @JavascriptInterface
-        fun onPayload(text: String?) {
-            val pageUrl = currentPageUrl
-            if (!isAllowedXHost(pageUrl)) return
-            if (text.isNullOrBlank() || text.length > MAX_PAYLOAD) return
-            runOnParser {
-                val hits = runCatching { VideoJson.extract(text) }.getOrDefault(emptyList())
-                if (hits.isEmpty()) return@runOnParser
-
-                var added = 0
-                synchronized(found) {
-                    for (h in hits) {
-                        if (found.size >= MAX_ITEMS) break
-                        if (!isValidHttpUrl(h.url)) continue
-                        if (found.containsKey(h.url)) continue
-                        found[h.url] = Found(
-                            url = h.url,
-                            priority = 1000 + h.bitrate / 1000,
-                            fromApi = true,
-                            summary = describe(h.url, true),
-                            referer = pageUrl
-                        )
-                        added++
+    private val scrollStatusPoller = object : Runnable {
+        override fun run() {
+            if (!autoScrolling || webViewDestroyed || isFinishing || isDestroyed) return
+            runCatching {
+                b.webView.evaluateJavascript("(function(){ return window.__vsScrollState || ''; })()") { raw ->
+                    if (raw == "\"stopped\"") {
+                        resetAutoScrollUi()
+                    } else if (autoScrolling && !webViewDestroyed && !isFinishing && !isDestroyed) {
+                        handler.postDelayed(this, 1500)
                     }
                 }
-                if (added > 0) scheduleRefresh()
             }
         }
+    }
 
-        @JavascriptInterface
-        fun onScrollStopped() {
-            handler.post {
-                if (isFinishing || isDestroyed) return@post
-                if (autoScrolling) {
-                    autoScrolling = false
-                    b.btnAutoScroll.text = "自动滚动"
+    private fun scheduleScrollStatusPoll() {
+        handler.removeCallbacks(scrollStatusPoller)
+        if (autoScrolling && !webViewDestroyed && !isFinishing && !isDestroyed) {
+            handler.postDelayed(scrollStatusPoller, 1500)
+        }
+    }
+
+    private fun resetAutoScrollUi() {
+        handler.removeCallbacks(scrollStatusPoller)
+        if (autoScrolling) {
+            autoScrolling = false
+            b.btnAutoScroll.text = "自动滚动"
+        }
+    }
+
+    private fun handleWebMessage(raw: String?, pageUrl: String) {
+        if (raw.isNullOrBlank() || raw.length > MAX_PAYLOAD + 1024) return
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        when (obj.optString("type")) {
+            "payload" -> handlePayload(obj.optString("text", ""), pageUrl)
+            "scrollStopped" -> handleScrollStopped()
+        }
+    }
+
+    private fun handlePayload(text: String?, pageUrl: String?) {
+        if (!isAllowedXHost(pageUrl)) return
+        if (text.isNullOrBlank() || text.length > MAX_PAYLOAD) return
+        runOnParser {
+            val hits = runCatching { VideoJson.extract(text) }.getOrDefault(emptyList())
+            if (hits.isEmpty()) return@runOnParser
+
+            var added = 0
+            synchronized(found) {
+                for (h in hits) {
+                    if (found.size >= MAX_ITEMS) break
+                    if (!isPublicHttpUrl(h.url)) continue
+                    if (found.containsKey(h.url)) continue
+                    found[h.url] = Found(
+                        url = h.url,
+                        priority = 1000 + h.bitrate / 1000,
+                        fromApi = true,
+                        summary = describe(h.url, true),
+                        referer = pageUrl
+                    )
+                    added++
                 }
             }
+            if (added > 0) scheduleRefresh()
+        }
+    }
+
+    private fun handleScrollStopped() {
+        handler.post {
+            if (isFinishing || isDestroyed) return@post
+            resetAutoScrollUi()
         }
     }
 
     // ------------------------------------------------------------------ 嗅探收集
 
     private fun consider(url: String, fromApi: Boolean, referer: String?) {
-        if (!isValidHttpUrl(url)) return
-        // 按扩展名过滤只对老式站有效：带签名的播放列表常常没有 .m3u8 后缀
-        val l = url.lowercase()
-        val base = LinkParser.sniffPriority(url)
-        val p = when {
-            base >= 50 -> base
-            l.contains("m3u8") -> 94
-            l.contains("mp4") -> 92
-            l.contains("/hls/") -> 88
-            l.contains("playlist") || l.contains("manifest") -> 84
-            else -> 0
-        }
+        if (!isPublicHttpUrl(url)) return
+        if (WebViewExtractor.isStaticNonMedia(url)) return
+        val p = WebViewExtractor.mediaScore(url)
         if (p < 50) return
 
         synchronized(found) {
@@ -451,10 +615,10 @@ class SniffActivity : AppCompatActivity() {
     }
 
     private fun scheduleRefresh() {
-        if (uiScheduled) return
-        uiScheduled = true
+        if (!uiScheduled.compareAndSet(false, true)) return
         handler.postDelayed({
-            uiScheduled = false
+            uiScheduled.set(false)
+            if (isFinishing || isDestroyed) return@postDelayed
             rebuildList()
         }, 400)
     }
@@ -544,10 +708,15 @@ class SniffActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 批量抓号
 
     private fun bulkDialog() {
+        val onSurface = MaterialColors.getColor(
+            this,
+            com.google.android.material.R.attr.colorOnSurface,
+            0xFF1F2937.toInt()
+        )
         val input = EditText(this).apply {
             hint = "@用户名，或 x.com/用户名"
             inputType = InputType.TYPE_CLASS_TEXT
-            setTextColor(resources.getColor(android.R.color.tab_indicator_text, theme))
+            setTextColor(onSurface)
         }
         val wrap = FrameLayout(this).apply {
             setPadding(dp(20), dp(8), dp(20), 0)
@@ -584,8 +753,8 @@ class SniffActivity : AppCompatActivity() {
         }
 
         val withScheme = when {
-            s.startsWith("http://", ignoreCase = true) ||
-                s.startsWith("https://", ignoreCase = true) -> s
+            s.startsWith("http://", ignoreCase = true) -> MainActivity.upgradeHttpToHttps(s)
+            s.startsWith("https://", ignoreCase = true) -> s
             s.contains(".") && !s.contains(" ") -> "https://$s"
             else -> return null
         }
@@ -596,19 +765,24 @@ class SniffActivity : AppCompatActivity() {
     }
 
     private fun startBulk(url: String) {
+        if (isFinishing || isDestroyed) return
+        if (webViewDestroyed) {
+            toast("浏览器渲染进程已退出，请重新打开嗅探页")
+            return
+        }
         found.clear()
         rebuildList()
-        appendFound("开始抓取：$url")
+        b.tvFound.text = "开始抓取：$url"
         openUrl(url)
         if (!autoScrolling) toggleAutoScroll()
         toast("开始滚动，边滚边解析")
     }
 
-    private fun appendFound(text: String) {
-        b.tvFound.text = text
-    }
-
     private fun toggleAutoScroll() {
+        if (webViewDestroyed) {
+            toast("浏览器渲染进程已退出，请重新打开嗅探页")
+            return
+        }
         autoScrolling = !autoScrolling
         b.btnAutoScroll.text = if (autoScrolling) "停止滚动" else "自动滚动"
         if (autoScrolling) {
@@ -616,9 +790,11 @@ class SniffActivity : AppCompatActivity() {
                 injectHook()
             } else {
                 runCatching { b.webView.evaluateJavascript(scrollJs, null) }
+                scheduleScrollStatusPoll()
             }
             toast("开始自动往下滚")
         } else {
+            handler.removeCallbacks(scrollStatusPoller)
             runCatching { b.webView.evaluateJavascript(stopScrollJs, null) }
             toast("已停止滚动")
         }
@@ -626,12 +802,43 @@ class SniffActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ 下载
 
+    private fun shouldUseCookies(
+        url: String,
+        referer: String?,
+        cookieCache: MutableMap<String, Boolean>? = null
+    ): Boolean {
+        if (isAllowedXHost(url) || isAllowedXHost(referer)) {
+            return true
+        }
+        if (LinkParser.kindOf(url) == LinkParser.Kind.X ||
+            (referer != null && LinkParser.kindOf(referer) == LinkParser.Kind.X)
+        ) {
+            return true
+        }
+        if (!LinkParser.isDirectMedia(url)) return false
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return false
+        val candidates = listOfNotNull(url, referer).distinct()
+        return candidates.any { candidate ->
+            val cacheKey = runCatching {
+                val uri = URI(candidate)
+                val scheme = uri.scheme?.lowercase(Locale.ROOT)
+                val host = uri.host?.lowercase(Locale.ROOT)
+                if (!scheme.isNullOrBlank() && !host.isNullOrBlank()) "$scheme://$host" else candidate
+            }.getOrDefault(candidate)
+            cookieCache?.get(cacheKey) ?: run {
+                val hasCookie = !runCatching { cm.getCookie(candidate) }.getOrNull().isNullOrBlank()
+                cookieCache?.put(cacheKey, hasCookie)
+                hasCookie
+            }
+        }
+    }
+
     private fun download(url: String, referer: String?) {
         DownloadService.start(
             context = this,
             url = url,
             referer = referer,
-            useCookies = false,
+            useCookies = shouldUseCookies(url, referer),
             hint = url.take(90)
         )
         toast("已加入队列")
@@ -643,13 +850,14 @@ class SniffActivity : AppCompatActivity() {
             toast("还没抓到东西。先滚一滚，或者点开视频播一下。")
             return
         }
+        val cookieCache = HashMap<String, Boolean>()
         DownloadService.startBatch(
             this,
             items.map { item ->
                 DownloadService.BatchItem(
                     url = item.url,
                     referer = item.referer,
-                    useCookies = false,
+                    useCookies = shouldUseCookies(item.url, item.referer, cookieCache),
                     hint = item.url.take(90)
                 )
             }

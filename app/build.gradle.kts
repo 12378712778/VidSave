@@ -1,3 +1,4 @@
+import org.gradle.api.GradleException
 import java.util.Properties
 
 plugins {
@@ -23,7 +24,7 @@ val emuBuild = project.findProperty("vidsave.emu")?.toString() == "true"
 /**
  * Release 签名配置：优先读取根目录 `keystore.properties`，其次读取环境变量
  * (`VS_STORE_FILE` / `VS_STORE_PASSWORD` / `VS_KEY_ALIAS` / `VS_KEY_PASSWORD`)；
- * 未配置时平滑回退到 debug 签名，确保本地无 keystore 也能直接打出自用包。
+ * 正式 Release 构建缺失签名配置时 fail-fast 报错，禁止静默回退 debug 签名。
  */
 val keystoreProps = Properties().apply {
     val propsFile = rootProject.file("keystore.properties")
@@ -50,6 +51,32 @@ val hasReleaseSigning = releaseStoreFileObj != null &&
     !releaseKeyAlias.isNullOrEmpty() &&
     !releaseKeyPassword.isNullOrEmpty()
 
+gradle.taskGraph.whenReady {
+    // 仅在执行打包/签名/安装/发布类 Release 任务时强制要求正式签名，
+    // 排除 lintRelease / lintVital* / compileRelease* / UnitTest / AndroidTest 等无需签名的校验与编译任务
+    val signingTaskPrefixes = listOf(
+        "assembleRelease",
+        "bundleRelease",
+        "packageRelease",
+        "signRelease",
+        "installRelease",
+        "publishRelease"
+    )
+    val requiresReleaseSigning = allTasks.any { task ->
+        task.project == project &&
+            !task.name.contains("UnitTest", ignoreCase = true) &&
+            !task.name.contains("AndroidTest", ignoreCase = true) &&
+            signingTaskPrefixes.any { prefix -> task.name.startsWith(prefix) }
+    }
+    if (requiresReleaseSigning && !hasReleaseSigning) {
+        throw GradleException(
+            "Release 构建缺少正式签名配置：请在项目根目录提供 keystore.properties，" +
+                "或配置完整环境变量 VS_STORE_FILE / VS_STORE_PASSWORD / VS_KEY_ALIAS / VS_KEY_PASSWORD" +
+                "（已禁止静默回退 debug 签名）。"
+        )
+    }
+}
+
 android {
     namespace = "com.vidsave.app"
     compileSdk = 36
@@ -58,8 +85,8 @@ android {
         applicationId = "com.vidsave.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 80
-        versionName = "4.4.9"
+        versionCode = 94
+        versionName = "4.6.2"
 
         // ABI 过滤下沉到各 buildType：release 固定 ARM，debug 才可能临时带 x86_64
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -87,7 +114,7 @@ android {
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
 
             // 铁律：正式包只允许 arm64-v8a / armeabi-v7a
@@ -138,10 +165,11 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 
     lint {
-        abortOnError = false
+        abortOnError = true
         checkReleaseBuilds = true
     }
 }
@@ -153,22 +181,22 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.2.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.webkit:webkit:1.12.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    // Media3 ExoPlayer：私密空间播放器（支持自定义 DataSource 流式解密 VSE2）
+    // Media3 ExoPlayer：私密空间播放器（支持自定义 DataSource 流式解密 VSE2/VSE3）
     implementation("androidx.media3:media3-exoplayer:1.5.1")
 
     implementation("androidx.biometric:biometric:1.1.0")
 
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.2")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 
     // ---- L1：JVM 单测 ----
     testImplementation("junit:junit:4.13.2")
     // android.jar 里的 org.json 是空壳，单测要真实现
     testImplementation("org.json:json:20240303")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("androidx.test:core:1.6.1")

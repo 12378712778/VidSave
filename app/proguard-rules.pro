@@ -1,35 +1,50 @@
-# VidSave 4.4.6 R8 优化配置：开启死代码消除、方法内联与资源压缩，保留类名与 10 条 DEX 核验探针
-# Media3 AAR 自带 consumer ProGuard 规则，不再全包 -keep 以允许 R8 裁剪未用代码
--dontobfuscate
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+# VidSave 4.5.0 R8 优化与混淆配置
+# 已开启全量代码混淆（移除 -dontobfuscate），并输出 mapping.txt 供 L4 探针核验与堆栈反混淆
 
-# youtubedl-android / Python / Jackson
--keep class com.yausername.** { *; }
--keep class com.fasterxml.jackson.** { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# JNI native 方法最小保护
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
+
+# youtubedl-android / Python / Jackson 反射与序列化最小规则
+-keep class com.yausername.youtubedl_android.mapper.** { *; }
+-keep class com.yausername.youtubedl_android.YoutubeDL { *; }
+-keep class com.yausername.youtubedl_android.YoutubeDLRequest { *; }
+-keep class com.yausername.youtubedl_android.YoutubeDLResponse { *; }
+-keep class com.yausername.ffmpeg.FFmpeg { *; }
+-keep class com.fasterxml.jackson.annotation.** { *; }
+-keepclassmembers class * {
+    @com.fasterxml.jackson.annotation.* <fields>;
+    @com.fasterxml.jackson.annotation.* <methods>;
+}
 -dontwarn com.yausername.**
 -dontwarn org.python.**
 
-# WebView @JavascriptInterface 桥接类（防止方法被裁剪）
+# WebView @JavascriptInterface 桥接方法最小规则
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
--keep class com.vidsave.app.SniffActivity$Bridge { *; }
--keep class com.vidsave.app.util.PagePuller { *; }
--keep class com.vidsave.app.util.PagePuller$Bridge { *; }
 
-# Media3（依赖内置 consumer rules） / OkHttp / Coroutines 告警抑制
+# Parcelable / Serializable 最小规则
+-keepclassmembers class * implements android.os.Parcelable {
+    public static final ** CREATOR;
+}
+
+# L4 探针符号防裁剪保护（允许混淆名称，禁止被 R8 裁剪删除）
+-keep,allowobfuscation class com.vidsave.app.DownloadService
+-keep,allowobfuscation class com.vidsave.app.util.DownloadEngine
+-keep,allowobfuscation class com.vidsave.app.util.HlsDownloader
+-keep,allowobfuscation class com.vidsave.app.util.FastExtractors
+-keep,allowobfuscation class com.vidsave.app.util.VaultChunked
+-keep,allowobfuscation class com.vidsave.app.util.VaultChunkedDataSource
+
+# Media3（依赖内置 consumer rules） / OkHttp / Coroutines / Jackson JDK 告警抑制
 -dontwarn androidx.media3.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
-
-# 保留含核心链路与 L4 DEX 探针字符串的业务类方法
--keep class com.vidsave.app.util.DownloadEngine { *; }
--keep class com.vidsave.app.util.HlsDownloader { *; }
--keep class com.vidsave.app.util.FastExtractors { *; }
--keep class com.vidsave.app.util.VaultChunked { *; }
--keep class com.vidsave.app.util.VaultChunkedDataSource { *; }
-
-# Jackson references JDK desktop classes absent on Android
 -dontwarn java.beans.ConstructorProperties
 -dontwarn java.beans.Transient
 -dontwarn org.w3c.dom.bootstrap.DOMImplementationRegistry

@@ -3,20 +3,28 @@ package com.vidsave.app.util
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 抓取/下载历史。X 官方不给观看记录，我们自己留一份。
  *
- * 存在 SharedPreferences 的一个 JSON 数组里，最多 [MAX_ITEMS] 条，按时间倒序。
- * v3.8.0+ 架构优化：原子内存快照 + O(1) URL / dedupKey 哈希索引，消除多线程撕裂读与高频查重线性扫描。
+ * v4.5.0 架构优化：
+ * - 从单个 SharedPreferences 大 JSON 迁移为独立异步落盘文件 `filesDir/history_v1.json`（.tmp 原子 renameTo），
+ *   首次加载自动从旧 SharedPreferences 一次性迁移，保证老用户历史零丢失。
+ * - 统一 `record()` / `recordMany()` / `markStatus()` / `findByUrl()` / `delete()` 按 `LinkParser.dedupKey` 匹配，
+ *   配合原子内存快照与 O(1) 哈希索引消除多线程撕裂读与重复条目。
  */
 object HistoryStore {
 
     private const val PREF = "vidsave_history"
     private const val KEY = "items"
+    private const val FILE_NAME = "history_v1.json"
     private const val MAX_ITEMS = 300
 
     const val STATUS_NEW = "new"
@@ -25,15 +33,23 @@ object HistoryStore {
     const val STATUS_FAILED = "failed"
 
     private val lock = Any()
+    private val fileIoLock = Any()
+    private val writeGen = AtomicLong(0L)
+    private val pendingLegacySpCleanup = AtomicBoolean(false)
+    @Volatile
+    private var legacySpContext: Context? = null
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vidsave-history-io").apply { isDaemon = true }
+    }
 
     private val TIME_FMT = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat =
             SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     }
 
-    /** 原子内存快照缓存：同时持有列表与 O(1) URL / dedupKey 索引，避免反复反序列化与线性查重 */
+    /** 原子内存快照缓存：同时持有文件路径、列表与 O(1) URL / dedupKey 索引 */
     private data class CacheSnapshot(
-        val raw: String,
+        val filePath: String,
         val items: List<Item>,
         val byUrl: Map<String, Item>,
         val byDedupKey: Map<String, Item>
@@ -66,6 +82,18 @@ object HistoryStore {
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
+    private fun storeFile(c: Context): File = File(c.filesDir, FILE_NAME)
+
+    private fun matchesUrlOrKey(item: Item, targetUrl: String, targetKey: String): Boolean {
+        if (item.url == targetUrl || LinkParser.dedupKey(item.url) == targetKey) return true
+        if (item.pageUrl.isNotBlank() &&
+            (item.pageUrl == targetUrl || LinkParser.dedupKey(item.pageUrl) == targetKey)
+        ) {
+            return true
+        }
+        return false
+    }
+
     private fun buildIndexes(items: List<Item>): Pair<Map<String, Item>, Map<String, Item>> {
         val byUrl = HashMap<String, Item>(items.size * 2 + 8)
         val byDedup = HashMap<String, Item>(items.size * 2 + 8)
@@ -80,55 +108,31 @@ object HistoryStore {
         return byUrl to byDedup
     }
 
-    private fun snapshotLocked(context: Context): CacheSnapshot? {
-        val raw = prefs(context).getString(KEY, null) ?: run {
-            cache = null
-            return null
+    private fun parseItems(raw: String): List<Item> = runCatching {
+        val arr = JSONArray(raw)
+        val out = ArrayList<Item>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val u = o.optString("url")
+            if (u.isBlank()) continue
+            out += Item(
+                url = u,
+                title = o.optString("title"),
+                pageUrl = o.optString("pageUrl"),
+                kind = o.optString("kind", "MP4"),
+                host = o.optString("host"),
+                foundAt = o.optLong("foundAt"),
+                status = o.optString("status", STATUS_NEW),
+                fileName = o.optString("fileName"),
+                sizeBytes = o.optLong("sizeBytes")
+            )
         }
-        val snap = cache
-        if (snap != null && snap.raw == raw) return snap
-        val parsed = runCatching {
-            val arr = JSONArray(raw)
-            val out = ArrayList<Item>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val u = o.optString("url")
-                if (u.isBlank()) continue
-                out += Item(
-                    url = u,
-                    title = o.optString("title"),
-                    pageUrl = o.optString("pageUrl"),
-                    kind = o.optString("kind", "MP4"),
-                    host = o.optString("host"),
-                    foundAt = o.optLong("foundAt"),
-                    status = o.optString("status", STATUS_NEW),
-                    fileName = o.optString("fileName"),
-                    sizeBytes = o.optLong("sizeBytes")
-                )
-            }
-            out
-        }.getOrDefault(emptyList())
-        val (byUrl, byDedup) = buildIndexes(parsed)
-        return CacheSnapshot(raw, parsed, byUrl, byDedup).also { cache = it }
-    }
+        out
+    }.getOrDefault(emptyList())
 
-    fun all(context: Context): List<Item> = synchronized(lock) {
-        snapshotLocked(context)?.items ?: emptyList()
-    }
-
-    /** O(1) 按 URL、pageUrl 或去追踪参数后的 dedupKey 查重/查询历史记录 */
-    fun findByUrl(context: Context, url: String): Item? {
-        if (url.isBlank()) return null
-        return synchronized(lock) {
-            val snap = snapshotLocked(context) ?: return null
-            snap.byUrl[url] ?: snap.byDedupKey[LinkParser.dedupKey(url)]
-        }
-    }
-
-    private fun writeLocked(context: Context, items: List<Item>) {
-        val trimmed = if (items.size > MAX_ITEMS) items.subList(0, MAX_ITEMS).toList() else items.toList()
+    private fun serializeItems(items: List<Item>): String {
         val arr = JSONArray()
-        trimmed.forEach { it ->
+        items.forEach { it ->
             arr.put(
                 JSONObject().apply {
                     put("url", it.url)
@@ -143,14 +147,101 @@ object HistoryStore {
                 }
             )
         }
-        val json = arr.toString()
-        val (byUrl, byDedup) = buildIndexes(trimmed)
-        // 统一在 lock 内更新内存快照与 SharedPreferences，彻底消除并发读导致的快照回滚竞态
-        cache = CacheSnapshot(json, trimmed, byUrl, byDedup)
-        prefs(context).edit().putString(KEY, json).apply()
+        // Android org.json 会把 “/” 转义成 “\/”，落盘文件里保留原始 URL 更利于排查，且仍是合法 JSON
+        return arr.toString().replace("\\/", "/")
     }
 
-    /** 记录一条，同 URL 覆盖（保留原来的下载状态） */
+    private fun writeFileAtomically(
+        target: File,
+        json: String,
+        expectedGen: Long
+    ): Boolean {
+        return synchronized(fileIoLock) {
+            if (writeGen.get() != expectedGen) return@synchronized false
+            val ok = runCatching {
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, "${target.name}.tmp.${System.nanoTime()}")
+                try {
+                    tmp.writeText(json)
+                    if (!FormatUtil.atomicMove(tmp, target)) {
+                        target.writeText(json)
+                    }
+                } finally {
+                    if (tmp.exists()) runCatching { tmp.delete() }
+                }
+            }.isSuccess
+            if (ok) {
+                if (pendingLegacySpCleanup.compareAndSet(true, false)) {
+                    legacySpContext?.let { ctx ->
+                        runCatching { prefs(ctx).edit().remove(KEY).apply() }
+                    }
+                }
+            }
+            ok
+        }
+    }
+
+    private fun snapshotLocked(context: Context): CacheSnapshot {
+        val file = storeFile(context)
+        val path = file.absolutePath
+        val snap = cache
+        if (snap != null && snap.filePath == path) return snap
+
+        val loaded: List<Item> = if (file.isFile && file.length() > 0L) {
+            val raw = synchronized(fileIoLock) {
+                runCatching { file.readText() }.getOrNull()
+            }
+            if (!raw.isNullOrBlank()) parseItems(raw) else emptyList()
+        } else {
+            // 一次性从旧 SharedPreferences 迁移到独立文件：仅在异步落盘成功后才删除旧键，失败保留以便下次重试
+            val legacyRaw = prefs(context).getString(KEY, null)
+            if (!legacyRaw.isNullOrBlank()) {
+                val migrated = parseItems(legacyRaw)
+                val trimmed = if (migrated.size > MAX_ITEMS) migrated.subList(0, MAX_ITEMS).toList() else migrated
+                val json = serializeItems(trimmed)
+                val gen = writeGen.incrementAndGet()
+                val appCtx = context.applicationContext ?: context
+                legacySpContext = appCtx
+                pendingLegacySpCleanup.set(true)
+                ioExecutor.execute {
+                    writeFileAtomically(file, json, gen)
+                }
+                trimmed
+            } else {
+                emptyList()
+            }
+        }
+
+        val (byUrl, byDedup) = buildIndexes(loaded)
+        return CacheSnapshot(path, loaded, byUrl, byDedup).also { cache = it }
+    }
+
+    fun all(context: Context): List<Item> = synchronized(lock) {
+        snapshotLocked(context).items
+    }
+
+    /** O(1) 按 dedupKey 或原始 URL / pageUrl 查重与查询历史记录 */
+    fun findByUrl(context: Context, url: String): Item? {
+        if (url.isBlank()) return null
+        val key = LinkParser.dedupKey(url)
+        return synchronized(lock) {
+            val snap = snapshotLocked(context)
+            snap.byDedupKey[key] ?: snap.byUrl[url]
+        }
+    }
+
+    private fun writeLocked(context: Context, items: List<Item>) {
+        val trimmed = if (items.size > MAX_ITEMS) items.subList(0, MAX_ITEMS).toList() else items.toList()
+        val file = storeFile(context)
+        val (byUrl, byDedup) = buildIndexes(trimmed)
+        cache = CacheSnapshot(file.absolutePath, trimmed, byUrl, byDedup)
+
+        val json = serializeItems(trimmed)
+        val gen = writeGen.incrementAndGet()
+        ioExecutor.execute { writeFileAtomically(file, json, gen) }
+    }
+
+    /** 记录一条，按 dedupKey（含 pageUrl 口径对齐）去重覆盖并提到最前（保留原来的下载状态） */
     fun record(
         context: Context,
         url: String,
@@ -160,9 +251,14 @@ object HistoryStore {
         host: String
     ) {
         if (url.isBlank()) return
+        val targetKey = LinkParser.dedupKey(url)
+        val pageKey = if (pageUrl.isNotBlank()) LinkParser.dedupKey(pageUrl) else ""
         synchronized(lock) {
-            val list = (snapshotLocked(context)?.items ?: emptyList()).toMutableList()
-            val idx = list.indexOfFirst { it.url == url }
+            val list = snapshotLocked(context).items.toMutableList()
+            val idx = list.indexOfFirst { item ->
+                matchesUrlOrKey(item, url, targetKey) ||
+                    (pageUrl.isNotBlank() && matchesUrlOrKey(item, pageUrl, pageKey))
+            }
 
             if (idx >= 0) {
                 val old = list[idx]
@@ -194,20 +290,27 @@ object HistoryStore {
         }
     }
 
-    /** 批量记录（一次读写 + HashMap 索引 O(N+M)，避免抓一堆地址时反复落盘和 O(N*M) 扫描） */
+    /** 批量记录（一次读写 + HashMap 按 dedupKey 索引 O(N+M)，与 byDedupKey 口径对齐，兼容 pageUrl） */
     fun recordMany(context: Context, entries: List<Item>) {
         if (entries.isEmpty()) return
         synchronized(lock) {
-            val existing = (snapshotLocked(context)?.items ?: emptyList()).toMutableList()
-            val indexByUrl = HashMap<String, Int>(existing.size * 2 + 16)
-            existing.forEachIndexed { idx, item -> indexByUrl[item.url] = idx }
+            val existing = snapshotLocked(context).items.toMutableList()
+            val indexByKey = HashMap<String, Int>(existing.size * 2 + 16)
+            existing.forEachIndexed { idx, item ->
+                indexByKey.putIfAbsent(LinkParser.dedupKey(item.url), idx)
+                if (item.pageUrl.isNotBlank()) {
+                    indexByKey.putIfAbsent(LinkParser.dedupKey(item.pageUrl), idx)
+                }
+            }
             val now = System.currentTimeMillis()
             val prepended = ArrayList<Item>()
             val prependedIndex = HashMap<String, Int>()
 
             for (e in entries) {
                 if (e.url.isBlank()) continue
-                val existingIdx = indexByUrl[e.url]
+                val key = LinkParser.dedupKey(e.url)
+                val pageKey = if (e.pageUrl.isNotBlank()) LinkParser.dedupKey(e.pageUrl) else null
+                val existingIdx = indexByKey[key] ?: pageKey?.let { indexByKey[it] }
                 if (existingIdx != null) {
                     val old = existing[existingIdx]
                     existing[existingIdx] = old.copy(
@@ -215,8 +318,10 @@ object HistoryStore {
                         pageUrl = e.pageUrl.ifBlank { old.pageUrl },
                         kind = e.kind.ifBlank { old.kind }
                     )
+                    indexByKey.putIfAbsent(key, existingIdx)
+                    if (pageKey != null) indexByKey.putIfAbsent(pageKey, existingIdx)
                 } else {
-                    val newIdx = prependedIndex[e.url]
+                    val newIdx = prependedIndex[key] ?: pageKey?.let { prependedIndex[it] }
                     if (newIdx != null) {
                         val old = prepended[newIdx]
                         prepended[newIdx] = old.copy(
@@ -224,8 +329,14 @@ object HistoryStore {
                             pageUrl = e.pageUrl.ifBlank { old.pageUrl },
                             kind = e.kind.ifBlank { old.kind }
                         )
+                        prependedIndex.putIfAbsent(key, newIdx)
+                        if (pageKey != null) prependedIndex.putIfAbsent(pageKey, newIdx)
                     } else {
-                        prependedIndex[e.url] = prepended.size
+                        val prepIdx = prepended.size
+                        prependedIndex.putIfAbsent(key, prepIdx)
+                        if (pageKey != null) {
+                            prependedIndex.putIfAbsent(pageKey, prepIdx)
+                        }
                         prepended.add(
                             e.copy(
                                 foundAt = if (e.foundAt > 0) e.foundAt else now,
@@ -252,9 +363,11 @@ object HistoryStore {
         fileName: String = "",
         sizeBytes: Long = 0L
     ) {
+        if (url.isBlank()) return
+        val targetKey = LinkParser.dedupKey(url)
         val pageUrlForTrust = synchronized(lock) {
-            val list = (snapshotLocked(context)?.items ?: emptyList()).toMutableList()
-            val idx = list.indexOfFirst { it.url == url }
+            val list = snapshotLocked(context).items.toMutableList()
+            val idx = list.indexOfFirst { matchesUrlOrKey(it, url, targetKey) }
             val existingPageUrl = if (idx >= 0) list[idx].pageUrl else ""
             if (idx < 0) {
                 // 直接粘链接下载的，顺手补一条记录
@@ -292,13 +405,18 @@ object HistoryStore {
 
     /**
      * 把进程重启或异常中断后遗留的「下载中…」重置成「失败」，避免历史页永远卡在「排队中」点不动。
-     * [activeUrls] 里的 URL 正在当前队列中运行或排队，保持不动。
+     * [activeUrls] 里的 URL 正在当前队列中运行、排队或待恢复，保持不动。
      */
     fun resetStaleDownloading(context: Context, activeUrls: Set<String> = emptySet()): Int = synchronized(lock) {
-        val list = snapshotLocked(context)?.items ?: emptyList()
+        val list = snapshotLocked(context).items
+        val activeKeys = activeUrls.mapTo(HashSet(activeUrls.size * 2 + 4)) { LinkParser.dedupKey(it) }
         var changed = 0
         val updated = list.map { item ->
-            if (item.status == STATUS_DOWNLOADING && item.url !in activeUrls) {
+            val isActive = item.url in activeUrls ||
+                LinkParser.dedupKey(item.url) in activeKeys ||
+                (item.pageUrl.isNotBlank() &&
+                    (item.pageUrl in activeUrls || LinkParser.dedupKey(item.pageUrl) in activeKeys))
+            if (item.status == STATUS_DOWNLOADING && !isActive) {
                 changed++
                 item.copy(status = STATUS_FAILED)
             } else {
@@ -310,16 +428,28 @@ object HistoryStore {
     }
 
     fun delete(context: Context, url: String) {
+        if (url.isBlank()) return
+        val targetKey = LinkParser.dedupKey(url)
         synchronized(lock) {
-            val list = snapshotLocked(context)?.items ?: emptyList()
-            writeLocked(context, list.filterNot { it.url == url })
+            val list = snapshotLocked(context).items
+            writeLocked(context, list.filterNot { matchesUrlOrKey(it, url, targetKey) })
         }
     }
 
     fun clear(context: Context) {
-        synchronized(lock) {
-            cache = null
+        val file = storeFile(context)
+        val myGen = synchronized(lock) {
+            pendingLegacySpCleanup.set(false)
+            cache = CacheSnapshot(file.absolutePath, emptyList(), emptyMap(), emptyMap())
             prefs(context).edit().remove(KEY).apply()
+            writeGen.incrementAndGet()
+        }
+        ioExecutor.execute {
+            synchronized(fileIoLock) {
+                if (myGen == writeGen.get()) {
+                    runCatching { if (file.exists()) file.delete() }
+                }
+            }
         }
     }
 
@@ -344,10 +474,5 @@ object HistoryStore {
         }
     }
 
-    fun humanSize(bytes: Long): String = when {
-        bytes >= 1024L * 1024 * 1024 -> String.format(Locale.US, "%.2f GB", bytes / 1073741824.0)
-        bytes >= 1024L * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
-        bytes >= 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
-        else -> "$bytes B"
-    }
+    fun humanSize(bytes: Long): String = FormatUtil.humanSize(bytes)
 }

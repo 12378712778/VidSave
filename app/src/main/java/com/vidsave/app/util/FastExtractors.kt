@@ -48,6 +48,7 @@ object FastExtractors {
             "\"responsive_web_enhance_cards_enabled\":false}"
 
     private val TG_POST_RE = Regex("""^/(?:s/)?([A-Za-z0-9_]{3,40})/(\d+)/?$""")
+    private val X_QUERY_ID_RE = Regex("""^[A-Za-z0-9_-]{6,64}$""")
     private val X_STATUS_RE = Regex("""/(?:[^/]+|i|i/web)/status(?:es)?/(\d+)""", RegexOption.IGNORE_CASE)
     private val VIDEO_SRC_RE = Regex(
         """<(?:video|source)[^>]+src=["'](https?://[^"']+)["']""",
@@ -86,13 +87,10 @@ object FastExtractors {
         return ch to id
     }
 
-    /** 解析 x.com / twitter.com 推文状态 ID */
+    /** 解析 x.com / twitter.com 及代理域推文状态 ID */
     fun parseXStatusId(rawUrl: String): String? {
         val uri = runCatching { URI(LinkParser.normalize(rawUrl)) }.getOrNull() ?: return null
-        val host = (uri.host ?: "").lowercase(Locale.ROOT)
-        val isX = host == "x.com" || host.endsWith(".x.com") ||
-            host == "twitter.com" || host.endsWith(".twitter.com")
-        if (!isX) return null
+        if (!LinkParser.isXOrTwitterHost(uri.host)) return null
         return X_STATUS_RE.find(uri.path ?: "")?.groupValues?.get(1)
     }
 
@@ -126,16 +124,16 @@ object FastExtractors {
      * Telegram 公开单帖直连快通道：拉取 `?embed=1&single=1` 页面直接提取 `<video src>`。
      * @param baseUrlOverride 仅用于本地 MockWebServer 单测
      */
-    fun extractTelegramPost(rawUrl: String, baseUrlOverride: String? = null): FastMedia? {
+    suspend fun extractTelegramPostCancellable(rawUrl: String, baseUrlOverride: String? = null): FastMedia? {
         val (channel, postId) = parseTelegramPost(rawUrl) ?: return null
         val root = (baseUrlOverride ?: "https://t.me").trimEnd('/')
         val embedUrl = "$root/$channel/$postId?embed=1&single=1"
-        val html = NetClient.getText(embedUrl, connectMs = 8_000L, readMs = 10_000L, maxBytes = 512 * 1024)
+        val html = NetClient.getTextCancellable(embedUrl, connectMs = 8_000L, readMs = 10_000L, maxBytes = 512 * 1024)
             ?: return null
 
         val rawSrc = VIDEO_SRC_RE.find(html)?.groupValues?.get(1) ?: return null
         val mediaUrl = unescapeBasicHtml(rawSrc).trim()
-        if (!mediaUrl.startsWith("http://") && !mediaUrl.startsWith("https://")) return null
+        if (!VideoJson.isSafeMediaUrl(mediaUrl)) return null
 
         val caption = TG_TEXT_RE.find(html)?.groupValues?.get(1)?.let { raw ->
             unescapeBasicHtml(HTML_TAG_RE.replace(raw, " "))
@@ -158,19 +156,19 @@ object FastExtractors {
      * 2. 若未命中（如 18+/受保护推文）且已提供 [xAuth]，尝试带认证头的 X 接口；
      * 3. 仍未命中或多视频推文返回 null，交回 yt-dlp + cookies.txt。
      */
-    fun extractXPost(
+    suspend fun extractXPostCancellable(
         rawUrl: String,
         baseUrlOverride: String? = null,
         xAuth: CookieStore.XAuth? = null
     ): FastMedia? {
-        val all = extractXPostAll(rawUrl, baseUrlOverride, xAuth)
+        val all = extractXPostAllCancellable(rawUrl, baseUrlOverride, xAuth)
         return if (all.size == 1) all[0] else null
     }
 
     /**
-     * 提取 X 推文中的全部视频（支持单视频与多视频推文并发展开）。
+     * 协程可取消版：提取 X 推文中的全部视频（支持单视频与多视频推文并发展开）。
      */
-    fun extractXPostAll(
+    suspend fun extractXPostAllCancellable(
         rawUrl: String,
         baseUrlOverride: String? = null,
         xAuth: CookieStore.XAuth? = null,
@@ -181,7 +179,7 @@ object FastExtractors {
         val token = syndicationToken(tweetId)
         val root = (baseUrlOverride ?: "https://cdn.syndication.twimg.com").trimEnd('/')
         val apiUrl = "$root/tweet-result?id=$tweetId&lang=en&token=$token"
-        val body = NetClient.getText(
+        val body = NetClient.getTextCancellable(
             apiUrl,
             connectMs = 6_000L,
             readMs = 8_000L,
@@ -207,7 +205,7 @@ object FastExtractors {
         // GraphQL 没命中（queryId 过期 / 接口变更）再试一次 v1.1，仍不行交回 yt-dlp
         if (xAuth != null && baseUrlOverride == null) {
             val authUrl = "https://api.x.com/1.1/statuses/show.json?id=$tweetId&tweet_mode=extended&include_entities=true"
-            val authBody = NetClient.getText(
+            val authBody = NetClient.getTextCancellable(
                 authUrl,
                 connectMs = 6_000L,
                 readMs = 8_000L,
@@ -215,12 +213,7 @@ object FastExtractors {
                 accept = "application/json,*/*;q=0.8",
                 referer = "https://x.com/",
                 cookie = xAuth.cookieHeader,
-                extraHeaders = mapOf(
-                    "Authorization" to X_WEB_BEARER,
-                    "x-csrf-token" to xAuth.ct0,
-                    "x-twitter-auth-type" to "OAuth2Session",
-                    "x-twitter-active-user" to "yes"
-                )
+                extraHeaders = xAuthHeaders(xAuth)
             )
             if (authBody != null) {
                 val res = parseXResponseAll(tweetId, authBody)
@@ -230,27 +223,58 @@ object FastExtractors {
         return emptyList()
     }
 
+    private fun xAuthHeaders(xAuth: CookieStore.XAuth): Map<String, String> = mapOf(
+        "Authorization" to X_WEB_BEARER,
+        "x-csrf-token" to xAuth.ct0,
+        "x-twitter-auth-type" to "OAuth2Session",
+        "x-twitter-active-user" to "yes"
+    )
+
+    private fun buildXFastMediaList(
+        tweetId: String,
+        urls: List<String>,
+        user: String,
+        rawText: String
+    ): List<FastMedia> {
+        val text = TCO_RE.replace(rawText, "")
+            .replace(WS_RE, " ")
+            .trim()
+            .take(45)
+        val baseTitle = buildString {
+            if (user.isNotBlank()) append(user).append('_')
+            if (text.isNotBlank()) append(text) else append("x_").append(tweetId)
+        }
+        return if (urls.size == 1) {
+            listOf(FastMedia(mediaUrl = urls[0], title = baseTitle, referer = "https://x.com/"))
+        } else {
+            urls.mapIndexed { idx, u ->
+                FastMedia(mediaUrl = u, title = "${baseTitle}_${idx + 1}", referer = "https://x.com/")
+            }
+        }
+    }
+
     private val ENCODED_X_GRAPHQL_FEATURES = java.net.URLEncoder.encode(X_GRAPHQL_FEATURES, "UTF-8")
     private val ENCODED_X_FIELD_TOGGLES =
         java.net.URLEncoder.encode("{\"withArticleRichContentState\":false}", "UTF-8")
 
-    /** 拼 TweetResultByRestId 请求地址（variables / features 都要 URL 编码） */
+    /** 拼 TweetResultByRestId 请求地址（variables / features 都要 URL 编码，并校验 queryId 防路径注入） */
     internal fun tweetResultUrl(base: String, queryId: String, tweetId: String): String {
+        val safeQueryId = queryId.takeIf { X_QUERY_ID_RE.matches(it) } ?: Prefs.DEFAULT_X_GRAPHQL_QUERY_ID
         val variables = "{\"tweetId\":\"$tweetId\",\"withCommunity\":false," +
             "\"includePromotedContent\":false,\"withVoice\":false}"
         val encVars = java.net.URLEncoder.encode(variables, "UTF-8")
-        return "$base/$queryId/TweetResultByRestId" +
+        return "$base/$safeQueryId/TweetResultByRestId" +
             "?variables=$encVars&features=$ENCODED_X_GRAPHQL_FEATURES&fieldToggles=$ENCODED_X_FIELD_TOGGLES"
     }
 
-    private fun fetchTweetResultByRestId(
+    private suspend fun fetchTweetResultByRestId(
         tweetId: String,
         xAuth: CookieStore.XAuth,
         queryId: String,
         base: String
     ): String? {
         val url = tweetResultUrl(base, queryId, tweetId)
-        val resp = NetClient.getTextResponse(
+        val resp = NetClient.getTextResponseCancellable(
             url,
             connectMs = 6_000L,
             readMs = 8_000L,
@@ -258,12 +282,7 @@ object FastExtractors {
             accept = "application/json,*/*;q=0.8",
             referer = "https://x.com/",
             cookie = xAuth.cookieHeader,
-            extraHeaders = mapOf(
-                "Authorization" to X_WEB_BEARER,
-                "x-csrf-token" to xAuth.ct0,
-                "x-twitter-auth-type" to "OAuth2Session",
-                "x-twitter-active-user" to "yes"
-            )
+            extraHeaders = xAuthHeaders(xAuth)
         ) ?: return null
         if (resp.code == 400 || resp.code == 404) {
             Log.i(TAG, "TweetResultByRestId HTTP ${resp.code}，queryId 可能过期，回落 v1.1 / yt-dlp")
@@ -312,7 +331,9 @@ object FastExtractors {
         stripQuotedStatus(tweet)
         val legacy = tweet.optJSONObject("legacy")
 
-        val urls = VideoJson.extract(tweet.toString()).map { it.url }
+        val urls = VideoJson.extract(tweet.toString())
+            .map { it.url }
+            .filter { VideoJson.isSafeMediaUrl(it) }
         if (urls.isEmpty()) return@runCatching emptyList()
 
         val user = tweet.optJSONObject("core")
@@ -326,22 +347,7 @@ object FastExtractors {
         val rawText = legacy?.optString("full_text").orEmpty()
             .ifBlank { legacy?.optString("text").orEmpty() }
             .ifBlank { tweet.optString("text", "") }
-        val text = TCO_RE.replace(rawText, "")
-            .replace(WS_RE, " ")
-            .trim()
-            .take(45)
-
-        val baseTitle = buildString {
-            if (user.isNotBlank()) append(user).append('_')
-            if (text.isNotBlank()) append(text) else append("x_").append(tweetId)
-        }
-        if (urls.size == 1) {
-            listOf(FastMedia(mediaUrl = urls[0], title = baseTitle, referer = "https://x.com/"))
-        } else {
-            urls.mapIndexed { idx, u ->
-                FastMedia(mediaUrl = u, title = "${baseTitle}_${idx + 1}", referer = "https://x.com/")
-            }
-        }
+        buildXFastMediaList(tweetId, urls, user, rawText)
     }.onFailure {
         Log.d(TAG, "GraphQL parse skipped for $tweetId: ${it.message}")
     }.getOrDefault(emptyList())
@@ -353,27 +359,12 @@ object FastExtractors {
         val urls: List<String> = when {
             hits.isNotEmpty() -> hits.map { it.url }
             else -> listOfNotNull(bestMp4FromTopVideo(json))
-        }
+        }.filter { VideoJson.isSafeMediaUrl(it) }
         if (urls.isEmpty()) return@runCatching emptyList()
 
         val user = json.optJSONObject("user")?.optString("screen_name").orEmpty()
         val rawText = json.optString("text", "").ifBlank { json.optString("full_text", "") }
-        val text = TCO_RE.replace(rawText, "")
-            .replace(WS_RE, " ")
-            .trim()
-            .take(45)
-
-        val baseTitle = buildString {
-            if (user.isNotBlank()) append(user).append('_')
-            if (text.isNotBlank()) append(text) else append("x_").append(tweetId)
-        }
-        if (urls.size == 1) {
-            listOf(FastMedia(mediaUrl = urls[0], title = baseTitle, referer = "https://x.com/"))
-        } else {
-            urls.mapIndexed { idx, u ->
-                FastMedia(mediaUrl = u, title = "${baseTitle}_${idx + 1}", referer = "https://x.com/")
-            }
-        }
+        buildXFastMediaList(tweetId, urls, user, rawText)
     }.onFailure {
         Log.d(TAG, "X fast extract skipped for $tweetId: ${it.message}")
     }.getOrDefault(emptyList())
@@ -388,7 +379,7 @@ object FastExtractors {
             val ct = v.optString("type").ifBlank { v.optString("content_type") }
             val u = v.optString("src").ifBlank { v.optString("url") }.trim()
             if (!ct.contains("mp4", ignoreCase = true) && !u.contains(".mp4", ignoreCase = true)) continue
-            if (!u.startsWith("http://") && !u.startsWith("https://")) continue
+            if (!VideoJson.isSafeMediaUrl(u)) continue
             val br = v.optLong("bitrate", 0L)
             if (bestUrl == null || br > bestBitrate) {
                 bestUrl = u
