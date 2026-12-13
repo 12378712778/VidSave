@@ -35,6 +35,10 @@ DEFAULT_VERSION_NAME = "4.6.2"
 DEFAULT_VERSION_CODE = 94
 ALLOWED_ABI = {"arm64-v8a", "armeabi-v7a"}
 
+# 4.4.6 及更早版本的签名证书（本机 debug 证书，CN=Android Debug）指纹：
+# 4.6.2 起必须继续用同一把证书，否则已安装用户无法原地覆盖升级（只能卸载，视频全丢）。
+EXPECTED_SIGNER_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
+
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
 PROBES = [
     "直连快通道命中",               # 2.4.6：X/Telegram 纯 Kotlin 直连快通道
@@ -143,7 +147,7 @@ def find_apksigner() -> str | None:
 
 
 def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None) -> None:
-    """核验 Release APK 已签名且不是 Android Debug 调试证书（fail-closed，必须通过 apksigner）。"""
+    """核验 Release APK 已签名，且签名证书指纹与既有安装包(4.4.6)完全一致（保证原地覆盖升级）。"""
     apksigner = find_apksigner()
     if not apksigner:
         ok(
@@ -160,8 +164,16 @@ def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None) -> N
     )
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     ok(proc.returncode == 0, "apksigner 签名完整性校验通过", output.strip().splitlines()[-1] if output.strip() else "exit != 0")
-    is_debug_cert = "CN=Android Debug" in output
-    ok(not is_debug_cert, "Release APK 非 Android Debug 调试签名", "检测到 CN=Android Debug")
+    signer_sha = None
+    for line in output.splitlines():
+        if "Signer #1 certificate SHA-256 digest" in line:
+            signer_sha = line.split(":", 1)[1].strip().replace(":", "").lower()
+            break
+    ok(
+        signer_sha == EXPECTED_SIGNER_SHA256,
+        "签名证书指纹与既有安装包一致（可原地覆盖升级）",
+        f"期望 {EXPECTED_SIGNER_SHA256}，实际 {signer_sha}",
+    )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -215,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         ok(len(dexes) > 0, "APK 里有 dex", str(dexes))
         blob = b"".join(z.read(d) for d in dexes)
 
-    # ---------- 2.5 签名与非调试证书核验
+    # ---------- 2.5 签名与证书指纹核验（必须与 4.4.6 同一把证书）
     verify_apk_signature(APK, names)
 
     # ---------- 3. 强制读取 R8 mapping.txt 辅助核验混淆后的核心类

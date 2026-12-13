@@ -236,6 +236,8 @@ Release 构建已启用 **fail-fast 签名门禁**，禁止静默回退 debug �
 python3 tools/verify_release.py
 ```
 
+> **升级兼容硬约束（4.6.2 起）**：已安装用户的 4.4.6 及更早版本由本机 debug 证书签名，因此 4.6.2 之后的正式包**必须继续使用同一把证书**（`CN=Android Debug`，证书 SHA-256 `9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0`），否则覆盖安装会因签名不一致被系统拒绝，用户只能卸载重装（本机私密空间内已下载的视频会随应用数据一并丢失）。`tools/verify_release.py` 的 L4 已把该指纹写死为门禁：证书指纹不匹配直接 FAIL。
+
 产物位于 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`，核验通过后自动在根目录生成 `VidSave-4.6.2-arm64.apk`。
 
 
