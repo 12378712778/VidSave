@@ -117,10 +117,12 @@ class App : Application() {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     NetClient.clearDnsCache()
+                    NetClient.evictAllIdleAsync()
                 }
 
                 override fun onLost(network: Network) {
                     NetClient.clearDnsCache()
+                    NetClient.evictAllIdleAsync()
                 }
             })
         }.onFailure {

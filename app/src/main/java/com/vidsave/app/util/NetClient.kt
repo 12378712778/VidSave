@@ -12,6 +12,7 @@ import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
@@ -301,6 +302,92 @@ object NetClient {
         }
     }
 
+    private val http1Pool = ConnectionPool(32, 45, TimeUnit.SECONDS)
+
+    val http1Client: OkHttpClient by lazy {
+        client.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionPool(http1Pool)
+            .build()
+    }
+
+    private val http1TimeoutClients = object : LinkedHashMap<Long, OkHttpClient>(MAX_TIMEOUT_CLIENTS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, OkHttpClient>?): Boolean =
+            size > MAX_TIMEOUT_CLIENTS
+    }
+
+    /**
+     * 强制 HTTP/1.1 独立连接池的超时衍生客户端（专供 HLS 多路并发分片拉流使用）：
+     * - 避免 OkHttp 默认 HTTP/2 把同域名 6~16 路并发全部多路复用到单条 TCP 连接上，
+     *   被 CDN/代理单连接限速或拥塞窗口（cwnd）锁死；
+     * - 45s 较短空闲保活窗口 + 支持按需驱逐空闲连接（[evictHttp1Idle]），自动轮换被限速的 TCP 管道。
+     */
+    fun withHttp1Timeouts(connectMs: Long, readMs: Long): OkHttpClient {
+        val key = (connectMs shl 32) xor (readMs and 0xFFFF_FFFFL)
+        synchronized(http1TimeoutClients) {
+            http1TimeoutClients[key]?.let { return it }
+            val created = http1Client.newBuilder()
+                .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
+                .readTimeout(readMs, TimeUnit.MILLISECONDS)
+                .build()
+            http1TimeoutClients[key] = created
+            return created
+        }
+    }
+
+    /**
+     * 创建独立的单会话 HTTP/1.1 连接池（供多路并发下载/流拉取会话隔离使用，避免单任务驱逐影响全局池）。
+     */
+    fun newHttp1Pool(maxIdle: Int = 32, keepAliveSec: Long = 45L): ConnectionPool =
+        ConnectionPool(maxIdle, keepAliveSec, TimeUnit.SECONDS)
+
+    /**
+     * 基于指定 [ConnectionPool] 派生 HTTP/1.1 超时客户端，保留 `Protocol.HTTP_1_1`、
+     * `dispatcher`、`cachingDns`、`RedirectInterceptor`、禁止自动重定向与连接失败重试策略。
+     */
+    fun withHttp1Pool(pool: ConnectionPool, connectMs: Long, readMs: Long): OkHttpClient =
+        http1Client.newBuilder()
+            .connectionPool(pool)
+            .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readMs, TimeUnit.MILLISECONDS)
+            .build()
+
+    /**
+     * 异步驱逐指定连接池中的全部空闲连接：派发至 OkHttp 调度线程池执行，
+     * 避免阻塞调用方锁或触发主线程 `NetworkOnMainThreadException`。
+     */
+    fun evictPoolAsync(pool: ConnectionPool) {
+        runCatching {
+            http1Client.dispatcher.executorService.execute {
+                runCatching { pool.evictAll() }
+            }
+        }.onFailure {
+            runCatching { pool.evictAll() }
+        }
+    }
+
+    /**
+     * 驱逐 HTTP/1.1 分片连接池中的空闲连接，迫使后续分片建立新 TCP 连接绕开单连接限速/老化管道。
+     */
+    fun evictHttp1Idle() {
+        evictPoolAsync(http1Pool)
+    }
+
+    /**
+     * 异步驱逐全局 HTTP/2 与 HTTP/1.1 连接池中的所有空闲连接（例如网络切换/断网时立即清理失效套接字）。
+     */
+    fun evictAllIdleAsync() {
+        runCatching {
+            client.dispatcher.executorService.execute {
+                runCatching { client.connectionPool.evictAll() }
+                runCatching { http1Pool.evictAll() }
+            }
+        }.onFailure {
+            runCatching { client.connectionPool.evictAll() }
+            runCatching { http1Pool.evictAll() }
+        }
+    }
+
     /**
      * 协程可取消的 OkHttp 异步执行：协程取消时立即调用 [Call.cancel]，实现秒级中断。
      * 调用方负责关闭返回的 [Response]（例如 `resp.use { ... }`）。
@@ -333,7 +420,14 @@ object NetClient {
                     return
                 }
                 cont.resume(response) { _, res, _ ->
-                    runCatching { res.close() }
+                    // onCancellation 可能在主线程触发，派发到 OkHttp 调度线程池避免 NetworkOnMainThreadException 导致 FD 泄漏
+                    runCatching {
+                        customClient.dispatcher.executorService.execute {
+                            runCatching { res.close() }
+                        }
+                    }.onFailure {
+                        runCatching { res.close() }
+                    }
                 }
             }
         })
@@ -368,7 +462,10 @@ object NetClient {
             }
         }
         return try {
-            resp.use(block)
+            resp.use {
+                currentCoroutineContext().ensureActive()
+                block(it)
+            }
         } finally {
             handle.dispose()
         }

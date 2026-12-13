@@ -15,11 +15,13 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -39,19 +41,155 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * 纯 Kotlin 原生 HLS 下载器（基于 [NetClient] / OkHttp Conscrypt TLS + HTTP/2）。
+ * 纯 Kotlin 原生 HLS 下载器（基于 [NetClient] / OkHttp：播放列表与密钥走共享客户端，分片拉流走会话级可轮换 HTTP/1.1 连接池）。
  *
  * 弱网 / 抖动 VPN 必下成功设计：
  * - 双重断点续传：
  *   1. 分片级原子缓存（`000046.seg`），断网/暂停/重下同一链接均不重下已完成分片；
  *   2. 分片内 HTTP `Range: bytes=<offset>-` 接力续传，10MB 大分片下到 8MB 断流不丢弃，直接续下最后 2MB；
- * - 10 次阶梯长退避重试（覆盖 ~70 秒弱网恢复期）+ 每次断流自动踢掉连接池僵尸连接 + 本轮有新字节进账即重置重试次数；
- * - 按分片体积自适应并发（>2MB 大分片自动 4 路防挤爆 VPN，小分片 8 路跑满）+ 字节级实时速度显示。
+ * - 10 次阶梯长退避重试（覆盖 ~70 秒弱网恢复期）+ 限频异步驱逐空闲连接 + 持续掉速/卡死自动轮换会话级 HTTP/1.1 连接池（指数退避防抖动）+ 本轮有新字节进账即重置重试次数；
+ * - 按分片体积自适应并发（3~16 路实时升降：>=2MB 大分片起 6 路、上限 10 路防挤爆弱网，小分片起 10 路、上限 16 路）+ 1 秒心跳字节级实时速度显示。
  */
 object HlsDownloader {
 
     /** 派生 URL 触发 SSRF / 非公网 / HTTPS->HTTP 降级拦截时抛出，阻止上层盲目回退 yt-dlp */
     class SecurityBlockedException(message: String) : java.io.IOException(message)
+
+    private fun monoMs(): Long = System.nanoTime() / 1_000_000L
+
+    /**
+     * 弱网感知的滑动窗口测速与连接池轮换判定器：
+     * - 采用 2 槽滑动窗口（1.5s 槽位推进，有效窗口 1.5s~3.0s），并在长停顿恢复后保护窗口免被历史停顿污染；
+     * - 按活跃 worker 数归一化单路速率，4s 预热期后才记录峰值（规避启动瞬间突刺污染）；
+     * - 支持相对掉速触发（持续 >=12s）与真卡死触发（<8 KB/s 持续 >=15s），并带 20s->40s->80s->120s 指数退避冷却。
+     */
+    internal class SpeedRotationTracker(
+        private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+    ) {
+        data class Sample(val speedBps: Long, val shouldRotate: Boolean)
+
+        private var startedMs: Long = 0L
+        private var prevWinMs: Long = 0L
+        private var prevWinBytes: Long = 0L
+        private var curWinMs: Long = 0L
+        private var curWinBytes: Long = 0L
+        private var peakPerWorkerBps: Long = 0L
+        private var hasLowSpeed: Boolean = false
+        private var lowSpeedSinceMs: Long = 0L
+        private var hasRotated: Boolean = false
+        private var recoveredSinceLastRotate: Boolean = false
+        private var lastRotateMs: Long = 0L
+        private var cooldownMs: Long = INITIAL_COOLDOWN_MS
+
+        init {
+            reset(clockMs())
+        }
+
+        fun reset(nowMs: Long = clockMs()) {
+            startedMs = nowMs
+            prevWinMs = nowMs
+            prevWinBytes = 0L
+            curWinMs = nowMs
+            curWinBytes = 0L
+            peakPerWorkerBps = 0L
+            hasLowSpeed = false
+            lowSpeedSinceMs = 0L
+            hasRotated = false
+            recoveredSinceLastRotate = false
+            lastRotateMs = 0L
+            cooldownMs = INITIAL_COOLDOWN_MS
+        }
+
+        fun sample(sessionBytes: Long, activeWorkers: Int, nowMs: Long = clockMs()): Sample {
+            val sinceCurWin = (nowMs - curWinMs).coerceAtLeast(0L)
+            if (sinceCurWin >= STALL_GAP_MS) {
+                // 超过 3s 的静默间隔：将基准窗口锚定在 nowMs - 1.5s，既避免停顿恢复后测速被长间隔拉低，又保证持续停顿时衰减为 0 B/s
+                prevWinMs = (nowMs - WINDOW_SLOT_MS).coerceAtLeast(curWinMs)
+                prevWinBytes = curWinBytes
+                curWinMs = nowMs
+                curWinBytes = sessionBytes
+            } else if (sinceCurWin >= WINDOW_SLOT_MS) {
+                prevWinMs = curWinMs
+                prevWinBytes = curWinBytes
+                curWinMs = nowMs
+                curWinBytes = sessionBytes
+            }
+
+            val elapsedMs = (nowMs - startedMs).coerceAtLeast(0L)
+            val spanMs = maxOf(200L, (nowMs - prevWinMs).coerceAtLeast(0L))
+            val spanBytes = maxOf(0L, sessionBytes - prevWinBytes)
+            val bps = (spanBytes * 1_000L) / spanMs
+
+            val workers = activeWorkers.coerceAtLeast(1)
+            val perWorkerBps = bps / workers
+
+            if (elapsedMs >= WARMUP_MS && spanMs >= WINDOW_SLOT_MS && perWorkerBps > peakPerWorkerBps) {
+                peakPerWorkerBps = perWorkerBps
+            }
+
+            if (bps >= RECOVERY_BPS || (peakPerWorkerBps > 0L && perWorkerBps >= (peakPerWorkerBps * 60L) / 100L)) {
+                cooldownMs = INITIAL_COOLDOWN_MS
+                if (hasRotated) {
+                    recoveredSinceLastRotate = true
+                }
+            }
+
+            val isRelativeDrop = elapsedMs >= MIN_DETECT_ELAPSED_MS &&
+                peakPerWorkerBps >= MIN_PEAK_PER_WORKER_BPS &&
+                bps < RELATIVE_DROP_CEILING_BPS &&
+                perWorkerBps < (peakPerWorkerBps * 35L) / 100L
+
+            val isTrueStall = elapsedMs >= MIN_DETECT_ELAPSED_MS &&
+                activeWorkers > 0 &&
+                bps < TRUE_STALL_BPS
+
+            var shouldRotate = false
+            if (isRelativeDrop || isTrueStall) {
+                if (!hasLowSpeed) {
+                    hasLowSpeed = true
+                    lowSpeedSinceMs = nowMs
+                }
+                val lowDurationMs = (nowMs - lowSpeedSinceMs).coerceAtLeast(0L)
+                val sustainedEnough = (isRelativeDrop && lowDurationMs >= RELATIVE_DROP_SUSTAIN_MS) ||
+                    (isTrueStall && lowDurationMs >= TRUE_STALL_SUSTAIN_MS)
+                val cooldownElapsed = !hasRotated || (nowMs - lastRotateMs).coerceAtLeast(0L) >= cooldownMs
+                if (sustainedEnough && cooldownElapsed) {
+                    shouldRotate = true
+                    if (hasRotated && !recoveredSinceLastRotate) {
+                        cooldownMs = minOf(MAX_COOLDOWN_MS, cooldownMs * 2L)
+                    } else {
+                        hasRotated = true
+                        recoveredSinceLastRotate = false
+                        cooldownMs = INITIAL_COOLDOWN_MS
+                    }
+                    lastRotateMs = nowMs
+                    hasLowSpeed = false
+                    lowSpeedSinceMs = 0L
+                    peakPerWorkerBps = (peakPerWorkerBps * 75L) / 100L
+                }
+            } else {
+                hasLowSpeed = false
+                lowSpeedSinceMs = 0L
+            }
+
+            return Sample(speedBps = bps, shouldRotate = shouldRotate)
+        }
+
+        private companion object {
+            const val WINDOW_SLOT_MS = 1_500L
+            const val STALL_GAP_MS = 3_000L
+            const val WARMUP_MS = 4_000L
+            const val MIN_DETECT_ELAPSED_MS = 15_000L
+            const val MIN_PEAK_PER_WORKER_BPS = 35_000L
+            const val RELATIVE_DROP_CEILING_BPS = 250_000L
+            const val RECOVERY_BPS = 250_000L
+            const val TRUE_STALL_BPS = 8_000L
+            const val RELATIVE_DROP_SUSTAIN_MS = 12_000L
+            const val TRUE_STALL_SUSTAIN_MS = 15_000L
+            const val INITIAL_COOLDOWN_MS = 20_000L
+            const val MAX_COOLDOWN_MS = 120_000L
+        }
+    }
 
     private const val LARGE_SEG_THRESHOLD_BYTES = 2L * 1024 * 1024
     private const val MIN_ADAPTIVE_CONCURRENCY = 3
@@ -670,7 +808,7 @@ object HlsDownloader {
                 }
             }
 
-            // 动态自适应并发（3~12 路实时升降）：顺畅时自动拉满带宽，遇到限流/断流自动降档保稳
+            // 动态自适应并发（3~16 路实时升降，大分片上限 10 路）：顺畅时自动拉满带宽，遇到限流/断流自动降档保稳
             val avgKnownSegSize = if (reusedCount > 0) reusedBytes / reusedCount else -1L
             val isLargeSeg = avgKnownSegSize >= LARGE_SEG_THRESHOLD_BYTES
             val initialConcurrency = when {
@@ -682,7 +820,11 @@ object HlsDownloader {
             val dynamicLimit = AtomicInteger(initialConcurrency)
             val activeWorkers = AtomicInteger(0)
             val consecutiveOk = AtomicInteger(0)
-            val lastAdjustMs = AtomicLong(System.currentTimeMillis())
+            val startMonoMs = monoMs()
+            val lastAdjustMs = AtomicLong(startMonoMs)
+            val lastThrottleEvictMs = AtomicLong(startMonoMs - 5_000L)
+            val observedSegBytes = AtomicLong(0L)
+            val observedSegCount = AtomicInteger(0)
 
             if (reusedCount > 0) {
                 onLog(
@@ -697,33 +839,90 @@ object HlsDownloader {
             val doneCount = AtomicInteger(reusedCount)
             val totalDownloadedBytes = AtomicLong(reusedBytes)
             val sessionBytes = AtomicLong(0L)
-            val startedMs = System.currentTimeMillis()
-            val lastProgressMs = AtomicLong(0L)
+            val speedLock = Any()
+            val speedTracker = SpeedRotationTracker { monoMs() }.apply { reset(startMonoMs) }
+            var lastProgressMs = startMonoMs - 300L
+            var lastEmittedDone = reusedCount
+            var lastEmittedBytes = reusedBytes
+            val activePool = AtomicReference(NetClient.newHttp1Pool())
+            val activeClient = AtomicReference(NetClient.withHttp1Pool(activePool.get(), 12_000L, 45_000L))
+            val rotateLock = Any()
             val strippedLogged = AtomicBoolean(false)
             val firstFailReason = AtomicReference<String?>(null)
             val aborted = AtomicBoolean(false)
 
+            fun rotateSessionPool() {
+                val oldPool = synchronized(rotateLock) {
+                    val newPool = NetClient.newHttp1Pool()
+                    val newClient = NetClient.withHttp1Pool(newPool, 12_000L, 45_000L)
+                    val prev = activePool.getAndSet(newPool)
+                    activeClient.set(newClient)
+                    prev
+                }
+                NetClient.evictPoolAsync(oldPool)
+                onLog("速率持续衰减，已轮换 HTTP/1.1 连接池")
+            }
+
             fun emitProgress(force: Boolean = false) {
-                val now = System.currentTimeMillis()
-                val prev = lastProgressMs.get()
-                if (force || (now - prev >= 300L && lastProgressMs.compareAndSet(prev, now))) {
+                var emitDone = 0
+                var emitBytes = 0L
+                var emitSpeedBps = 0L
+                var emitConc = 0
+                var shouldEmit = false
+                var shouldRotate = false
+                synchronized(speedLock) {
+                    val now = monoMs()
+                    if (!force && (now - lastProgressMs).coerceAtLeast(0L) < 300L) {
+                        return
+                    }
                     val done = doneCount.get()
                     val bytesNow = totalDownloadedBytes.get()
                     val sessNow = sessionBytes.get()
-                    val elapsedSec = maxOf(0.2, (now - startedMs) / 1000.0)
-                    val speed = FormatUtil.humanSize((sessNow / elapsedSec).toLong()) + "/s"
-                    val pct = done * 100f / total
-                    val curConc = dynamicLimit.get()
-                    onProgress(pct, -1L, "[download] HLS $done/$total · ${FormatUtil.humanSize(bytesNow)} · $speed · ${curConc}路")
+                    if (!force && (done < lastEmittedDone || (done == lastEmittedDone && bytesNow < lastEmittedBytes))) {
+                        return
+                    }
+                    lastProgressMs = now
+                    lastEmittedDone = maxOf(lastEmittedDone, done)
+                    lastEmittedBytes = maxOf(lastEmittedBytes, bytesNow)
+                    val sample = speedTracker.sample(sessNow, activeWorkers.get(), now)
+                    emitDone = done
+                    emitBytes = bytesNow
+                    emitSpeedBps = sample.speedBps
+                    emitConc = dynamicLimit.get()
+                    shouldRotate = sample.shouldRotate
+                    shouldEmit = true
+                }
+                if (shouldEmit) {
+                    val speed = FormatUtil.humanSize(emitSpeedBps) + "/s"
+                    val pct = emitDone * 100f / total
+                    onProgress(pct, -1L, "[download] HLS $emitDone/$total · ${FormatUtil.humanSize(emitBytes)} · $speed · ${emitConc}路")
+                }
+                if (shouldRotate) {
+                    rotateSessionPool()
                 }
             }
 
             fun onSegSuccess(segBytes: Long) {
-                val curCap = if (segBytes >= LARGE_SEG_THRESHOLD_BYTES) LARGE_SEG_MAX_CONCURRENCY else maxConcurrencyCap
+                val totalObsBytes = observedSegBytes.addAndGet(segBytes.coerceAtLeast(0L))
+                val obsCount = observedSegCount.incrementAndGet()
+                val avgSegBytes = totalObsBytes / obsCount
+                val observedLarge = obsCount >= 3 && avgSegBytes >= LARGE_SEG_THRESHOLD_BYTES
+                val curCap = if (observedLarge || segBytes >= LARGE_SEG_THRESHOLD_BYTES) {
+                    LARGE_SEG_MAX_CONCURRENCY
+                } else {
+                    maxConcurrencyCap
+                }
+                if (observedLarge) {
+                    while (true) {
+                        val cur = dynamicLimit.get()
+                        if (cur <= LARGE_SEG_MAX_CONCURRENCY) break
+                        if (dynamicLimit.compareAndSet(cur, LARGE_SEG_MAX_CONCURRENCY)) break
+                    }
+                }
                 if (consecutiveOk.incrementAndGet() >= 4) {
-                    val now = System.currentTimeMillis()
+                    val now = monoMs()
                     val prevAdj = lastAdjustMs.get()
-                    if (now - prevAdj >= 2_500L && lastAdjustMs.compareAndSet(prevAdj, now)) {
+                    if ((now - prevAdj).coerceAtLeast(0L) >= 2_500L && lastAdjustMs.compareAndSet(prevAdj, now)) {
                         consecutiveOk.set(0)
                         val cur = dynamicLimit.get()
                         if (cur < curCap) {
@@ -735,9 +934,13 @@ object HlsDownloader {
 
             fun onSegThrottle() {
                 consecutiveOk.set(0)
-                val now = System.currentTimeMillis()
+                val now = monoMs()
+                val prevEv = lastThrottleEvictMs.get()
+                if ((now - prevEv).coerceAtLeast(0L) >= 5_000L && lastThrottleEvictMs.compareAndSet(prevEv, now)) {
+                    NetClient.evictPoolAsync(activePool.get())
+                }
                 val prevAdj = lastAdjustMs.get()
-                if (now - prevAdj >= 1_200L && lastAdjustMs.compareAndSet(prevAdj, now)) {
+                if ((now - prevAdj).coerceAtLeast(0L) >= 1_200L && lastAdjustMs.compareAndSet(prevAdj, now)) {
                     val cur = dynamicLimit.get()
                     if (cur > MIN_ADAPTIVE_CONCURRENCY) {
                         dynamicLimit.compareAndSet(cur, maxOf(MIN_ADAPTIVE_CONCURRENCY, cur - 2))
@@ -750,78 +953,91 @@ object HlsDownloader {
                 val workerCount = minOf(maxConcurrencyCap, pendingIndices.size)
                 try {
                     coroutineScope {
-                        (0 until workerCount).map {
-                            async {
-                                while (!aborted.get()) {
-                                    currentCoroutineContext().ensureActive()
-                                    // 动态门控：当前活跃数超过动态上限时短暂让步
-                                    var acquired = false
+                        val ticker = launch {
+                            while (!aborted.get()) {
+                                delay(1_000L)
+                                emitProgress(false)
+                            }
+                        }
+                        try {
+                            (0 until workerCount).map {
+                                async {
                                     while (!aborted.get()) {
                                         currentCoroutineContext().ensureActive()
-                                        val curActive = activeWorkers.get()
-                                        if (curActive < dynamicLimit.get()) {
-                                            if (activeWorkers.compareAndSet(curActive, curActive + 1)) {
-                                                acquired = true
-                                                break
+                                        // 动态门控：当前活跃数超过动态上限时短暂让步
+                                        var acquired = false
+                                        while (!aborted.get()) {
+                                            currentCoroutineContext().ensureActive()
+                                            val curActive = activeWorkers.get()
+                                            if (curActive < dynamicLimit.get()) {
+                                                if (activeWorkers.compareAndSet(curActive, curActive + 1)) {
+                                                    acquired = true
+                                                    break
+                                                }
+                                            } else {
+                                                if (cursor.get() >= pendingIndices.size) return@async true
+                                                delay(40L)
                                             }
-                                        } else {
-                                            if (cursor.get() >= pendingIndices.size) return@async true
-                                            delay(40L)
                                         }
-                                    }
-                                    if (aborted.get()) {
-                                        if (acquired) activeWorkers.decrementAndGet()
-                                        return@async false
-                                    }
-
-                                    val pos = cursor.getAndIncrement()
-                                    if (pos >= pendingIndices.size) {
-                                        activeWorkers.decrementAndGet()
-                                        break
-                                    }
-                                    val idx = pendingIndices[pos]
-                                    try {
-                                        val seg = segs[idx]
-                                        val target = segFile(idx)
-                                        val segCookie = cookieForDerivedUrl(activeOriginUrl, seg.uri, activeCookie)
-                                        val res = downloadSegToFileRetry(
-                                            seg = seg,
-                                            target = target,
-                                            referer = referer,
-                                            cookie = segCookie,
-                                            keyCache = keyCache,
-                                            stripFakeTs = (seg.initUri == null),
-                                            onChunkBytes = { delta ->
-                                                totalDownloadedBytes.addAndGet(delta)
-                                                sessionBytes.addAndGet(delta)
-                                                emitProgress(false)
-                                            },
-                                            onThrottle = { onSegThrottle() }
-                                        )
-                                        if (!res.ok) {
-                                            firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")
-                                            aborted.set(true)
+                                        if (aborted.get()) {
+                                            if (acquired) activeWorkers.decrementAndGet()
                                             return@async false
                                         }
-                                        onSegSuccess(res.bytesWritten)
-                                        if (res.strippedDiff > 0 && strippedLogged.compareAndSet(false, true)) {
-                                            onLog("检测到伪装图片头，已自动对齐 TS 包（剥离 ${res.strippedDiff} 字节）")
+
+                                        val pos = cursor.getAndIncrement()
+                                        if (pos >= pendingIndices.size) {
+                                            activeWorkers.decrementAndGet()
+                                            break
                                         }
-                                        val done = doneCount.incrementAndGet()
-                                        emitProgress(done == total)
-                                    } finally {
-                                        activeWorkers.decrementAndGet()
+                                        val idx = pendingIndices[pos]
+                                        try {
+                                            val seg = segs[idx]
+                                            val target = segFile(idx)
+                                            val segCookie = cookieForDerivedUrl(activeOriginUrl, seg.uri, activeCookie)
+                                            val res = downloadSegToFileRetry(
+                                                seg = seg,
+                                                target = target,
+                                                referer = referer,
+                                                cookie = segCookie,
+                                                keyCache = keyCache,
+                                                stripFakeTs = (seg.initUri == null),
+                                                onChunkBytes = { delta ->
+                                                    totalDownloadedBytes.addAndGet(delta)
+                                                    sessionBytes.addAndGet(delta)
+                                                    emitProgress(false)
+                                                },
+                                                onThrottle = { onSegThrottle() },
+                                                clientProvider = { activeClient.get() }
+                                            )
+                                            if (!res.ok) {
+                                                firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")
+                                                aborted.set(true)
+                                                return@async false
+                                            }
+                                            onSegSuccess(res.bytesWritten)
+                                            if (res.strippedDiff > 0 && strippedLogged.compareAndSet(false, true)) {
+                                                onLog("检测到伪装图片头，已自动对齐 TS 包（剥离 ${res.strippedDiff} 字节）")
+                                            }
+                                            val done = doneCount.incrementAndGet()
+                                            emitProgress(done == total)
+                                        } finally {
+                                            activeWorkers.decrementAndGet()
+                                        }
                                     }
+                                    true
                                 }
-                                true
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
+                        } finally {
+                            ticker.cancel()
+                        }
                     }
                 } catch (e: CancellationException) {
                     if (!aborted.get() || !currentCoroutineContext().isActive) {
                         // 外部主动暂停/取消：保留已完成的 .seg 和 .seg.tmp 分片，不删缓存目录
                         throw e
                     }
+                } finally {
+                    NetClient.evictPoolAsync(activePool.get())
                 }
             }
 
@@ -1563,30 +1779,44 @@ object HlsDownloader {
         keyCache: Map<String, SecretKeySpec>,
         stripFakeTs: Boolean,
         onChunkBytes: (Long) -> Unit,
-        onThrottle: () -> Unit = {}
+        onThrottle: () -> Unit = {},
+        clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(12_000L, 45_000L) }
     ): StreamSegResult {
         var last = StreamSegResult(ok = false, error = "未执行")
         var consecutiveFails = 0
         var totalAttempts = 0
         val maxTotalAttempts = 40
+        var needFreshConn = false
 
         while (totalAttempts < maxTotalAttempts) {
             currentCoroutineContext().ensureActive()
             totalAttempts++
-            last = downloadSegToFileOnce(seg, target, referer, cookie, keyCache, stripFakeTs, onChunkBytes)
+            last = downloadSegToFileOnce(
+                seg = seg,
+                target = target,
+                referer = referer,
+                cookie = cookie,
+                keyCache = keyCache,
+                stripFakeTs = stripFakeTs,
+                onChunkBytes = onChunkBytes,
+                forceNewConn = needFreshConn,
+                clientProvider = clientProvider
+            )
             if (last.ok) return last
             // 401/403/404/410 权限过期或服务端忽略 Range（返回 200）等致命错误，直接终止并回落
             if (last.fatal || last.code in listOf(401, 403, 404, 410)) break
 
             if (last.partialRangeContinue && last.bytesDelta > 0L) {
-                // CDN 分块限流返回部分 206：不计入失败，继续接力拉取剩余字节直到到达 Content-Range total
+                // CDN 分块限流返回部分 206：不计入失败，保留健康 keep-alive 连接继续接力拉取剩余字节
                 consecutiveFails = 0
+                needFreshConn = false
                 delay(100L)
                 continue
             }
 
-            // 断流时自动降档并发保稳
+            // 断流时自动降档并发保稳，仅在真实失败/超时/截断重试时强制新连接避免复用损坏套接字
             onThrottle()
+            needFreshConn = true
 
             // 关键：只要本轮 Range 接力有新字节进账，就重置连续失败计数（10MB 大分片分几段也能稳稳啃完）
             if (last.bytesDelta > 0L) {
@@ -1608,7 +1838,9 @@ object HlsDownloader {
         cookie: String?,
         keyCache: Map<String, SecretKeySpec>,
         stripFakeTs: Boolean,
-        onChunkBytes: (Long) -> Unit
+        onChunkBytes: (Long) -> Unit,
+        forceNewConn: Boolean = false,
+        clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(12_000L, 45_000L) }
     ): StreamSegResult {
         currentCoroutineContext().ensureActive()
         val tmp = File(target.parentFile, "${target.name}.tmp")
@@ -1637,7 +1869,10 @@ object HlsDownloader {
                 sentRangeStart = existingOffset
                 reqBuilder.header("Range", "bytes=$existingOffset-")
             }
-            NetClient.useCancellable(reqBuilder.build(), NetClient.withTimeouts(12_000L, 45_000L)) { resp ->
+            if (forceNewConn) {
+                reqBuilder.header("Connection", "close")
+            }
+            NetClient.useCancellable(reqBuilder.build(), clientProvider()) { resp ->
                 if (resp.code == 416 && existingOffset > 0L) {
                     // 本地 .tmp 已达到或超过服务器文件大小，直接清理重来一次
                     runCatching { tmp.delete() }
@@ -2048,6 +2283,7 @@ object HlsDownloader {
                     val buf = ByteArray(8192)
                     var total = 0
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val n = ins.read(buf)
                         if (n <= 0) break
                         total += n

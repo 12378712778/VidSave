@@ -605,4 +605,231 @@ class HlsDownloaderTest {
         assertFalse(HlsDownloader.isAllowedDerivedUrl(origin, "http://video.example.com/hls/seg0.ts"))
         assertFalse(HlsDownloader.isAllowedDerivedUrl(origin, "https://192.168.1.10/hls/seg0.ts"))
     }
+
+    // ---------------------------------------------------------------- SpeedRotationTracker & HTTP/1.1 重试断连（4.6.5）
+
+    @Test
+    fun speedRotationTracker_slidingWindowReportsRealtimeSpeedAndIgnoresWarmupBurst() {
+        var nowMs = 10_000L
+        val tracker = HlsDownloader.SpeedRotationTracker(clockMs = { nowMs })
+        tracker.reset()
+
+        var bytes = 0L
+        tracker.sample(bytes, activeWorkers = 4)
+
+        // 前 200ms 模拟突发 2MB 缓存倾泻（10 MB/s），处于 < 4s 预热期内不应污染 peakPerWorkerBps
+        nowMs += 200L
+        bytes += 2_000_000L
+        val burstSample = tracker.sample(bytes, activeWorkers = 4)
+        assertFalse("预热期突发不应触发轮换", burstSample.shouldRotate)
+
+        // 随后切回稳定 150 KB/s 持续 40 秒
+        val steadyBps = 150L * 1024L
+        var speedAt5s = -1L
+        nowMs += 800L
+        bytes += (steadyBps * 800L) / 1_000L
+        assertFalse(tracker.sample(bytes, activeWorkers = 4).shouldRotate)
+
+        for (sec in 2..40) {
+            nowMs += 1_000L
+            bytes += steadyBps
+            val sample = tracker.sample(bytes, activeWorkers = 4)
+            if (sec == 5) {
+                speedAt5s = sample.speedBps
+            }
+            assertFalse("稳定 150 KB/s 不应因早期 200ms 突发误触发轮换（sec=$sec）", sample.shouldRotate)
+        }
+
+        // 第 5 秒累计均值约 520 KB/s，滑动窗口实时网速应贴近 150 KB/s
+        assertTrue(
+            "滑动窗口应反映真实实时网速而非累计均值，实际 speedAt5s=$speedAt5s",
+            speedAt5s in 110_000L..200_000L
+        )
+    }
+
+    @Test
+    fun speedRotationTracker_perWorkerNormalizationPreventsFalseRotationOnTailDrop() {
+        var nowMs = 20_000L
+        val tracker = HlsDownloader.SpeedRotationTracker(clockMs = { nowMs })
+        tracker.reset()
+
+        var bytes = 0L
+        val perWorkerBps = 60L * 1024L
+        tracker.sample(bytes, activeWorkers = 10)
+
+        // 10 个并发协程各 60 KB/s（总计 600 KB/s）运行 18 秒建立稳定峰值
+        for (sec in 1..18) {
+            nowMs += 1_000L
+            bytes += 10L * perWorkerBps
+            val sample = tracker.sample(bytes, activeWorkers = 10)
+            assertFalse("稳定阶段不应触发轮换（sec=$sec）", sample.shouldRotate)
+        }
+
+        // 收尾阶段活跃协程从 10 降至 3，总速降至 180 KB/s（< 35% 总峰值且 < 250 KB/s），但单协程速度仍为 60 KB/s
+        for (sec in 19..42) {
+            nowMs += 1_000L
+            bytes += 3L * perWorkerBps
+            val sample = tracker.sample(bytes, activeWorkers = 3)
+            assertFalse("单协程速度未衰减时并发下降不应误触发轮换（sec=$sec）", sample.shouldRotate)
+        }
+    }
+
+    @Test
+    fun speedRotationTracker_sustainedDropTriggersOnceThenEnforcesExponentialBackoff() {
+        var nowMs = 30_000L
+        val tracker = HlsDownloader.SpeedRotationTracker(clockMs = { nowMs })
+        tracker.reset()
+
+        var bytes = 0L
+        val highTotalBps = 1_200L * 1024L // 6 workers * 200 KB/s
+        val lowTotalBps = 120L * 1024L    // 6 workers * 20 KB/s (10% of peak, < 250 KB/s)
+        tracker.sample(bytes, activeWorkers = 6)
+
+        // 16 秒高速预热建立峰值
+        for (sec in 1..16) {
+            nowMs += 1_000L
+            bytes += highTotalBps
+            val sample = tracker.sample(bytes, activeWorkers = 6)
+            assertFalse("预热期高速下载不应触发轮换（sec=$sec）", sample.shouldRotate)
+        }
+
+        // 持续掉速至 120 KB/s，连续采样 130 秒以观测首次轮换与 20s -> 40s 指数退避冷却
+        val dropStartMs = nowMs
+        val rotateTimes = mutableListOf<Long>()
+        for (sec in 1..130) {
+            nowMs += 1_000L
+            bytes += lowTotalBps
+            val sample = tracker.sample(bytes, activeWorkers = 6)
+            if (sample.shouldRotate) {
+                rotateTimes += nowMs
+            }
+        }
+
+        assertTrue("持续掉速应至少触发 3 次轮换以验证退避，实际次数=${rotateTimes.size}", rotateTimes.size >= 3)
+
+        val firstDelay = rotateTimes[0] - dropStartMs
+        assertTrue(
+            "首次轮换应在持续掉速 >= 12s 后触发，实际 firstDelay=${firstDelay}ms",
+            firstDelay >= 12_000L
+        )
+
+        val firstCooldown = rotateTimes[1] - rotateTimes[0]
+        val secondCooldown = rotateTimes[2] - rotateTimes[1]
+        assertTrue(
+            "首次轮换后冷却间隔应 >= 20s，实际 firstCooldown=${firstCooldown}ms",
+            firstCooldown >= 20_000L
+        )
+        assertTrue(
+            "第二次轮换后应指数退避至 >= 40s，实际 secondCooldown=${secondCooldown}ms",
+            secondCooldown >= 40_000L
+        )
+        assertTrue(
+            "二次冷却应严格大于一次冷却（20s -> 40s 退避），实际 $firstCooldown -> $secondCooldown",
+            secondCooldown > firstCooldown
+        )
+    }
+
+    @Test
+    fun speedRotationTracker_trueStallTriggersRotationOnlyWhenWorkersActive() {
+        // 1. activeWorkers == 0 时 0 B/s 不属于停滞
+        var idleNowMs = 40_000L
+        val idleTracker = HlsDownloader.SpeedRotationTracker(clockMs = { idleNowMs })
+        idleTracker.reset()
+        idleTracker.sample(0L, activeWorkers = 0)
+        for (sec in 1..25) {
+            idleNowMs += 1_000L
+            val sample = idleTracker.sample(0L, activeWorkers = 0)
+            assertFalse("无活跃协程时零速率不应触发停滞轮换（sec=$sec）", sample.shouldRotate)
+        }
+
+        // 2. activeWorkers > 0 且 0 B/s 持续 >= 15s 应触发轮换
+        var nowMs = 50_000L
+        val tracker = HlsDownloader.SpeedRotationTracker(clockMs = { nowMs })
+        tracker.reset()
+        var bytes = 0L
+        tracker.sample(bytes, activeWorkers = 4)
+
+        // 先正常推进 2 秒，随后完全卡死（bytes 不再增长）
+        for (sec in 1..2) {
+            nowMs += 1_000L
+            bytes += 100_000L
+            assertFalse(tracker.sample(bytes, activeWorkers = 4).shouldRotate)
+        }
+
+        val stallStartMs = nowMs
+        var firstStallRotateMs: Long? = null
+        // 15s 预热（MIN_DETECT_ELAPSED_MS）之后才开始累计停滞时长，再叠加 15s 持续零速率，
+        // 因此从会话起点算需要约 30s 才会轮换；这里给到 35s 窗口以覆盖预热 + 停滞判定。
+        for (sec in 1..35) {
+            nowMs += 1_000L
+            val sample = tracker.sample(bytes, activeWorkers = 4)
+            if (sample.shouldRotate && firstStallRotateMs == null) {
+                firstStallRotateMs = nowMs
+            }
+        }
+
+        assertNotNull("活跃协程持续 0 B/s >= 15s 必须触发轮换", firstStallRotateMs)
+        val stallDuration = firstStallRotateMs!! - stallStartMs
+        assertTrue(
+            "停滞轮换应在 >= 15s 后触发，实际 stallDuration=${stallDuration}ms",
+            stallDuration >= 15_000L
+        )
+    }
+
+    @Test
+    fun download_retryAfter503SendsConnectionCloseHeaderOnSecondAttemptOnly() = runBlocking {
+        val segData = ByteArray(188 * 3) { 0x47 }.apply { this[1] = 0x55 }
+        val segAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val segConnectionHeaders = java.util.Collections.synchronizedList(ArrayList<String?>())
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/retry_conn.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXTINF:4.0,
+                        seg0.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/seg0.ts" -> {
+                        segConnectionHeaders += request.getHeader("Connection")
+                        if (segAttempts.incrementAndGet() == 1) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody(Buffer().write(segData))
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val logs = ArrayList<String>()
+        val file = HlsDownloader.download(
+            playlistUrl = server.url("/retry_conn.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "retry_conn_close",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> }
+        )
+
+        assertNotNull("503 后重试应成功下载：${logs.joinToString()}", file)
+        assertArrayEquals(segData, file!!.readBytes())
+        assertEquals("分片应请求 2 次（首试 503 + 重试 200）", 2, segConnectionHeaders.size)
+        assertFalse(
+            "首次请求不应携带 Connection: close，实际=${segConnectionHeaders[0]}",
+            segConnectionHeaders[0].equals("close", ignoreCase = true)
+        )
+        assertTrue(
+            "重试请求必须携带 Connection: close，实际=${segConnectionHeaders[1]}",
+            segConnectionHeaders[1].equals("close", ignoreCase = true)
+        )
+    }
 }

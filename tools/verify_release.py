@@ -32,8 +32,8 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.4"
-DEFAULT_VERSION_CODE = 96
+DEFAULT_VERSION_NAME = "4.6.5"
+DEFAULT_VERSION_CODE = 97
 ALLOWED_ABI = {"arm64-v8a"}
 EXPECTED_CERT_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
 
@@ -54,6 +54,7 @@ PROBES = [
     "磁盘空间不足，无法继续写入",     # 4.5.5：直链下载磁盘满止损（DirectDownloader）
     "私密索引解密失败",               # 4.5.5/4.5.6：私密空间索引防损防覆盖（VaultStore）
     "VidSave:DownloadWakeLock",      # 4.5.6：前台下载局部唤醒锁（DownloadService）
+    "速率持续衰减，已轮换 HTTP/1.1 连接池",  # 4.6.5：HLS 会话级 HTTP/1.1 连接池衰减轮换（HlsDownloader）
 ]
 
 # 当提供 R8 mapping.txt 时，额外核验核心业务类已编译进混淆后的 DEX

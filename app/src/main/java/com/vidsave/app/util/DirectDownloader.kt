@@ -475,7 +475,7 @@ object DirectDownloader {
         val aborted = AtomicBoolean(false)
         val nextChunk = AtomicInteger(0)
         val metaLock = Any()
-        val httpClient = NetClient.withTimeouts(20_000L, 30_000L)
+        val httpClient = NetClient.withHttp1Timeouts(20_000L, 30_000L)
         val ifRangeValue = selectIfRangeValidator(etag, lastModified)
         val hadValidResume = resumed != null
 
@@ -520,6 +520,9 @@ object DirectDownloader {
                                             .header("Range", "bytes=$pos-$end")
                                         if (ifRangeValue != null) {
                                             reqBuilder.header("If-Range", ifRangeValue)
+                                        }
+                                        if (consecutiveFails > 0) {
+                                            reqBuilder.header("Connection", "close")
                                         }
                                         val req = reqBuilder.build()
                                         NetClient.useCancellable(req, httpClient) { resp ->

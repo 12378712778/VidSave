@@ -116,7 +116,8 @@ class NetClientTest {
                     .setBody("delayed")
             )
             val callStarted = CountDownLatch(1)
-            val callCanceled = AtomicBoolean(false)
+            // 取消动作由 OkHttp 调度线程池异步派发，canceled 事件可能晚于 cancelAndJoin 返回，用闩锁等待而非立即读标志
+            val callCanceled = CountDownLatch(1)
             val caughtCancel = AtomicBoolean(false)
 
             val testClient = OkHttpClient.Builder()
@@ -126,7 +127,7 @@ class NetClientTest {
                     }
 
                     override fun canceled(call: Call) {
-                        callCanceled.set(true)
+                        callCanceled.countDown()
                     }
                 })
                 .build()
@@ -147,7 +148,7 @@ class NetClientTest {
             val elapsedMs = System.currentTimeMillis() - startMs
 
             assertTrue("协程取消时应抛出 CancellationException", caughtCancel.get())
-            assertTrue("协程取消时应立即取消底层 OkHttp Call", callCanceled.get())
+            assertTrue("协程取消时应立即取消底层 OkHttp Call", callCanceled.await(2, TimeUnit.SECONDS))
             assertTrue("取消耗时过长（${elapsedMs}ms），未立即中断", elapsedMs < 3_000L)
         } finally {
             runCatching { server.shutdown() }
@@ -621,5 +622,147 @@ class NetClientTest {
         assertFalse("fc00:4000::1 超出 fc00::/18 应拦截", NetClient.isPublicHttpUrl("https://[fc00:4000::1]/v.mp4"))
         assertFalse("fc01::1 属于普通 ULA 应拦截", NetClient.isPublicHttpUrl("https://[fc01::1]/v.mp4"))
         assertFalse("fd00::1 属于普通 ULA 应拦截", NetClient.isPublicHttpUrl("https://[fd00::1]/v.mp4"))
+    }
+
+    // ---------------------------------------------------------------- HTTP/1.1 独立连接池与超时客户端（4.6.5）
+
+    @Test
+    fun http1Client_enforcesHttp11_distinctPool_andRetainsRedirectInterceptor() {
+        val h1 = NetClient.http1Client
+        assertEquals(listOf(Protocol.HTTP_1_1), h1.protocols)
+        assertNotSame(
+            "http1Client 应使用独立连接池而非共享 client 连接池",
+            NetClient.client.connectionPool,
+            h1.connectionPool
+        )
+        assertFalse("http1Client 应禁用 OkHttp 自动重定向", h1.followRedirects)
+        assertFalse("http1Client 应禁用 OkHttp 自动 SSL 重定向", h1.followSslRedirects)
+        assertSame("http1Client 应复用全局 DNS 缓存", NetClient.client.dns, h1.dns)
+        assertTrue(
+            "http1Client 应保留 RedirectInterceptor",
+            h1.interceptors.any { it is NetClient.RedirectInterceptor }
+        )
+
+        // 验证 http1Client 跨域 302 自动剥离全部 5 个敏感请求头
+        val originServer = MockWebServer()
+        val targetServer = MockWebServer()
+        originServer.start()
+        targetServer.start()
+        try {
+            val targetUrl = targetServer.url("/seg0.ts").toString()
+            originServer.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .addHeader("Location", targetUrl)
+            )
+            targetServer.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("h1-ok")
+            )
+
+            val originUrl = originServer.url("/start").toString()
+            val req = NetClient.browserRequest(
+                url = originUrl,
+                referer = originUrl,
+                cookie = "sid=h1-secret"
+            )
+                .header("Authorization", "Bearer h1-token")
+                .header("Proxy-Authorization", "Basic aDE6c2VjcmV0")
+                .build()
+
+            h1.newCall(req).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("h1-ok", resp.body?.string())
+            }
+
+            val firstReq = originServer.takeRequest(3, TimeUnit.SECONDS)
+            val secondReq = targetServer.takeRequest(3, TimeUnit.SECONDS)
+            assertTrue("源站应收到首次请求", firstReq != null)
+            assertTrue("目标站应收到重定向请求", secondReq != null)
+            assertEquals("sid=h1-secret", firstReq!!.getHeader("Cookie"))
+            assertNull("http1Client 跨域重定向应剥离 Cookie", secondReq!!.getHeader("Cookie"))
+            assertNull("http1Client 跨域重定向应剥离 Authorization", secondReq.getHeader("Authorization"))
+            assertNull("http1Client 跨域重定向应剥离 Proxy-Authorization", secondReq.getHeader("Proxy-Authorization"))
+            assertNull("http1Client 跨域重定向应剥离 Origin", secondReq.getHeader("Origin"))
+            assertNull("http1Client 跨域重定向应剥离 Referer", secondReq.getHeader("Referer"))
+        } finally {
+            runCatching { originServer.shutdown() }
+            runCatching { targetServer.shutdown() }
+        }
+
+        // 验证 http1Client 保留的 RedirectInterceptor 拒绝 HTTPS -> HTTP 降级重定向
+        val textPlain = "text/plain".toMediaType()
+        val downgradeSeen = mutableListOf<String>()
+        val downgradeProbeClient = h1.newBuilder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                downgradeSeen += req.url.toString()
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "http://secure.example.test/downgrade")
+                    .body("".toResponseBody(textPlain))
+                    .build()
+            })
+            .build()
+
+        val downgradeResult = runCatching {
+            downgradeProbeClient.newCall(NetClient.browserRequest("https://secure.example.test/start").build())
+                .execute()
+                .use { it.code }
+        }
+        assertFalse(
+            "http1Client 绝不能请求 HTTPS -> HTTP 降级目标，实际: $downgradeSeen",
+            downgradeSeen.any { it.startsWith("http://") }
+        )
+        assertTrue(
+            "http1Client 遇 HTTPS -> HTTP 降级应抛 IOException，实际: $downgradeResult",
+            downgradeResult.exceptionOrNull() is IOException
+        )
+    }
+
+    @Test
+    fun withHttp1Timeouts_cachesEqualTimeoutsAndEnforcesHttp11() {
+        val c1 = NetClient.withHttp1Timeouts(12_000L, 45_000L)
+        val c2 = NetClient.withHttp1Timeouts(12_000L, 45_000L)
+        val c3 = NetClient.withHttp1Timeouts(10_000L, 30_000L)
+
+        assertSame("相同超时参数应返回同一缓存实例", c1, c2)
+        assertNotSame("不同超时参数应返回不同实例", c1, c3)
+        assertEquals(listOf(Protocol.HTTP_1_1), c1.protocols)
+        assertEquals(listOf(Protocol.HTTP_1_1), c3.protocols)
+        assertEquals(12_000, c1.connectTimeoutMillis)
+        assertEquals(45_000, c1.readTimeoutMillis)
+        assertFalse(c1.followRedirects)
+        assertFalse(c1.followSslRedirects)
+        assertSame(NetClient.http1Client.connectionPool, c1.connectionPool)
+    }
+
+    @Test
+    fun withHttp1Pool_bindsIsolatedPoolWhilePreservingRedirectPolicyAndDns() {
+        val pool = NetClient.newHttp1Pool()
+        val otherPool = NetClient.newHttp1Pool(maxIdle = 16, keepAliveSec = 30L)
+        val isolated = NetClient.withHttp1Pool(pool, 12_000L, 45_000L)
+
+        assertEquals(listOf(Protocol.HTTP_1_1), isolated.protocols)
+        assertSame("应绑定至指定隔离连接池", pool, isolated.connectionPool)
+        assertNotSame("隔离连接池不应与默认 client 共享", NetClient.client.connectionPool, isolated.connectionPool)
+        assertNotSame("隔离连接池不应与默认 http1Client 共享", NetClient.http1Client.connectionPool, isolated.connectionPool)
+        assertNotSame("两次 newHttp1Pool 应返回独立连接池", pool, otherPool)
+        assertFalse("隔离池客户端应保留 followRedirects == false", isolated.followRedirects)
+        assertFalse("隔离池客户端应保留 followSslRedirects == false", isolated.followSslRedirects)
+        assertSame("隔离池客户端应复用全局 DNS 缓存", NetClient.client.dns, isolated.dns)
+        assertTrue(
+            "隔离池客户端应保留 RedirectInterceptor",
+            isolated.interceptors.any { it is NetClient.RedirectInterceptor }
+        )
+        assertEquals(12_000, isolated.connectTimeoutMillis)
+        assertEquals(45_000, isolated.readTimeoutMillis)
+
+        NetClient.evictPoolAsync(pool)
+        NetClient.evictPoolAsync(otherPool)
     }
 }
