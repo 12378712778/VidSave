@@ -1301,6 +1301,123 @@ class HlsDownloaderTest {
     }
 
     @Test
+    fun download_multiWorkerConcurrent403RecoversWithoutPrematureCircuitBreak() = runBlocking {
+        fun makeTs(tag: Byte): ByteArray = ByteArray(188 * 2) { idx ->
+            if (idx % 188 == 0) 0x47 else tag
+        }
+        val seg0 = makeTs(0x10)
+        val seg1 = makeTs(0x20)
+        val seg2 = makeTs(0x30)
+        val seg3 = makeTs(0x40)
+        val seg4 = makeTs(0x50)
+        val seg5 = makeTs(0x60)
+
+        data class SegReq(val path: String, val referer: String?, val origin: String?)
+        val segRequests = java.util.Collections.synchronizedList(ArrayList<SegReq>())
+        val s0Hits = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: ""
+                return when (path) {
+                    "/hls/multi403/index.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXTINF:4.0,
+                        s0.ts
+                        #EXTINF:4.0,
+                        s1.ts
+                        #EXTINF:4.0,
+                        s2.ts
+                        #EXTINF:4.0,
+                        s3.ts
+                        #EXTINF:4.0,
+                        s4.ts
+                        #EXTINF:4.0,
+                        s5.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/hls/multi403/s0.ts" -> {
+                        s0Hits.incrementAndGet()
+                        MockResponse().setBody(Buffer().write(seg0))
+                    }
+                    "/hls/multi403/s1.ts",
+                    "/hls/multi403/s2.ts",
+                    "/hls/multi403/s3.ts",
+                    "/hls/multi403/s4.ts",
+                    "/hls/multi403/s5.ts" -> {
+                        val ref = request.getHeader("Referer")
+                        val origin = request.getHeader("Origin")
+                        segRequests += SegReq(path = path, referer = ref, origin = origin)
+                        if (origin != null) {
+                            MockResponse().setResponseCode(403)
+                        } else {
+                            val body = when (path) {
+                                "/hls/multi403/s1.ts" -> seg1
+                                "/hls/multi403/s2.ts" -> seg2
+                                "/hls/multi403/s3.ts" -> seg3
+                                "/hls/multi403/s4.ts" -> seg4
+                                else -> seg5
+                            }
+                            MockResponse().setResponseCode(200).setBody(Buffer().write(body))
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val playlistUrl = server.url("/hls/multi403/index.m3u8").toString()
+        val firstSegUrl = server.url("/hls/multi403/s0.ts").toString()
+        val lastSegUrl = server.url("/hls/multi403/s5.ts").toString()
+        val baseName = "multi_worker_403_video"
+        val sourceKey = "stage2_multi_worker_403_key"
+
+        // 预置 000000.seg（触发 reusedCount > 0 起手 2 路并发）与兼容 manifest.meta
+        val cacheDir = HlsDownloader.cacheDirFor(outDir, baseName, sourceKey).apply { mkdirs() }
+        File(cacheDir, "manifest.meta").writeText(
+            "count=6\nfirst=$firstSegUrl\nlast=$lastSegUrl",
+            Charsets.UTF_8
+        )
+        File(cacheDir, "000000.seg").writeBytes(seg0)
+
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        var reportedFail: HlsDownloader.FailInfo? = null
+        val outFile = HlsDownloader.download(
+            playlistUrl = playlistUrl,
+            referer = "https://cdn.example.com/watch/multi-403?from=test",
+            cookie = null,
+            outDir = outDir,
+            baseName = baseName,
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> },
+            sourceKey = sourceKey,
+            onFailInfo = { reportedFail = it }
+        )
+
+        assertNotNull("多 worker 并发撞 403 不应提前熔断，应走到去 Origin 阶梯恢复：${logs.joinToString()}", outFile)
+        assertTrue("输出文件应存在", outFile!!.isFile)
+        assertArrayEquals(seg0 + seg1 + seg2 + seg3 + seg4 + seg5, outFile.readBytes())
+        assertNull("成功恢复不应上报失败信息", reportedFail)
+        assertEquals("预置的 s0 不应重复下载", 0, s0Hits.get())
+        assertTrue(
+            "日志应提示复用 1/6 个分片并起 2 路并发：${logs.joinToString()}",
+            logs.any { it.contains("已复用 1/6 个分片") && it.contains("起 2 路") }
+        )
+        assertTrue("应先触发携带 Origin 头的 403 探测", segRequests.any { it.origin != null })
+        assertTrue(
+            "探测阶梯应经过裁切 Referer + 保留 Origin 阶段",
+            segRequests.any { it.referer == "https://cdn.example.com/" && it.origin != null }
+        )
+        assertTrue(
+            "走到去 Origin 阶梯后应成功拉取全部 5 个剩余分片",
+            segRequests.count { it.origin == null && it.referer == "https://cdn.example.com/" } >= 5
+        )
+    }
+
+    @Test
     fun readManifestMeta_andListCompletedSegIndices_parseAndFilterCorrectly() {
         val cacheDir = File(outDir, ".hls_cache_meta_test").apply { mkdirs() }
         File(cacheDir, "manifest.meta").writeText(

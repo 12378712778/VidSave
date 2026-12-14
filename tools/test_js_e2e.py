@@ -359,7 +359,9 @@ BRIDGE_JS = r"""
       if (!checkNonce('seg', nonce)) return;
       var diag = state.startInfo && state.startInfo.diag;
       var isSliding = !!(diag ? diag.endlist === false : (state.startInfo && state.startInfo.endlist === false));
-      if (state.expect !== null && seq !== state.expect) {
+      // 断点续传（resumeMode）下 Kotlin 侧走 cache 模式：已完成分片已落盘、只补拉缺片，
+      // seq 天然带洞（如 [2,3,5]），因此这里不做连续性断言，也不能推进 expect。
+      if (!state.resumeMode && state.expect !== null && seq !== state.expect) {
         if (isSliding && seq > state.expect) {
           state.logs.push('滑动窗口跳过丢失分片：期望 ' + state.expect + ' 实际 ' + seq);
         } else {
@@ -367,7 +369,7 @@ BRIDGE_JS = r"""
           throw new Error(state.errors);
         }
       }
-      state.expect = seq + 1;
+      if (!state.resumeMode) state.expect = seq + 1;
       var bytes = b64ToBytes(b64);
       state.segs.push({index: index, seq: seq, status: status, size: bytes.length});
       state.chunks.push(bytes);
@@ -753,8 +755,8 @@ def scenario_8(page, cdn, ts: bytes, scripts):
 
 
 def scenario_9(page, cdn, ts: bytes, scripts):
-    """共享 .hls_cache_* 断点续传：已下载 0/1/2 片（共 6 片），仅拉 seg3/4/5 且原始 seq/index 精确为 3,4,5。"""
-    print("\n[场景 9] 共享 .hls_cache_* 断点续传（跳过 0/1/2 片，仅拉 3/4/5 片）")
+    """共享 .hls_cache_* 断点续传：带真实 @-1:-1 后缀 + 中间跳号 existing=[0,1,4]，仅拉 seg2/3/5 且不触发 cacheReset。"""
+    print("\n[场景 9] 共享 .hls_cache_* 断点续传（@-1:-1 后缀剥离 + 中间跳号 [0,1,4]，仅拉 2/3/5 片）")
     page.goto(cdn.page_origin + "/page/9", wait_until="load")
     page.evaluate(BRIDGE_JS)
 
@@ -762,10 +764,10 @@ def scenario_9(page, cdn, ts: bytes, scripts):
     resume_cache = {
         "variant": playlist_url,
         "count": 6,
-        "firstSeg": f"{cdn.origin}/hls/s9/seg0.ts",
-        "lastSeg": f"{cdn.origin}/hls/s9/seg5.ts",
+        "firstSeg": f"{cdn.origin}/hls/s9/seg0.ts@-1:-1",
+        "lastSeg": f"{cdn.origin}/hls/s9/seg5.ts@-1:-1",
         "byteRange": "none",
-        "existing": [0, 1, 2],
+        "existing": [0, 1, 4],
         "hasInitMap": False,
     }
     page.evaluate(fill_pull(scripts["pull"], [playlist_url], resume_cache=resume_cache))
@@ -775,31 +777,91 @@ def scenario_9(page, cdn, ts: bytes, scripts):
     segs = page.evaluate("() => window.__vs.segs")
     cache_resets = page.evaluate("() => window.__vs.cacheResets")
     got = bytes_from_state(page)
-    expected_missing = b"".join(cdn.s9_segs[3:])
+    expected_missing = cdn.s9_segs[2] + cdn.s9_segs[3] + cdn.s9_segs[5]
 
     check(err is None, "场景9 断点续传无报错收口", str(err))
-    check(len(cache_resets) == 0, "场景9 强校验通过未触发 cacheReset", str(cache_resets))
+    check(len(cache_resets) == 0, "场景9 剥离 @-1:-1 后强校验通过未触发 cacheReset", str(cache_resets))
     check(
         cdn.count("/hls/s9/seg0.ts") == 0
         and cdn.count("/hls/s9/seg1.ts") == 0
-        and cdn.count("/hls/s9/seg2.ts") == 0,
-        "场景9 服务端未收到已缓存分片 seg0/seg1/seg2 的请求（命中计数严格为 0）",
+        and cdn.count("/hls/s9/seg4.ts") == 0,
+        "场景9 服务端未收到已缓存分片 seg0/seg1/seg4 的请求（命中计数严格为 0）",
         f"hits={[cdn.count(f'/hls/s9/seg{i}.ts') for i in range(6)]}",
     )
     check(
-        cdn.count("/hls/s9/seg3.ts") == 1
-        and cdn.count("/hls/s9/seg4.ts") == 1
+        cdn.count("/hls/s9/seg2.ts") == 1
+        and cdn.count("/hls/s9/seg3.ts") == 1
         and cdn.count("/hls/s9/seg5.ts") == 1,
-        "场景9 服务端仅收到缺失分片 seg3/seg4/seg5 各 1 次请求",
+        "场景9 服务端仅收到缺失分片 seg2/seg3/seg5 各 1 次请求",
         f"hits={[cdn.count(f'/hls/s9/seg{i}.ts') for i in range(6)]}",
     )
-    check([s["seq"] for s in segs] == [3, 4, 5],
-          "场景9 回传的 seq 精确为 [3, 4, 5]", str([s["seq"] for s in segs]))
-    check([s["index"] for s in segs] == [3, 4, 5],
-          "场景9 回传的原始 origIdx 精确为 [3, 4, 5]", str([s["index"] for s in segs]))
+    check([s["seq"] for s in segs] == [2, 3, 5],
+          "场景9 回传的 seq 精确为 [2, 3, 5]", str([s["seq"] for s in segs]))
+    check([s["index"] for s in segs] == [2, 3, 5],
+          "场景9 回传的原始 origIdx 精确为 [2, 3, 5]", str([s["index"] for s in segs]))
     check(got == expected_missing,
-          "场景9 缺失分片还原字节与母本 seg3..seg5 100% 一致",
+          "场景9 缺失分片还原字节与母本 seg2/3/5 100% 一致",
           f"got={len(got)} expect={len(expected_missing)}")
+
+
+def scenario_10(page, cdn, ts: bytes, scripts):
+    """多候选 m3u8 回退延迟 cacheReset：前一个候选失败不误清缓存；确认可拉流且首尾不匹配时才触发 1 次 vsCacheReset。"""
+    print("\n[场景 10] 多候选 m3u8 延迟 vsCacheReset（坏候选回退 + 确认可拉流后才清缓存）")
+    # 10a: 候选 1 首尾不匹配且 key 404，候选 2 匹配 RESUME -> 绝不触发 cacheReset
+    page.goto(cdn.page_origin + "/page/10a", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    resume_match = {
+        "variant": f"{cdn.origin}/hls/s10/good_match.m3u8",
+        "count": 6,
+        "firstSeg": f"{cdn.origin}/hls/s10/seg0.ts@-1:-1",
+        "lastSeg": f"{cdn.origin}/hls/s10/seg5.ts@-1:-1",
+        "byteRange": "none",
+        "existing": [0, 1, 4],
+        "hasInitMap": False,
+    }
+    page.evaluate(fill_pull(
+        scripts["pull"],
+        [f"{cdn.origin}/hls/s10/broken_mismatch.m3u8", f"{cdn.origin}/hls/s10/good_match.m3u8"],
+        resume_cache=resume_match,
+    ))
+    wait_settled(page, timeout=90_000)
+
+    err_a = page.evaluate("() => window.__vs.errors")
+    segs_a = page.evaluate("() => window.__vs.segs")
+    resets_a = page.evaluate("() => window.__vs.cacheResets")
+    check(err_a is None, "场景10a 坏候选回退到匹配候选无报错收口", str(err_a))
+    check(len(resets_a) == 0, "场景10a 坏候选未过早触发 cacheReset", str(resets_a))
+    check([s["index"] for s in segs_a] == [2, 3, 5],
+          "场景10a 回退后仅补拉 [2, 3, 5]", str([s["index"] for s in segs_a]))
+
+    # 10b: 候选 1 坏，候选 2 也可拉流但首尾不匹配 -> 确认可拉流后恰好触发 1 次 vsCacheReset 并全量拉取 0..5
+    page.goto(cdn.page_origin + "/page/10b", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    resume_mismatch = {
+        "variant": f"{cdn.origin}/hls/s10/good_match.m3u8",
+        "count": 6,
+        "firstSeg": f"{cdn.origin}/hls/s10/old0.ts@-1:-1",
+        "lastSeg": f"{cdn.origin}/hls/s10/old5.ts@-1:-1",
+        "byteRange": "none",
+        "existing": [0, 1, 4],
+        "hasInitMap": False,
+    }
+    page.evaluate(fill_pull(
+        scripts["pull"],
+        [f"{cdn.origin}/hls/s10/broken_mismatch.m3u8", f"{cdn.origin}/hls/s10/good_match.m3u8"],
+        resume_cache=resume_mismatch,
+    ))
+    wait_settled(page, timeout=90_000)
+
+    err_b = page.evaluate("() => window.__vs.errors")
+    segs_b = page.evaluate("() => window.__vs.segs")
+    resets_b = page.evaluate("() => window.__vs.cacheResets")
+    check(err_b is None, "场景10b 首尾不匹配回退全量拉取无报错收口", str(err_b))
+    check(len(resets_b) == 1 and "首尾分片地址不一致" in resets_b[0],
+          "场景10b 确认可拉流后恰好触发 1 次 cacheReset（原因为首尾分片地址不一致）",
+          str(resets_b))
+    check([s["index"] for s in segs_b] == [0, 1, 2, 3, 4, 5],
+          "场景10b 触发 cacheReset 后全量拉取 0..5", str([s["index"] for s in segs_b]))
 
 
 # --------------------------------------------------------------------------- 路由
@@ -1120,7 +1182,7 @@ class Cdn(BaseMock):
             send(handler, 404, "no such seg")
             return
 
-        # ---------- 场景 9：共享 .hls_cache_* 断点续传（6 片，模拟已缓存 0/1/2）
+        # ---------- 场景 9：共享 .hls_cache_* 断点续传（6 片，模拟已缓存 0/1/4 且带 @-1:-1）
         if path == "/hls/s9/index.m3u8":
             lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:0"]
             for i in range(len(self.s9_segs)):
@@ -1130,6 +1192,35 @@ class Cdn(BaseMock):
             self.serve_media(handler, path, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
             return
         if path.startswith("/hls/s9/seg") and path.endswith(".ts"):
+            m = re.search(r"seg(\d+)\.ts", path)
+            idx = int(m.group(1)) if m else -1
+            if 0 <= idx < len(self.s9_segs):
+                self.serve_media(handler, path, self.s9_segs[idx])
+            else:
+                send(handler, 404, "no such seg")
+            return
+
+        # ---------- 场景 10：多候选 m3u8 延迟 vsCacheReset
+        if path == "/hls/s10/broken_mismatch.m3u8":
+            body = (
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                '#EXT-X-KEY:METHOD=AES-128,URI="missing.key"\n'
+                "#EXTINF:3.0,\nbad0.ts\n#EXTINF:3.0,\nbad1.ts\n#EXT-X-ENDLIST\n"
+            )
+            self.serve_media(handler, path, body, "application/vnd.apple.mpegurl")
+            return
+        if path == "/hls/s10/missing.key":
+            send(handler, 404, "missing key", "text/plain", self.cors_headers(handler))
+            return
+        if path == "/hls/s10/good_match.m3u8":
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:0"]
+            for i in range(len(self.s9_segs)):
+                lines.append("#EXTINF:3.0,")
+                lines.append(f"seg{i}.ts")
+            lines.append("#EXT-X-ENDLIST")
+            self.serve_media(handler, path, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+            return
+        if path.startswith("/hls/s10/seg") and path.endswith(".ts"):
             m = re.search(r"seg(\d+)\.ts", path)
             idx = int(m.group(1)) if m else -1
             if 0 <= idx < len(self.s9_segs):
@@ -1308,6 +1399,10 @@ def main() -> int:
 
             page = ctx.new_page()
             scenario_9(page, cdn, ts, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_10(page, cdn, ts, scripts)
             page.close()
         finally:
             ctx.close()

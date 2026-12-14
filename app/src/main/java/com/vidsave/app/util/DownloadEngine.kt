@@ -961,7 +961,7 @@ class DownloadEngine(
         inPagePuller.set(false)
         inPagePullerCacheMode.set(false)
         val cacheRes = cacheResultRef.get()
-        if (cacheRes != null && !cacheRes.fallbackToSingleFile) {
+        if (cacheRes != null && !cacheRes.fallbackToSingleFile && pulled != null) {
             val finalized = HlsDownloader.finalizeCachedSegments(
                 context = context,
                 outDir = outDir,
@@ -1001,6 +1001,11 @@ class DownloadEngine(
         inPagePullerCacheMode: AtomicBoolean = AtomicBoolean(false),
         lastHlsFailInfo: AtomicReference<HlsDownloader.FailInfo?> = AtomicReference(null)
     ): File? {
+        val failInfo = lastHlsFailInfo.get()
+        if (failInfo?.kind == HlsDownloader.FailKind.SECURITY_BLOCKED) {
+            host.log("安全拦截已终止下载，跳过页内拉流兜底")
+            return null
+        }
         val rawTitle = found.title?.takeIf { it.isNotBlank() }
             ?: LinkParser.extractVideoCode(pageUrl)
             ?: urlIdOf(pageUrl)
@@ -1008,24 +1013,31 @@ class DownloadEngine(
         val effectiveBase = activeHlsBase.get()?.takeIf { it.isNotBlank() } ?: base
         val hasSaved = HlsDownloader.hasSavedProgress(outDir, effectiveBase, playlistUrl = found.url) ||
             (effectiveBase != base && HlsDownloader.hasSavedProgress(outDir, base, playlistUrl = found.url))
-        val failInfo = lastHlsFailInfo.get()
-        val resumeSpec = if (hasSaved) {
-            if (failInfo?.kind == HlsDownloader.FailKind.AUTH_FORBIDDEN) {
-                val fallbackDir = HlsDownloader.cacheDirFor(
-                    outDir,
-                    effectiveBase,
-                    HlsDownloader.normalizeCacheKey(found.url, effectiveBase)
-                )
-                buildPagePullerResumeSpec(failInfo.cacheDir ?: fallbackDir)
-            } else {
-                null
-            }
+        val authCacheDir = if (hasSaved && failInfo?.kind == HlsDownloader.FailKind.AUTH_FORBIDDEN) {
+            failInfo.cacheDir ?: HlsDownloader.cacheDirFor(
+                outDir,
+                effectiveBase,
+                HlsDownloader.normalizeCacheKey(found.url, effectiveBase)
+            )
         } else {
             null
         }
+        val resumeSpec = if (authCacheDir != null) buildPagePullerResumeSpec(authCacheDir) else null
         if (hasSaved && resumeSpec == null) {
-            host.log("已保留直连 HLS 断点分片，跳过页内拉流（避免从 0 重下），网络恢复后重试可续传")
-            return null
+            if (failInfo?.kind == HlsDownloader.FailKind.AUTH_FORBIDDEN) {
+                val cleared = authCacheDir?.let { HlsDownloader.clearCacheByDirName(outDir, it.name) } ?: false
+                if (!cleared) {
+                    HlsDownloader.clearCache(outDir, effectiveBase)
+                    if (effectiveBase != base) {
+                        HlsDownloader.clearCache(outDir, base)
+                        HlsDownloader.clearCache(outDir, base, HlsDownloader.normalizeCacheKey(found.url, base))
+                    }
+                }
+                host.log("直连 HLS 遭 ${failInfo.httpCode.takeIf { it > 0 } ?: 403} 拦截且无完整分片可续传，已清理残留临时缓存，转入页内单文件拉流…")
+            } else {
+                host.log("已保留直连 HLS 断点分片，跳过页内拉流（避免从 0 重下），网络恢复后重试可续传")
+                return null
+            }
         }
         activeHlsBase.set(base)
         if (resumeSpec != null) {

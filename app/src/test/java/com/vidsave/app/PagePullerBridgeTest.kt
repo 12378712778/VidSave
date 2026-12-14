@@ -96,7 +96,7 @@ class PagePullerBridgeTest {
 
         plains.forEachIndexed { i, plain ->
             val ct = encrypt(plain, explicitIv)
-            bridge.seg(i, b64(ct), i, 200, "")
+            bridge.seg(i, b64(ct), i.toLong(), 200, "")
         }
         bridge.done(plains.size, "")
 
@@ -131,7 +131,7 @@ class PagePullerBridgeTest {
         bridge.start(info.toString(), "")
 
         plains.forEachIndexed { i, plain ->
-            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200, "")
+            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i.toLong(), 200, "")
         }
         bridge.done(plains.size, "")
 
@@ -164,7 +164,7 @@ class PagePullerBridgeTest {
         bridge.start(info.toString(), "")
 
         plains.forEachIndexed { i, plain ->
-            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i, 200, "")
+            bridge.seg(i, b64(encrypt(plain, seqIv(i))), i.toLong(), 200, "")
         }
         bridge.done(plains.size, "")
 
@@ -208,7 +208,7 @@ class PagePullerBridgeTest {
             put("diag", diag(2, 8.0))
         }
         bridge.start(info.toString(), "")
-        plains.forEachIndexed { i, p -> bridge.seg(i, b64(p), i, 200, "") }
+        plains.forEachIndexed { i, p -> bridge.seg(i, b64(p), i.toLong(), 200, "") }
         bridge.done(2, "")
 
         assertTrue(bridge.error == null)
@@ -886,10 +886,10 @@ class PagePullerBridgeTest {
                 cacheDir = cacheDir,
                 variant = "https://cdn.example.com/hls/720p/index.m3u8",
                 count = 6,
-                firstSeg = "https://cdn.example.com/hls/720p/seg0.ts",
-                lastSeg = "https://cdn.example.com/hls/720p/seg5.ts",
+                firstSeg = "https://cdn.example.com/hls/720p/seg0.ts@-1:-1",
+                lastSeg = "https://cdn.example.com/hls/720p/seg5.ts@-1:-1",
                 byteRange = "none",
-                existingIndices = setOf(0, 1, 2),
+                existingIndices = setOf(0, 1, 4),
                 existingBytes = 3072L
             )
             val pullMethod = PagePuller::class.java.getDeclaredMethod(
@@ -911,8 +911,12 @@ class PagePullerBridgeTest {
             assertTrue("应包含 cacheReset 回退通道", js.contains("cacheReset"))
             assertTrue("应包含 existing 跳过逻辑", js.contains("existingSet") && js.contains("RESUME.existing"))
             assertTrue("应包含 qualityPref 与 RESOLUTION 解析选流逻辑", js.contains("QUALITY_PREF") && js.contains("RESOLUTION="))
-            assertTrue("应包含 variant 归一化函数", js.contains("normalizeVariantUrl"))
-            assertTrue("应注入 resumeCache 数据", js.contains("\"count\":6") && js.contains("[0,1,2]"))
+            assertTrue("应包含 stripMetaSegUrl 剥离 @-1:-1 后缀函数", js.contains("stripMetaSegUrl"))
+            assertTrue("应包含延迟 vsCacheReset 并清零 RESUME 逻辑", js.contains("if (RESUME && !useResume)") && js.contains("RESUME = null;"))
+            assertTrue("应包含 variant 归一化函数与 URL 规范化", js.contains("normalizeVariantUrl") && js.contains("new URL(s).href"))
+            assertTrue("应注入带 @-1:-1 后缀及跳号 existing=[0,1,4] 的 resumeCache 数据",
+                js.contains("\"count\":6") && js.contains("[0,1,4]") &&
+                    js.contains("seg0.ts@-1:-1") && js.contains("seg5.ts@-1:-1"))
             assertTrue("应注入 qualityPref=\"720\"", js.contains("var QUALITY_PREF = \"720\";"))
 
             // 严守 ES5 语法检查：禁止 const / let / => / 模板字符串反引号
@@ -921,6 +925,104 @@ class PagePullerBridgeTest {
             assertFalse("pullJs 严禁出现 ES6 箭头函数 =>", js.contains("=>"))
             assertFalse("pullJs 严禁出现 ES6 模板字符串反引号", js.contains("`"))
         } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bridge_supportsLargeLongSeqAboveIntMax() {
+        val out = tmpFile()
+        try {
+            val nonce = "long-seq-nonce"
+            val bridge = PagePuller.Bridge(out, {}, { _, _ -> }, expectedNonce = nonce)
+            val seq0 = 3_000_000_000L
+            val seq1 = 3_000_000_001L
+
+            fun seqIv64(seq: Long): ByteArray {
+                val iv = ByteArray(16)
+                for (b in 0..7) {
+                    iv[8 + b] = (seq ushr ((7 - b) * 8)).toByte()
+                }
+                return iv
+            }
+
+            val p0 = payload(131, 1024)
+            val p1 = payload(132, 1024)
+            val info = JSONObject().apply {
+                put("count", 2)
+                put(
+                    "key",
+                    JSONObject().apply {
+                        put("method", "AES-128")
+                        put("b64", b64(keyBytes))
+                    }
+                )
+                put("diag", diag(2, 8.0))
+            }
+            bridge.start(info.toString(), nonce)
+
+            val msg0 = JSONObject().apply {
+                put("op", "seg")
+                put("nonce", nonce)
+                put("index", 0)
+                put("b64", b64(encrypt(p0, seqIv64(seq0))))
+                put("seq", seq0)
+                put("status", 200)
+            }.toString()
+            assertEquals("seg", bridge.dispatchMessageOp(msg0))
+            bridge.seg(1, b64(encrypt(p1, seqIv64(seq1))), seq1, 200, nonce)
+            bridge.done(2, nonce)
+
+            assertNull("超过 Int.MAX_VALUE 的 Long seq 不应截断报错：${bridge.error}", bridge.error)
+            assertTrue("大序号 AES-128 解密结果应与明文完全一致", (p0 + p1).contentEquals(out.readBytes()))
+        } finally {
+            out.delete()
+        }
+    }
+
+    @Test
+    fun bridge_cacheModeSparseGapExistingIndicesOnlyWritesMissingSegs() {
+        val out = tmpFile()
+        val cacheDir = tmpDir()
+        try {
+            val s0 = payload(140, 512)
+            val s1 = payload(141, 512)
+            val s2 = payload(142, 512)
+            val s3 = payload(143, 512)
+            val s4 = payload(144, 512)
+            val s5 = payload(145, 512)
+            File(cacheDir, "000000.seg").writeBytes(s0)
+            File(cacheDir, "000001.seg").writeBytes(s1)
+            File(cacheDir, "000004.seg").writeBytes(s4)
+
+            val bridge = PagePuller.Bridge(
+                out = out,
+                onLog = {},
+                onProgress = { _, _ -> },
+                cacheDir = cacheDir,
+                existingIndices = setOf(0, 1, 4),
+                existingBytes = (s0.size + s1.size + s4.size).toLong()
+            )
+            bridge.start(JSONObject().apply {
+                put("count", 6)
+                put("resumeMode", true)
+                put("diag", diag(6, 24.0))
+            }.toString(), "")
+
+            bridge.seg(2, b64(s2), 2L, 200, "")
+            bridge.seg(3, b64(s3), 3L, 200, "")
+            bridge.seg(5, b64(s5), 5L, 200, "")
+            bridge.done(6, "")
+
+            assertNull("中间跳号补拉不应报错：${bridge.error}", bridge.error)
+            assertFalse("不应触发 cacheReset", bridge.cacheResetTriggered)
+            assertEquals("总完成片数应为 6", 6, bridge.doneCount)
+            assertEquals("本次新落盘片数应为 3", 3, bridge.segs)
+            assertTrue(s2.contentEquals(File(cacheDir, "000002.seg").readBytes()))
+            assertTrue(s3.contentEquals(File(cacheDir, "000003.seg").readBytes()))
+            assertTrue(s5.contentEquals(File(cacheDir, "000005.seg").readBytes()))
+        } finally {
+            out.delete()
             cacheDir.deleteRecursively()
         }
     }

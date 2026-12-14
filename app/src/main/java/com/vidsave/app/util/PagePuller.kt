@@ -331,7 +331,7 @@ object PagePuller {
         private var keyIv: ByteArray? = null
         private val seqIvBuf = ByteArray(16)
         private var keyMethod = "NONE"
-        private var nextSeq: Int? = null
+        private var nextSeq: Long? = null
         private var startedAtMs = 0L
         private var lastProgressAt = 0L
 
@@ -555,16 +555,15 @@ object PagePuller {
         }
 
         @JavascriptInterface
-        fun seg(index: Int, b64: String, seq: Int, status: Int, nonce: String) {
+        fun seg(index: Int, b64: String, seq: Long, status: Int, nonce: String) {
             if (!isNonceValid(nonce)) return
             segInternal(index, b64, seq, status)
         }
 
-        private fun segInternal(index: Int, b64: String, seq: Int, status: Int) {
+        private fun segInternal(index: Int, b64: String, seq: Long, status: Int) {
             synchronized(ioLock) {
                 if (finished) return
                 try {
-                    val seqLong = seq.toLong()
                     if (isCacheMode) {
                         val totalCount = count
                         if (index < 0 || (totalCount > 0 && index >= totalCount)) {
@@ -576,9 +575,9 @@ object PagePuller {
                         val decoded = if (k == null || keyMethod == "NONE") {
                             raw
                         } else {
-                            val ivBytes = keyIv ?: seqToIv(seqLong)
+                            val ivBytes = keyIv ?: seqToIv(seq)
                             val encrypted = HlsDownloader.stripOuterImageHeaderIfEncrypted(raw, k, ivBytes)
-                            decrypt(encrypted, seqLong)
+                            decrypt(encrypted, seq)
                         }
                         val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
                         if (!isFmp4 && looksLikeFmp4(plain)) {
@@ -630,16 +629,16 @@ object PagePuller {
                     val decoded = if (k == null || keyMethod == "NONE") {
                         raw
                     } else {
-                        val ivBytes = keyIv ?: seqToIv(seqLong)
+                        val ivBytes = keyIv ?: seqToIv(seq)
                         val encrypted = HlsDownloader.stripOuterImageHeaderIfEncrypted(raw, k, ivBytes)
-                        decrypt(encrypted, seqLong)
+                        decrypt(encrypted, seq)
                     }
                     val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
                     if (!isFmp4 && looksLikeFmp4(plain)) {
                         isFmp4 = true
                     }
                     write(plain)
-                    nextSeq = seq + 1
+                    nextSeq = seq + 1L
                     lastAt = SystemClock.elapsedRealtime()
 
                     segs++
@@ -883,7 +882,7 @@ object PagePuller {
                 "seg" -> seg(
                     index = obj.optInt("index", 0),
                     b64 = obj.optString("b64", ""),
-                    seq = obj.optInt("seq", 0),
+                    seq = obj.optLong("seq", 0L),
                     status = obj.optInt("status", 200),
                     nonce = nonce
                 )
@@ -1037,6 +1036,9 @@ object PagePuller {
                                         val targetCacheDir = resumeCache?.cacheDir
                                         if (targetCacheDir == null || (bridge.written <= 0L && bridge.segs <= 0)) {
                                             onLog("页面内取分片未产出有效缓存分片")
+                                            finish(null)
+                                        } else if (bridge.count > 0 && bridge.doneCount < bridge.count) {
+                                            onLog("页面内共享缓存分片未下全（${bridge.doneCount}/${bridge.count} 片）")
                                             finish(null)
                                         } else {
                                             val minSeg = if (bridge.segs > 0) bridge.minSegBytes else 0
@@ -1502,10 +1504,14 @@ object PagePuller {
     if (q >= 0) s = s.substring(0, q);
     return s;
   }
+  function stripMetaSegUrl(u){
+    return stripQueryAndFrag(String(u == null ? '' : u).trim().replace(/@-?\d+:-?\d+$/, ''));
+  }
   function normalizeVariantUrl(u){
     var s = String(u == null ? '' : u).trim();
     var pipe = s.indexOf('|');
     if (pipe >= 0) s = s.substring(0, pipe);
+    try { s = new URL(s).href; } catch (_) {}
     var h = s.indexOf('#');
     if (h >= 0) s = s.substring(0, h);
     var q = s.indexOf('?');
@@ -1974,8 +1980,8 @@ object PagePuller {
     if (RESUME) {
       var firstClean = p.segs.length ? stripQueryAndFrag(p.segs[0].uri) : '';
       var lastClean = p.segs.length ? stripQueryAndFrag(p.segs[p.segs.length - 1].uri) : '';
-      var expFirst = stripQueryAndFrag(RESUME.firstSeg);
-      var expLast = stripQueryAndFrag(RESUME.lastSeg);
+      var expFirst = stripMetaSegUrl(RESUME.firstSeg);
+      var expLast = stripMetaSegUrl(RESUME.lastSeg);
       if (!p.endlist) {
         resetReason = '播放列表缺少 #EXT-X-ENDLIST';
       } else if (p.segs.length !== RESUME.count) {
@@ -1988,9 +1994,6 @@ object PagePuller {
         resetReason = '包含多个不同的 #EXT-X-MAP';
       } else {
         useResume = true;
-      }
-      if (!useResume) {
-        vsCacheReset(resetReason);
       }
     }
 
@@ -2042,6 +2045,10 @@ object PagePuller {
         activeKeySig = keySigOf(firstSegKey);
       } else {
         activeKeySig = 'NONE||';
+      }
+      if (RESUME && !useResume) {
+        vsCacheReset(resetReason || '播放列表已变化');
+        RESUME = null;
       }
       began = true;
       vsStart(JSON.stringify(info));

@@ -49,7 +49,7 @@ import javax.crypto.spec.SecretKeySpec
  *   1. 分片级原子缓存（`000046.seg`），断网/暂停/重下同一链接均不重下已完成分片；
  *   2. 分片内 HTTP `Range: bytes=<offset>-` 接力续传，10MB 大分片下到 8MB 断流不丢弃，直接续下最后 2MB；
  * - 10 次阶梯长退避重试（覆盖 ~70 秒弱网恢复期）+ 限频异步驱逐空闲连接 + 持续掉速/卡死自动轮换会话级 HTTP/1.1 连接池（指数退避防抖动）+ 本轮有新字节进账即重置重试次数；
- * - 按分片体积自适应并发（3~16 路实时升降：>=2MB 大分片起 6 路、上限 10 路防挤爆弱网，小分片起 10 路、上限 16 路）+ 1 秒心跳字节级实时速度显示。
+ * - 按分片体积自适应并发（1~16 路实时升降：>=2MB 大分片起 6 路、上限 10 路防挤爆弱网，小分片起 10 路、上限 16 路）+ 1 秒心跳字节级实时速度显示。
  */
 object HlsDownloader {
 
@@ -222,8 +222,10 @@ object HlsDownloader {
     /**
      * 会话级 403/429 限流恢复协调器：
      * - 全局冷却屏障（rateLimitUntilMonoMs，严格基于 System.nanoTime()，兼容纯 JVM 单测）；
-     * - 连续 403 计数与 HTTP/2 共享连接池切换标志；
-     * - 降到 1 路串行或处于 403 恢复期时，通过 serialGate 串行化探测请求防止多 worker 惊群。
+     * - 会话级 403 探测阶梯（0=原头, 1=HTTP/2, 2=HTTP/2+裁Referer, 3=HTTP/2+裁Referer+去Origin），
+     *   任意分片成功时归零探测阶梯与熔断计数，同时保留已生效的降级策略供后续分片直接沿用；
+     * - 进入限流串行模式时通过 serialGate 串行化「冷却等待 -> 读取阶梯 -> 单次请求 -> 推进状态」，
+     *   杜绝多 worker 惊群连发或重复撞同一阶梯导致提前熔断。
      */
     private class SessionRateLimiter(
         private val dynamicLimit: AtomicInteger,
@@ -231,6 +233,7 @@ object HlsDownloader {
     ) {
         val rateLimitUntilMonoMs = AtomicLong(0L)
         val consecutiveForbidden = AtomicInteger(0)
+        val forbiddenProbeStage = AtomicInteger(0)
         val useHttp2Fallback = AtomicBoolean(false)
         val preferTrimmedReferer = AtomicBoolean(false)
         val preferDropOrigin = AtomicBoolean(false)
@@ -246,42 +249,65 @@ object HlsDownloader {
             }
         }
 
-        suspend fun <T> withSerialGateIfNeeded(block: suspend () -> T): T {
-            return if (dynamicLimit.get() <= MIN_ADAPTIVE_CONCURRENCY || consecutiveForbidden.get() > 0) {
-                serialGate.withLock { block() }
-            } else {
-                block()
-            }
+        fun needsSerialGate(): Boolean {
+            return dynamicLimit.get() <= MIN_ADAPTIVE_CONCURRENCY ||
+                consecutiveForbidden.get() > 0 ||
+                forbiddenProbeStage.get() > 0 ||
+                rateLimitUntilMonoMs.get() > monoMs()
         }
 
-        fun onSuccess() {
+        suspend fun <T> withSerialGate(block: suspend () -> T): T {
+            return serialGate.withLock { block() }
+        }
+
+        fun onSuccess(usedTrimmedReferer: Boolean = false, droppedOrigin: Boolean = false) {
+            if (usedTrimmedReferer) preferTrimmedReferer.set(true)
+            if (droppedOrigin) preferDropOrigin.set(true)
             consecutiveForbidden.set(0)
+            forbiddenProbeStage.set(0)
             cooldownStep.set(0)
+            rateLimitUntilMonoMs.set(0L)
         }
 
         fun onRateLimited429(): Long = advanceCooldown()
 
-        fun onForbidden(isRetryAttempt: Boolean): Long {
+        /**
+         * 仅在持有 serialGate 锁时调用（或经 [recordForbidden] 加锁后调用）：
+         * 统一推进并发降档、会话级探测阶梯与全局冷却屏障。
+         */
+        fun onForbiddenLocked(observedStage: Int, deletedRangeTmp: Boolean): Long {
             dropConcurrencyFor403()
+            consecutiveForbidden.incrementAndGet()
             val now = monoMs()
             val prevUntil = rateLimitUntilMonoMs.get()
             val isNewWave = now >= prevUntil
-            if (isRetryAttempt) {
-                val count = consecutiveForbidden.incrementAndGet()
-                if (count >= 1 && useHttp2Fallback.compareAndSet(false, true)) {
-                    onLog("连续遇 HTTP 403，切回 HTTP/2 共享连接池探测恢复…")
+            val curStage = forbiddenProbeStage.get()
+            var stageAdvanced = false
+            if (!deletedRangeTmp && curStage == observedStage) {
+                val nextStage = (curStage + 1).coerceAtMost(MAX_FORBIDDEN_RETRIES)
+                if (forbiddenProbeStage.compareAndSet(curStage, nextStage)) {
+                    stageAdvanced = true
+                    if (nextStage >= 1 && useHttp2Fallback.compareAndSet(false, true)) {
+                        onLog("连续遇 HTTP 403，切回 HTTP/2 共享连接池探测恢复…")
+                    }
                 }
             }
-            return if (isRetryAttempt || isNewWave) {
+            return if (stageAdvanced || deletedRangeTmp || isNewWave) {
                 advanceCooldown()
             } else {
                 (prevUntil - now).coerceAtLeast(0L)
             }
         }
 
-        fun isCircuitOpen(segForbiddenRetries: Int): Boolean {
+        suspend fun recordForbidden(observedStage: Int, deletedRangeTmp: Boolean): Long {
+            return serialGate.withLock {
+                onForbiddenLocked(observedStage = observedStage, deletedRangeTmp = deletedRangeTmp)
+            }
+        }
+
+        fun isCircuitOpen(): Boolean {
             return dynamicLimit.get() <= MIN_ADAPTIVE_CONCURRENCY &&
-                (segForbiddenRetries >= MAX_FORBIDDEN_RETRIES || consecutiveForbidden.get() >= MAX_FORBIDDEN_RETRIES)
+                forbiddenProbeStage.get() >= MAX_FORBIDDEN_RETRIES
         }
 
         private fun dropConcurrencyFor403() {
@@ -1124,7 +1150,7 @@ object HlsDownloader {
                     val pct = emitDone * 100f / total
                     onProgress(pct, -1L, "[download] HLS $emitDone/$total · ${FormatUtil.humanSize(emitBytes)} · $speed · ${emitConc}路")
                 }
-                if (shouldRotate) {
+                if (shouldRotate && !rateLimiter.useHttp2Fallback.get()) {
                     rotateSessionPool()
                 }
             }
@@ -1190,7 +1216,16 @@ object HlsDownloader {
                             (0 until workerCount).map { workerIdx ->
                                 async {
                                     if (workerIdx > 0) {
-                                        delay(workerIdx * WORKER_STAGGER_DELAY_MS)
+                                        var remainStaggerMs = workerIdx * WORKER_STAGGER_DELAY_MS
+                                        while (remainStaggerMs > 0L) {
+                                            currentCoroutineContext().ensureActive()
+                                            if (aborted.get() || cursor.get() >= pendingIndices.size) {
+                                                return@async !aborted.get()
+                                            }
+                                            val stepMs = minOf(remainStaggerMs, 50L)
+                                            delay(stepMs)
+                                            remainStaggerMs -= stepMs
+                                        }
                                     }
                                     while (!aborted.get()) {
                                         currentCoroutineContext().ensureActive()
@@ -1376,6 +1411,10 @@ object HlsDownloader {
                     ?.let { runCatching { it.readBytes() }.getOrNull() }
             } else {
                 null
+            }
+            if (hasInitMap && (resolvedInitBytes == null || resolvedInitBytes.isEmpty())) {
+                onLog("缺少 fMP4 初始化段（init.mp4），保留断点目录跳过封装")
+                return@withCacheDirLock null
             }
             finalizeCachedSegmentsLocked(
                 context = context,
@@ -2201,37 +2240,70 @@ object HlsDownloader {
         while (totalAttempts < maxTotalAttempts) {
             currentCoroutineContext().ensureActive()
             if (isAborted()) break
-            rateLimiter?.awaitCooldown(isAborted)
-            if (isAborted()) break
             totalAttempts++
 
-            val useTrimmedRef = (inForbiddenProbe && forbiddenRetries >= 2) ||
-                (rateLimiter?.preferTrimmedReferer?.get() == true)
-            val includeOrigin = !((inForbiddenProbe && forbiddenRetries >= 3) ||
-                (rateLimiter?.preferDropOrigin?.get() == true))
-            val effectiveReferer = if (useTrimmedRef) trimmedReferer else referer
+            var observedStage = 0
+            var useTrimmedRef = false
+            var includeOrigin = true
+            var handledInSerialGate = false
 
-            last = if (rateLimiter != null) {
-                rateLimiter.withSerialGateIfNeeded {
+            val useSerialGate = rateLimiter != null &&
+                (inForbiddenProbe || forbiddenRetries > 0 || rateLimiter.needsSerialGate())
+            if (useSerialGate && rateLimiter != null) {
+                handledInSerialGate = true
+                last = rateLimiter.withSerialGate {
+                    rateLimiter.awaitCooldown(isAborted)
                     if (isAborted()) {
                         StreamSegResult(ok = false, error = "已中止")
+                    } else if (rateLimiter.isCircuitOpen()) {
+                        StreamSegResult(ok = false, code = 403, error = "403 探测阶梯已耗尽")
                     } else {
-                        downloadSegToFileOnce(
-                        seg = seg,
-                        target = target,
-                        referer = effectiveReferer,
-                        cookie = cookie,
-                        keyCache = keyCache,
-                        stripFakeTs = stripFakeTs,
-                        onChunkBytes = onChunkBytes,
-                        forceNewConn = needFreshConn,
-                        includeOrigin = includeOrigin,
-                        clientProvider = clientProvider
-                    )
+                        observedStage = rateLimiter.forbiddenProbeStage.get()
+                        useTrimmedRef = (observedStage >= 2) || rateLimiter.preferTrimmedReferer.get()
+                        includeOrigin = !((observedStage >= 3) || rateLimiter.preferDropOrigin.get())
+                        val effectiveReferer = if (useTrimmedRef) trimmedReferer else referer
+                        val res = downloadSegToFileOnce(
+                            seg = seg,
+                            target = target,
+                            referer = effectiveReferer,
+                            cookie = cookie,
+                            keyCache = keyCache,
+                            stripFakeTs = stripFakeTs,
+                            onChunkBytes = onChunkBytes,
+                            forceNewConn = needFreshConn,
+                            includeOrigin = includeOrigin,
+                            clientProvider = clientProvider
+                        )
+                        when {
+                            res.ok -> {
+                                rateLimiter.onSuccess(
+                                    usedTrimmedReferer = useTrimmedRef,
+                                    droppedOrigin = !includeOrigin
+                                )
+                            }
+                            res.code == 403 -> {
+                                val tmpFile = File(target.parentFile, "${target.name}.tmp")
+                                val deletedTmp = tmpFile.isFile && runCatching { tmpFile.delete() }.getOrDefault(false)
+                                rateLimiter.onForbiddenLocked(
+                                    observedStage = observedStage,
+                                    deletedRangeTmp = deletedTmp
+                                )
+                            }
+                            res.code == 429 -> {
+                                rateLimiter.onRateLimited429()
+                            }
+                        }
+                        res
                     }
                 }
             } else {
-                downloadSegToFileOnce(
+                rateLimiter?.awaitCooldown(isAborted)
+                if (isAborted()) break
+                observedStage = rateLimiter?.forbiddenProbeStage?.get() ?: 0
+                useTrimmedRef = (observedStage >= 2) || (rateLimiter?.preferTrimmedReferer?.get() == true)
+                includeOrigin = !((observedStage >= 3) || (rateLimiter?.preferDropOrigin?.get() == true))
+                val effectiveReferer = if (useTrimmedRef) trimmedReferer else referer
+                last = downloadSegToFileOnce(
                     seg = seg,
                     target = target,
                     referer = effectiveReferer,
@@ -2245,41 +2317,45 @@ object HlsDownloader {
                 )
             }
             if (last.ok) {
-                if (useTrimmedRef) rateLimiter?.preferTrimmedReferer?.set(true)
-                if (!includeOrigin) rateLimiter?.preferDropOrigin?.set(true)
+                if (!handledInSerialGate) {
+                    rateLimiter?.onSuccess(
+                        usedTrimmedReferer = useTrimmedRef,
+                        droppedOrigin = !includeOrigin
+                    )
+                }
                 return last
             }
+            if (isAborted()) break
             // 401/404/410 权限失效/资源不存在或不可恢复 fatal 直接终止；403 交由会话级限流恢复机阶梯探测
             if (last.fatal || last.code in listOf(401, 404, 410)) break
 
             if (last.code == 403) {
-                val tmpFile = File(target.parentFile, "${target.name}.tmp")
-                if (tmpFile.isFile) {
-                    runCatching { tmpFile.delete() }
+                if (!handledInSerialGate) {
+                    val tmpFile = File(target.parentFile, "${target.name}.tmp")
+                    val deletedTmp = tmpFile.isFile && runCatching { tmpFile.delete() }.getOrDefault(false)
+                    rateLimiter?.recordForbidden(
+                        observedStage = observedStage,
+                        deletedRangeTmp = deletedTmp
+                    )
                 }
-                if (inForbiddenProbe) {
-                    forbiddenRetries++
-                } else {
-                    inForbiddenProbe = true
-                }
-                rateLimiter?.onForbidden(isRetryAttempt = forbiddenRetries > 0)
-                if (rateLimiter == null || rateLimiter.isCircuitOpen(forbiddenRetries)) {
+                inForbiddenProbe = true
+                forbiddenRetries++
+                if (rateLimiter == null || rateLimiter.isCircuitOpen()) {
                     break
                 }
                 needFreshConn = true
-                rateLimiter.awaitCooldown(isAborted)
                 continue
             }
 
             if (last.code == 429) {
                 onThrottle()
-                rateLimiter?.onRateLimited429()
+                if (!handledInSerialGate) {
+                    rateLimiter?.onRateLimited429()
+                }
                 needFreshConn = true
                 if (consecutiveFails >= RETRY_DELAYS_MS.size) break
                 consecutiveFails++
-                if (rateLimiter != null) {
-                    rateLimiter.awaitCooldown(isAborted)
-                } else {
+                if (rateLimiter == null) {
                     delay(RETRY_DELAYS_MS[minOf(consecutiveFails - 1, RETRY_DELAYS_MS.lastIndex)])
                 }
                 continue

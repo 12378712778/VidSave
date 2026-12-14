@@ -32,8 +32,8 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.8"
-DEFAULT_VERSION_CODE = 100
+DEFAULT_VERSION_NAME = "4.6.9"
+DEFAULT_VERSION_CODE = 101
 ALLOWED_ABI = {"arm64-v8a"}
 REQUIRED_NATIVE_LIBS = [
     "lib/arm64-v8a/libc++_shared.so",
