@@ -47,8 +47,8 @@ class DownloadQueuePersistenceTest {
 
             // 1. PAUSED 私密 HLS 任务（同时携带 vaultId 与 hlsCacheDirName）
             val tPaused = queue.enqueue(
-                url = "https://media.example.org/cn/v/paused-hls",
-                referer = "https://media.example.org/",
+                url = "https://media.example.net/v/paused-hls",
+                referer = "https://media.example.net/",
                 useCookies = false,
                 hint = "暂停的私密 HLS"
             )
@@ -59,7 +59,7 @@ class DownloadQueuePersistenceTest {
 
             // 2. FAILED 带断点任务（vaultId + hlsCacheDirName）
             val tFailedBreakpoint = queue.enqueue(
-                url = "https://video.example.com/v/failed-bp",
+                url = "https://cdn.example.org/v/failed-bp",
                 hint = "失败带断点任务"
             )
             assertEquals(tFailedBreakpoint.id, queue.takeNext()?.id)
@@ -94,13 +94,13 @@ class DownloadQueuePersistenceTest {
 
             val byUrl = restarted.snapshot().associateBy { it.task.url }
 
-            val restoredPaused = byUrl["https://media.example.org/cn/v/paused-hls"]
+            val restoredPaused = byUrl["https://media.example.net/v/paused-hls"]
             assertNotNull(restoredPaused)
             assertEquals(DownloadQueue.State.PAUSED, restoredPaused!!.state)
             assertEquals("vault_paused_01", restoredPaused.task.vaultId)
             assertEquals(".hls_cache_1122334455667788", restoredPaused.task.hlsCacheDirName)
 
-            val restoredFailedBp = byUrl["https://video.example.com/v/failed-bp"]
+            val restoredFailedBp = byUrl["https://cdn.example.org/v/failed-bp"]
             assertNotNull(restoredFailedBp)
             assertEquals(DownloadQueue.State.FAILED, restoredFailedBp!!.state)
             assertEquals("vault_failed_02", restoredFailedBp.task.vaultId)
@@ -259,7 +259,7 @@ class DownloadQueuePersistenceTest {
         val vaultCacheDir = File(vaultDir, vaultCacheName)
         val vaultPartFile = File(vaultDir, "$vaultId.sample.mp4.part")
 
-        val publicUrl = "https://media.example.org/cn/v/public-restart-cleanup"
+        val publicUrl = "https://media.example.net/v/public-restart-cleanup"
         val publicWorkRoot = File(context.getExternalFilesDir(null) ?: context.filesDir, "work")
         val publicWorkDir = File(publicWorkRoot, DownloadEngine.stableWorkDirName(publicUrl))
         val publicCacheName = ".hls_cache_cafebabe44556677"
@@ -278,7 +278,7 @@ class DownloadQueuePersistenceTest {
             val firstSession = DownloadQueue(maxConcurrent = 2)
             firstSession.attachPersistence(storeFile)
 
-            val tVault = firstSession.enqueue(url = "https://media.example.org/cn/v/vault-restart-cleanup")
+            val tVault = firstSession.enqueue(url = "https://media.example.net/v/vault-restart-cleanup")
             firstSession.takeNext()
             firstSession.setVaultId(tVault.id, vaultId)
             firstSession.setHlsCacheDirName(tVault.id, vaultCacheName)
@@ -297,7 +297,7 @@ class DownloadQueuePersistenceTest {
             assertEquals(2, restarted.restorePersisted())
 
             val restoredByUrl = restarted.snapshot().associateBy { it.task.url }
-            val restoredVaultTask = restoredByUrl["https://media.example.org/cn/v/vault-restart-cleanup"]!!.task
+            val restoredVaultTask = restoredByUrl["https://media.example.net/v/vault-restart-cleanup"]!!.task
             val restoredPublicTask = restoredByUrl[publicUrl]!!.task
 
             assertEquals(vaultCacheName, restoredVaultTask.hlsCacheDirName)
@@ -322,7 +322,7 @@ class DownloadQueuePersistenceTest {
     @Test
     fun updatePausedDetail_updatesPausedEntryDetailAndResetsProgress() {
         val queue = DownloadQueue(maxConcurrent = 1)
-        val t = queue.enqueue(url = "https://media.example.org/cn/v/pagepuller-pause", hint = "页内兜底")
+        val t = queue.enqueue(url = "https://media.example.net/v/pagepuller-pause", hint = "页内兜底")
         assertEquals(t.id, queue.takeNext()?.id)
         queue.markProgress(t.id, 42f, "拉取中")
         assertTrue(queue.pause(t.id))

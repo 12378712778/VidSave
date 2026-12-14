@@ -182,8 +182,8 @@ object WebViewExtractor {
     /**
      * 用页面自己的身份（Cookie / Origin / Sec-Fetch-*）直接要播放列表。
      *
-     * video.example.com 的 CDN 对 HttpURLConnection 回 `401 not authorized`，但
-     * `access-control-allow-origin: https://video.example.com` 说明它接受来自页面的跨域请求。
+     * 部分 SPA 站点的 CDN 对 HttpURLConnection 回 `401 not authorized`，但
+     * `access-control-allow-origin: <页面源>` 说明它接受来自页面的跨域请求。
      * 从页面里 fetch 会带上浏览器自动附加的鉴权信息，有可能直接通过。
      * 判据只看响应体是不是 #EXTM3U，不看状态码文案。
      */
@@ -315,13 +315,12 @@ object WebViewExtractor {
     )
 
     private fun isGenericSiteName(title: String): Boolean {
+        if (DownloadEngine.isInvalidPageTitle(title)) return true
         val t = title.trim().lowercase()
         if (t.isEmpty() || t in GENERIC_SITE_TITLES) return true
         return t.contains("just a moment") ||
             t.contains("cloudflare") ||
-            t.contains("attention required") ||
-            t.startsWith("示例视频站 -") ||
-            t.startsWith("video.example.com")
+            t.contains("attention required")
     }
 
     private fun isAdNavUrlLower(l: String): Boolean =
@@ -340,7 +339,7 @@ object WebViewExtractor {
         val p = l.substringBefore('?').substringBefore('#')
         if (NON_MEDIA_CONFIG_EXT.any { p.endsWith(it) }) return 0
         if (hlsOnly) {
-            // rou 一系正片永远是 HLS 流；网页里的 .mp4 全是贴片/横幅广告，直接忽略
+            // 纯 HLS 模式下只保留流媒体清单，忽略网页中的 .mp4 贴片/横幅广告
             val hasSig = l.contains("auth=") || l.contains("exp=") || l.contains("token=") || l.contains("sign=")
             val isHlsIndex = p.contains("/hls/") && (
                 p.contains("index") || p.contains("master") || p.contains("playlist")
@@ -607,7 +606,7 @@ object WebViewExtractor {
                     url = u!!,
                     referer = effectiveReferer,
                     cookie = effectiveCookie,
-                    title = pageTitle?.takeUnless { isGenericSiteName(it) }
+                    title = pageTitle?.takeUnless { isGenericSiteName(it) || DownloadEngine.isInvalidPageTitle(it) }
                 ),
                 "webview 嗅到 [$s]，共拦截 $reqCount 个请求",
                 reqs
@@ -674,7 +673,7 @@ object WebViewExtractor {
                                     else -> return@runCatching
                                 }
                                 val t = o.optString("t", "").trim()
-                                if (t.isNotBlank()) {
+                                if (t.isNotBlank() && !DownloadEngine.isInvalidPageTitle(t)) {
                                     val cur = pageTitle
                                     val replaceGeneric = cur != null && !isGenericSiteName(t) && (
                                         isGenericSiteName(cur) ||

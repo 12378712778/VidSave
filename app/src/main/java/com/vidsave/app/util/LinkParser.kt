@@ -94,7 +94,6 @@ object LinkParser {
         "video", "watch", "clip", "mp4", "m3u8", "reel"
     )
     private val GLOBAL_TRACKING_PARAM_KEYS = hashSetOf("spm", "fbclid", "igshid", "si", "feature")
-    private val WEB_HLS_SITE_RE = Regex("""^(?:[a-z0-9-]+\.)?example-media\.[a-z]{2,10}$""", RegexOption.IGNORE_CASE)
     private val VIDEO_CODE_RE = Regex("""(?<![a-z0-9])([a-z][a-z0-9]{1,7}(?:-[a-z]{2,6})?-\d{3,8})(?![a-z0-9])""", RegexOption.IGNORE_CASE)
 
     /** 从一段文本（比如分享出来的整段话）里抠出第一个链接 */
@@ -206,9 +205,6 @@ object LinkParser {
             return VideoConfidence.HIGH
         }
         if ((rawHost in SHORT_VIDEO_HOSTS || baseHost in SHORT_VIDEO_HOSTS) && path.length > 1) {
-            return VideoConfidence.HIGH
-        }
-        if (WEB_HLS_SITE_RE.matches(rawHost) && path.length > 1) {
             return VideoConfidence.HIGH
         }
 
@@ -506,13 +502,7 @@ object LinkParser {
         }
     }
 
-    /** 纯网页 HLS 站点（如 example-media.* 含镜像域名）：跳过无效 yt-dlp，直接走 HLS 嗅探通道 */
-    fun isWebHlsSite(url: String): Boolean {
-        val host = parseUri(normalize(url))?.host?.lowercase(Locale.ROOT) ?: return false
-        return WEB_HLS_SITE_RE.matches(host)
-    }
-
-    /** 从链接路径或标题中提取干净番号/编号（如 fc2-ppv-4413473），用作兜底文件名 */
+    /** 从链接路径或标题中提取通用媒体编号（如 clip-2026-001），用作兜底文件名 */
     fun extractVideoCode(text: String?): String? {
         if (text.isNullOrBlank()) return null
         return VIDEO_CODE_RE.find(text)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)

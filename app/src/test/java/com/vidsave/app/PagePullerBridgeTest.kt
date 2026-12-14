@@ -453,13 +453,13 @@ class PagePullerBridgeTest {
 
     @Test
     fun pagePuller_isSameTargetSiteRejectsAdRedirectsAndDowngrade() {
-        assertTrue(PagePuller.isSameTargetSite("https://video.example.com/v/abc", "https://video.example.com/v/abc"))
-        assertTrue(PagePuller.isSameTargetSite("https://www.video.example.com/v/abc", "https://video.example.com/v/abc"))
-        assertTrue(PagePuller.isSameTargetSite("https://m.video.example.com/v/abc", "https://video.example.com/v/abc"))
-        assertFalse(PagePuller.isSameTargetSite("https://ad.adnet-a.com/pop", "https://video.example.com/v/abc"))
-        assertFalse(PagePuller.isSameTargetSite("http://video.example.com/v/abc", "https://video.example.com/v/abc"))
-        assertFalse(PagePuller.isSameTargetSite("about:blank", "https://video.example.com/v/abc"))
-        assertFalse(PagePuller.isSameTargetSite(null, "https://video.example.com/v/abc"))
+        assertTrue(PagePuller.isSameTargetSite("https://example.com/v/abc", "https://example.com/v/abc"))
+        assertTrue(PagePuller.isSameTargetSite("https://www.example.com/v/abc", "https://example.com/v/abc"))
+        assertTrue(PagePuller.isSameTargetSite("https://m.example.com/v/abc", "https://example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite("https://ad.adnet-a.com/pop", "https://example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite("http://example.com/v/abc", "https://example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite("about:blank", "https://example.com/v/abc"))
+        assertFalse(PagePuller.isSameTargetSite(null, "https://example.com/v/abc"))
     }
 
     @Test
@@ -592,30 +592,24 @@ class PagePullerBridgeTest {
     }
 
     @Test
-    fun pagePuller_isAllowedMirrorRedirect_allowsSameSiteAndWhitelistedFamiliesOnly() {
+    fun pagePuller_isAllowedMirrorRedirect_allowsSameSiteOnly() {
         // 同主域及子域放行
-        assertTrue(PagePuller.isAllowedMirrorRedirect("video.example.com", "video.example.com"))
-        assertTrue(PagePuller.isAllowedMirrorRedirect("m.video.example.com", "www.video.example.com"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("example.com", "example.com"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("cdn.example.com", "www.example.com"))
+        assertTrue(PagePuller.isAllowedMirrorRedirect("m.media.example.net", "www.media.example.net"))
         assertTrue(PagePuller.isAllowedMirrorRedirect("www.example.com", "example.com"))
 
-        // 白名单镜像族放行（example-media.* 与 video.example.com / video.example.net / video.example.org）
-        assertTrue(PagePuller.isAllowedMirrorRedirect("media.example.com", "media.example.net"))
-        assertTrue(PagePuller.isAllowedMirrorRedirect("www.media.example.org", "m.media.example.net"))
-        assertTrue(PagePuller.isAllowedMirrorRedirect("media.example.tv", "media.example.me"))
-        assertTrue(PagePuller.isAllowedMirrorRedirect("video.example.net", "video.example.com"))
-        assertTrue(PagePuller.isAllowedMirrorRedirect("m.video.example.org", "www.video.example.net"))
+        // 无关第三方域名与跨主域重定向必须拒绝
+        assertFalse(PagePuller.isAllowedMirrorRedirect("evil.other.org", "example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("ad.adnet-a.com", "example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("media.example.net", "example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect(null, "example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("example.com", ""))
 
-        // 无关第三方域名与跨家族重定向必须拒绝
-        assertFalse(PagePuller.isAllowedMirrorRedirect("ad.adnet-a.com", "video.example.com"))
-        assertFalse(PagePuller.isAllowedMirrorRedirect("media.example.com", "video.example.com"))
-        assertFalse(PagePuller.isAllowedMirrorRedirect(null, "video.example.com"))
-        assertFalse(PagePuller.isAllowedMirrorRedirect("video.example.com", ""))
-
-        // 仅 SLD 相同但不在白名单中的域名必须拒绝
+        // 仅 SLD 相同但主域/TLD 不同的域名必须拒绝
         assertFalse(PagePuller.isAllowedMirrorRedirect("example.evil.org", "example.com"))
         assertFalse(PagePuller.isAllowedMirrorRedirect("foo.net", "foo.com"))
-        assertFalse(PagePuller.isAllowedMirrorRedirect("example-media.evil.org", "media.example.com"))
-        assertFalse(PagePuller.isAllowedMirrorRedirect("rou.com", "video.example.com"))
+        assertFalse(PagePuller.isAllowedMirrorRedirect("example.org", "example.com"))
     }
 
     @Test

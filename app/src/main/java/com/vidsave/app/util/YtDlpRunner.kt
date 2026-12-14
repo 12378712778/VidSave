@@ -687,7 +687,7 @@ class YtDlpRunner(private val context: Context) {
     }
 
     /**
-     * 把 yt-dlp 的英文报错翻成人话，并且直接告诉用户下一步该干什么。
+     * 把 yt-dlp 的英文报错翻译为易懂中文，并且直接告诉用户下一步该干什么。
      * [hadCookies] 用来区分「本来就该带却没带」和「带了还是不行」。
      */
     fun friendlyError(raw: String, hadCookies: Boolean): String = when {

@@ -17,6 +17,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.vidsave.app.util.DownloadEngine
 import com.vidsave.app.util.DownloadQueue
+import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.HlsDownloader
 import com.vidsave.app.util.LinkParser
 import com.vidsave.app.util.Prefs
@@ -656,9 +657,32 @@ class DownloadService : Service(), DownloadEngine.Host {
                     if (resumedCount > 0) {
                         emit(Event.Log("已恢复 $resumedCount 个暂停任务"))
                     }
-                    if (added > 0) {
+                    if (added > 0 || resumedCount > 0) {
                         emit(Event.Queued(queue.queuedCount()))
+                    }
+                    if (added > 0) {
                         emit(Event.Log("已批量入队 $added 个任务（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
+                    }
+                    val queuedTasks = buildList {
+                        batchIds?.forEach { id -> queue.entryOf(id)?.task?.let { add(it) } }
+                        resumedIds?.forEach { id -> queue.entryOf(id)?.task?.let { add(it) } }
+                    }
+                    if (queuedTasks.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) {
+                            queuedTasks.forEach { task ->
+                                val st = queue.stateOf(task.id)
+                                if (st == DownloadQueue.State.QUEUED || st == DownloadQueue.State.RUNNING) {
+                                    runCatching {
+                                        HistoryStore.markStatusIfExists(
+                                            context = applicationContext,
+                                            url = task.url,
+                                            status = HistoryStore.STATUS_DOWNLOADING,
+                                            pageUrl = task.referer
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                     launchWorkersIfNeeded()
                     if (activeWorkers.get() == 0 && !queue.hasWork()) {
@@ -707,9 +731,10 @@ class DownloadService : Service(), DownloadEngine.Host {
                         return START_NOT_STICKY
                     }
 
-                    queue.enqueue(
+                    val referer = intent.getStringExtra(EXTRA_REFERER)
+                    val enqueuedTask = queue.enqueue(
                         url = url,
-                        referer = intent.getStringExtra(EXTRA_REFERER),
+                        referer = referer,
                         useCookies = intent.getBooleanExtra(EXTRA_COOKIES, false),
                         hint = intent.getStringExtra(EXTRA_TITLE),
                         vaultId = intent.getStringExtra(EXTRA_VAULT_ID)?.takeIf { it.isNotBlank() }
@@ -720,9 +745,23 @@ class DownloadService : Service(), DownloadEngine.Host {
                         if (firstStart) "准备中…" else "并发下载中（队列 ${queue.queuedCount()}）"
                     )
                     if (!fgOk) return START_NOT_STICKY
+                    emit(Event.Queued(queue.queuedCount()))
                     if (!firstStart) {
-                        emit(Event.Queued(queue.queuedCount()))
                         emit(Event.Log("已入队（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
+                    }
+                    val enqueuedTaskId = enqueuedTask.id
+                    scope.launch(Dispatchers.IO) {
+                        val st = queue.stateOf(enqueuedTaskId)
+                        if (st == DownloadQueue.State.QUEUED || st == DownloadQueue.State.RUNNING) {
+                            runCatching {
+                                HistoryStore.markStatusIfExists(
+                                    context = applicationContext,
+                                    url = url,
+                                    status = HistoryStore.STATUS_DOWNLOADING,
+                                    pageUrl = referer
+                                )
+                            }
+                        }
                     }
                     launchWorkersIfNeeded()
                     if (activeWorkers.get() == 0 && !queue.hasWork()) {

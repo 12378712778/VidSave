@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -24,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 单任务下载流水线：直连快通道 → yt-dlp / rou 专用通道 → 嗅探兜底。
+ * 单任务下载流水线：直连快通道 → yt-dlp → 嗅探兜底。
  *
  * 从原 `DownloadService.runOne` 整体搬出，Service 只保留生命周期与调度，
  * 方便单测和后续替换执行层。
@@ -95,6 +96,111 @@ class DownloadEngine(
 
         internal fun stableWorkDirName(url: String, directUrl: String? = null): String =
             "work_${stableWorkHash(url, directUrl)}"
+
+        private val INVALID_TITLE_PHRASES = arrayOf(
+            "网页无法打开",
+            "无法访问此网站",
+            "找不到网页",
+            "页面无法加载",
+            "webpage not available",
+            "this site can't be reached",
+            "just a moment",
+            "attention required",
+            "checking your browser",
+            "access denied",
+            "403 forbidden",
+            "404 not found",
+            "500 internal server error",
+            "502 bad gateway",
+            "503 service",
+            "504 gateway",
+            "cloudflare"
+        )
+
+        private val GENERIC_PATH_SEGMENTS = hashSetOf(
+            "index", "watch", "video", "videos", "play", "embed", "player",
+            "v", "view", "detail", "details", "movie", "clip", "media", "stream",
+            "home", "default", "main", "page", "error"
+        )
+
+        /**
+         * 统一过滤浏览器/Chromium 错误页、HTTP/拦截页与纯 URL 标题，
+         * 避免「网页无法打开」等系统占位文案污染文件名、历史记录或私密空间标题。
+         */
+        internal fun isInvalidPageTitle(raw: String?): Boolean {
+            if (raw.isNullOrBlank()) return true
+            val normalized = raw
+                .trim()
+                .replace('’', '\'')
+                .replace('‘', '\'')
+                .lowercase(Locale.ROOT)
+            if (normalized.isEmpty()) return true
+            if (normalized.startsWith("http://") ||
+                normalized.startsWith("https://") ||
+                normalized.startsWith("err_") ||
+                normalized.startsWith("data:") ||
+                normalized.startsWith("about:blank")
+            ) {
+                return true
+            }
+            return INVALID_TITLE_PHRASES.any { normalized.contains(it) }
+        }
+
+        /** 从页面 URL 路径末段提取合法视频 ID（去除 query/fragment/扩展名并排除泛化段） */
+        internal fun extractPathVideoId(pageUrl: String?): String? {
+            if (pageUrl.isNullOrBlank()) return null
+            val trimmedUrl = pageUrl.trim()
+            val rawPath = runCatching { java.net.URI(trimmedUrl).path }.getOrNull() ?: run {
+                val noQuery = trimmedUrl.substringBefore('#').substringBefore('?')
+                val schemeIdx = noQuery.indexOf("://")
+                if (schemeIdx >= 0) {
+                    val slashIdx = noQuery.indexOf('/', schemeIdx + 3)
+                    if (slashIdx < 0) "" else noQuery.substring(slashIdx)
+                } else {
+                    noQuery
+                }
+            }
+            val path = rawPath.trimEnd('/')
+            if (path.isEmpty()) return null
+            val lastSeg = path.substringAfterLast('/').trim()
+            if (lastSeg.isEmpty()) return null
+            val dot = lastSeg.lastIndexOf('.')
+            val stem = (if (dot >= 0) lastSeg.substring(0, dot) else lastSeg).trim()
+            if (stem.length < 2) return null
+            if (stem.lowercase(Locale.ROOT) in GENERIC_PATH_SEGMENTS) return null
+            if (isInvalidPageTitle(stem)) return null
+            return stem
+        }
+
+        /**
+         * 统一清洗并回退视频标题：
+         * 1. 合法原始标题
+         * 2. 合法 fallbackHint（队列/历史原标题）
+         * 3. LinkParser.extractVideoCode(pageUrl)
+         * 4. pageUrl 路径末段合法视频 ID
+         * 5. "video"
+         */
+        internal fun resolveCleanTitle(
+            rawTitle: String?,
+            pageUrl: String,
+            fallbackHint: String? = null
+        ): String {
+            rawTitle?.trim()?.takeUnless { isInvalidPageTitle(it) }?.let { return it }
+            fallbackHint?.trim()?.takeUnless { isInvalidPageTitle(it) }?.let { return it }
+            LinkParser.extractVideoCode(pageUrl)?.trim()?.takeUnless { isInvalidPageTitle(it) }?.let { return it }
+            extractPathVideoId(pageUrl)?.let { return it }
+            return "video"
+        }
+
+        /** 统一收拢嗅探结果的标题清洗与安全回退 */
+        internal fun enrichCleanTitle(
+            found: WebViewExtractor.Found,
+            pageUrl: String,
+            fallbackHint: String? = null
+        ): WebViewExtractor.Found {
+            val resolved = resolveCleanTitle(found.title, pageUrl, fallbackHint)
+            return if (found.title == resolved) found else found.copy(title = resolved)
+        }
     }
 
     private fun debugLogUrl(label: String, url: String) {
@@ -236,81 +342,50 @@ class DownloadEngine(
                 }
             }
 
-            val isWebHls = LinkParser.isWebHlsSite(url)
-
             // X / Telegram / 单文件直链：先走纯 Kotlin 直连快通道（跳过 Python/yt-dlp 启动 + 4~6 路并发 Range）
-            var finalFile: File? = if (!isWebHls) {
-                fastNativeDownload(
-                    task = task,
-                    outDir = dir,
-                    vaultId = vaultId,
-                    before = before,
-                    procId = procId,
-                    activeHlsBase = activeHlsBase,
-                    onHlsCacheDir = recordHlsCacheDir,
-                    stage = { t -> stage(t) }
-                ) { p, eta, line ->
-                    handleLine(p, eta, line)
-                }
-            } else {
-                null
+            var finalFile: File? = fastNativeDownload(
+                task = task,
+                outDir = dir,
+                vaultId = vaultId,
+                before = before,
+                procId = procId,
+                activeHlsBase = activeHlsBase,
+                onHlsCacheDir = recordHlsCacheDir,
+                stage = { t -> stage(t) }
+            ) { p, eta, line ->
+                handleLine(p, eta, line)
             }
 
             if (finalFile == null) {
-                finalFile = when {
-                    }
-                    isWebHls -> {
-                        // example-media.* 等纯网页跨域 iframe HLS 站：跳过无效 yt-dlp，直达 hlsOnly 嗅探通道 + PagePuller 兜底
-                        stage("网页 HLS 嗅探通道")
-                        sniffFallback(
-                            url = url,
-                            outDir = dir,
-                            vaultId = vaultId,
-                            before = before,
-                            procId = procId,
-                            activeHlsBase = activeHlsBase,
-                            onStage = { t -> stage(t) },
-                            onLine = { p, eta, line -> handleLine(p, eta, line) },
-                            hlsOnly = true,
-                            fallbackToPagePuller = true,
-                            onHlsCacheDir = recordHlsCacheDir,
-                            inPagePuller = inPagePuller,
-                            inPagePullerCacheMode = inPagePullerCacheMode,
-                            lastHlsFailInfo = lastHlsFailInfo
-                        )
-                    }
-                    else -> {
-                        val outcome = runner.downloadPrimary(
-                            url = url,
-                            outDir = dir,
-                            stem = stem,
-                            vaultId = vaultId,
-                            before = before,
-                            useCookies = useCookies,
-                            referer = referer,
-                            procId = procId,
-                            parallelWorkers = host.activeWorkers(),
-                            log = { host.log(it) },
-                            stage = { stage(it) },
-                            onLine = { p, eta, line -> handleLine(p, eta, line) },
-                            keepVaultIds = activeVaultIds(vaultId)
-                        )
-                        if (outcome.lastError.isNotBlank()) lastError.compareAndSet(null, outcome.lastError)
-                        outcome.file?.let { candidate ->
-                            validateMedia(candidate) ?: run {
-                                host.log("主通道产物未通过三道关校验，丢弃残片并尝试兜底")
-                                runCatching { candidate.delete() }
-                                lastError.compareAndSet(null, "主通道产物校验未通过")
-                                null
-                            }
-                        }
+                val outcome = runner.downloadPrimary(
+                    url = url,
+                    outDir = dir,
+                    stem = stem,
+                    vaultId = vaultId,
+                    before = before,
+                    useCookies = useCookies,
+                    referer = referer,
+                    procId = procId,
+                    parallelWorkers = host.activeWorkers(),
+                    log = { host.log(it) },
+                    stage = { stage(it) },
+                    onLine = { p, eta, line -> handleLine(p, eta, line) },
+                    keepVaultIds = activeVaultIds(vaultId)
+                )
+                if (outcome.lastError.isNotBlank()) lastError.compareAndSet(null, outcome.lastError)
+                finalFile = outcome.file?.let { candidate ->
+                    validateMedia(candidate) ?: run {
+                        host.log("主通道产物未通过三道关校验，丢弃残片并尝试兜底")
+                        runCatching { candidate.delete() }
+                        lastError.compareAndSet(null, "主通道产物校验未通过")
+                        null
                     }
                 }
             }
 
             // 页面型站点：HTML 里没有现成直链，yt-dlp 的 generic 提取器只能报 Unsupported URL。
             // 兜底顺序：先扒页面源码找流地址（快），再起不可见 WebView 真跑一遍（慢但通用）。
-            if (finalFile == null && !isWebHls) {
+            if (finalFile == null) {
                 val sniffed = sniffFallback(
                     url = url,
                     outDir = dir,
@@ -320,6 +395,7 @@ class DownloadEngine(
                     activeHlsBase = activeHlsBase,
                     onStage = { t -> stage(t) },
                     onLine = { p, eta, line -> handleLine(p, eta, line) },
+                    fallbackHint = task.hint,
                     onHlsCacheDir = recordHlsCacheDir,
                     inPagePuller = inPagePuller,
                     inPagePullerCacheMode = inPagePullerCacheMode,
@@ -453,16 +529,42 @@ class DownloadEngine(
             return@withContext false
         }
 
-        val sizeBytes = finalFile.length()
-        val outMime = MediaExport.mimeOf(finalFile)
+        var deliveredFile = finalFile
+        val rawBaseName = if (vaultId != null) {
+            finalFile.name.removePrefix("$vaultId.").ifBlank { finalFile.name }
+        } else {
+            finalFile.name
+        }
+        val rawExt = finalFile.extension.ifBlank { "mp4" }
+        val rawStem = rawBaseName.substringBeforeLast('.', rawBaseName)
+        if (isInvalidPageTitle(rawStem)) {
+            val cleanStem = sanitizeName(resolveCleanTitle(null, url, task.hint))
+            val cleanFileName = if (vaultId != null) "$vaultId.$cleanStem.$rawExt" else "$cleanStem.$rawExt"
+            val renamed = File(finalFile.parentFile, cleanFileName)
+            if (renamed != finalFile && finalFile.renameTo(renamed)) {
+                deliveredFile = renamed
+            }
+        }
+
+        val sizeBytes = deliveredFile.length()
+        val outMime = MediaExport.mimeOf(deliveredFile)
         var outUri: android.net.Uri? = null
         var vaulted = false
-        var shownName = finalFile.name
+        val candidateShownName = if (vaultId != null) {
+            deliveredFile.name.removePrefix("$vaultId.").ifBlank { deliveredFile.name }
+        } else {
+            deliveredFile.name
+        }
+        val candidateStem = candidateShownName.substringBeforeLast('.', candidateShownName)
+        var shownName = if (isInvalidPageTitle(candidateStem)) {
+            "${sanitizeName(resolveCleanTitle(null, url, task.hint))}.$rawExt"
+        } else {
+            candidateShownName
+        }
 
         if (vaultId != null) {
             // 文件本来就躺在私密目录里，这里只登记元数据，一个字节都不用搬
-            shownName = finalFile.name.removePrefix("$vaultId.").ifBlank { finalFile.name }
-            val item = VaultStore.register(context, vaultId, finalFile, shownName)
+            val item = VaultStore.register(context, vaultId, deliveredFile, shownName)
             vaulted = true
             deliveredTaskIds.add(task.id)
             queue.markDone(task.id)
@@ -473,7 +575,7 @@ class DownloadEngine(
             host.log("已存入私密空间（${item.sizeText()}）")
             host.log("这里看不到：去左下角「🔒 私密」")
         } else {
-            outUri = MediaExport.toDownloads(context, finalFile)
+            outUri = MediaExport.toDownloads(context, deliveredFile)
             if (outUri != null) {
                 deliveredTaskIds.add(task.id)
                 queue.markDone(task.id)
@@ -489,7 +591,7 @@ class DownloadEngine(
                 host.log("已存到 下载/VidSave")
             } else {
                 val failMsg = "导出到 下载/VidSave 失败，成品文件已保留，请重试"
-                host.log("落到下载目录失败，已保留成品文件：${finalFile.absolutePath}")
+                host.log("落到下载目录失败，已保留成品文件：${deliveredFile.absolutePath}")
                 pausedCleanupMeta.remove(task.id)
                 HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
                 queue.markFailed(task.id, failMsg)
@@ -509,7 +611,7 @@ class DownloadEngine(
 
         // 私密模式下文件就是数据本体，不能删；公开模式才是搬运完清理中转文件与任务临时目录
         if (!vaulted) {
-            runCatching { finalFile.delete() }
+            runCatching { deliveredFile.delete() }
             if (vaultId == null) runCatching { outDir.deleteRecursively() }
         }
         true
@@ -540,13 +642,6 @@ class DownloadEngine(
             VaultStore.dir(context)
         } else {
             File(workDir(), stableWorkDirName(task.url, task.directUrl))
-        }
-        val fallbackRouKey = if (CustomAdapter.isCustomSite(task.url)) {
-            CustomAdapter.videoId(task.url)?.let { id ->
-                if (vaultId != null) "$vaultId:rou:$id" else "rou:$id"
-            }
-        } else {
-            null
         }
         val hlsCacheDirName = meta?.hlsCacheDirName ?: task.hlsCacheDirName
         cleanupPartial(
@@ -602,7 +697,7 @@ class DownloadEngine(
     /**
      * X / Telegram / 直链 MP4 原生快通道：
      * 跳过 Python yt-dlp 启动，直接用纯 Kotlin 提取最高码率 MP4 + 4~6 路 Range 并发下载。
-     * 任何无法直连的情况（18+ 需登录、多视频、超大文件未内嵌等）返回 null，无缝回落到 yt-dlp。
+     * 任何无法直连的情况（受限内容需登录、多视频、超大文件未内嵌等）返回 null，无缝回落到 yt-dlp。
      */
     private suspend fun fastNativeDownload(
         task: DownloadQueue.Task,
@@ -699,7 +794,7 @@ class DownloadEngine(
             null
         }
 
-        val safeTitle = sanitizeName(resolved.title).ifBlank { "video" }
+        val safeTitle = sanitizeName(resolveCleanTitle(resolved.title, url, task.hint)).ifBlank { "video" }
         val base = if (vaultId != null) "$vaultId.$safeTitle" else safeTitle
         val found = WebViewExtractor.Found(
             url = resolved.mediaUrl,
@@ -810,7 +905,6 @@ class DownloadEngine(
         return true
     }
 
-
     // ------------------------------------------------------------------ 嗅探兜底
 
     /**
@@ -832,6 +926,7 @@ class DownloadEngine(
         onLine: (Float, Long, String?) -> Unit,
         hlsOnly: Boolean = false,
         fallbackToPagePuller: Boolean = false,
+        fallbackHint: String? = null,
         onHlsCacheDir: ((String) -> Unit)? = null,
         inPagePuller: AtomicBoolean = AtomicBoolean(false),
         inPagePullerCacheMode: AtomicBoolean = AtomicBoolean(false),
@@ -879,7 +974,7 @@ class DownloadEngine(
             host.log("嗅到媒体地址（${outcome?.message ?: ""}）：${FormatUtil.redactUrl(found.url).take(150)}")
             found
         }
-        val cleanHit = enrichCleanTitle(hit, url)
+        val cleanHit = enrichCleanTitle(hit, url, fallbackHint)
         val got = downloadSniffed(
             cleanHit, outDir, vaultId, before, procId, activeHlsBase, onLine,
             onHlsCacheDir = onHlsCacheDir,
@@ -892,13 +987,6 @@ class DownloadEngine(
             inPagePullerCacheMode = inPagePullerCacheMode,
             lastHlsFailInfo = lastHlsFailInfo
         )
-    }
-
-    /** 优先保留页面标题，否则提取番号/编号（如 fc2-ppv-4413473）作为干净文件名 */
-    private fun enrichCleanTitle(found: WebViewExtractor.Found, pageUrl: String): WebViewExtractor.Found {
-        if (!found.title.isNullOrBlank()) return found
-        val code = LinkParser.extractVideoCode(pageUrl) ?: return found
-        return found.copy(title = code)
     }
 
     /** 从已存在的 `.hls_cache_*` 构造 PagePuller 共享续传上下文；无有效断点时返回 null */
@@ -1006,9 +1094,7 @@ class DownloadEngine(
             host.log("安全拦截已终止下载，跳过页内拉流兜底")
             return null
         }
-        val rawTitle = found.title?.takeIf { it.isNotBlank() }
-            ?: LinkParser.extractVideoCode(pageUrl)
-            ?: urlIdOf(pageUrl)
+        val rawTitle = resolveCleanTitle(found.title, pageUrl)
         val base = if (vaultId != null) "$vaultId.${sanitizeName(rawTitle)}" else sanitizeName(rawTitle)
         val effectiveBase = activeHlsBase.get()?.takeIf { it.isNotBlank() } ?: base
         val hasSaved = HlsDownloader.hasSavedProgress(outDir, effectiveBase, playlistUrl = found.url) ||
@@ -1079,8 +1165,7 @@ class DownloadEngine(
         onHlsCacheDir: ((String) -> Unit)? = null,
         onHlsFailInfo: ((HlsDownloader.FailInfo) -> Unit)? = null
     ): File? {
-        val rawTitle = found.title?.takeIf { it.isNotBlank() }
-            ?: urlIdOf(found.referer ?: found.url)
+        val rawTitle = resolveCleanTitle(found.title, found.referer ?: found.url)
         val title = sanitizeName(rawTitle)
         val base = if (vaultId != null) "$vaultId.$title" else title
         activeHlsBase.set(base)
@@ -1326,13 +1411,8 @@ class DownloadEngine(
         winner
     }
 
-    private fun urlIdOf(url: String): String {
-        val path = runCatching { java.net.URI(url).path }.getOrNull() ?: url
-        val seg = path.trimEnd('/').substringAfterLast('/')
-        return seg.ifBlank { "video" }
-    }
-
     private fun sanitizeName(raw: String): String {
+        if (isInvalidPageTitle(raw)) return "video"
         val s = raw.replace(SANITIZE_RE, "_").trim().trim('.')
         return s.take(80).ifBlank { "video" }
     }

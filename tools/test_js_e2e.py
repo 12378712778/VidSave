@@ -6,8 +6,8 @@ VidSave L2：真实 Chromium（Playwright）+ 双端口跨域 Mock HLS 服务器
 硬要求（AGENTS.md / 计划 4.1）：
   * 本脚本**直接从 Kotlin 源码**里抽 `pullJs` / `GATE_JS` / `HOOK_JS` / `SCAN_JS` / `probeJs`，
     不另写一份「长得像」的 JS。源码改了，这里跑的立刻就是新代码。
-  * 双端口：端口 A 是页面站（前置遮罩 / 播放器 / 同源接口），端口 B 是 CDN
-    （没有页面 Origin 直接 401 —— 复刻 video.example.com 那条 `not authorized` 的真实行为）。
+  * 双端口：端口 A 是页面站（确认门 / 播放器 / 同源接口），端口 B 是 CDN
+    （没有页面 Origin 直接 401 —— 复刻带 Origin 校验 CDN 返回 `not authorized` 的真实行为）。
   * 分片母本是用 `av` 现编的真实 MPEG-TS，AES-128-CBC 用 `cryptography` 真加密。
 
 跑法：python tools/test_js_e2e.py
@@ -359,9 +359,7 @@ BRIDGE_JS = r"""
       if (!checkNonce('seg', nonce)) return;
       var diag = state.startInfo && state.startInfo.diag;
       var isSliding = !!(diag ? diag.endlist === false : (state.startInfo && state.startInfo.endlist === false));
-      // resumeMode（共享 .hls_cache_* 断点续传）下走真实 Kotlin 的 cache 分支：
-      // PagePuller 按 index 落盘并累加 completedIndices，seq 天然带洞，不做连续性强校验。
-      if (!state.resumeMode && state.expect !== null && seq !== state.expect) {
+      if (state.expect !== null && seq !== state.expect) {
         if (isSliding && seq > state.expect) {
           state.logs.push('滑动窗口跳过丢失分片：期望 ' + state.expect + ' 实际 ' + seq);
         } else {
@@ -369,7 +367,7 @@ BRIDGE_JS = r"""
           throw new Error(state.errors);
         }
       }
-      if (!state.resumeMode) state.expect = seq + 1;
+      state.expect = seq + 1;
       var bytes = b64ToBytes(b64);
       state.segs.push({index: index, seq: seq, status: status, size: bytes.length});
       state.chunks.push(bytes);
@@ -603,14 +601,14 @@ def scenario_4d(page, cdn, scripts):
 
 
 def scenario_5(page, cdn, scripts):
-    """GATE_JS 点掉前置遮罩 + HOOK_JS 抓到无后缀播放列表 + probeJs + SCAN_JS。"""
-    print("\n[场景 5] 前置遮罩 / fetch 钩子 / 页面内探测 / DOM 扫描")
+    """GATE_JS 点掉确认门 + HOOK_JS 抓到无后缀播放列表 + probeJs + SCAN_JS。"""
+    print("\n[场景 5] 确认门 / fetch 钩子 / 页面内探测 / DOM 扫描")
     # 模拟 onPageStarted 的最早期注入
     page.add_init_script(scripts["hook"])
     page.goto(cdn.page_origin + "/page/5", wait_until="load")
 
     gate_result = page.evaluate(scripts["gate"])
-    check(str(gate_result).startswith("clicked:"), "场景5 GATE_JS 点中了前置遮罩", str(gate_result))
+    check(str(gate_result).startswith("clicked:"), "场景5 GATE_JS 点中了确认门", str(gate_result))
     page.wait_for_function("() => window.__gatePassed === true", timeout=10_000)
     check(True, "场景5 点完门之后页面的回调真的跑了（遮罩消失）")
 
@@ -875,7 +873,7 @@ PAGE5_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><title>VidSave E2E gate</title></head>
 <body>
   <div id="gate" style="position:fixed;inset:0;background:#000;color:#fff;z-index:99">
-    <button id="ok">确认继续，进入本站</button>
+    <button id="ok">同意并继续访问</button>
   </div>
   <video id="v" src="__SEG__" muted preload="none"></video>
   <script>
@@ -1237,7 +1235,7 @@ def aae(key, iv, data):
 
 
 class Pages(BaseMock):
-    """页面站：前置遮罩页面 + 同源接口。"""
+    """页面站：确认门页面 + 同源接口。"""
 
     def __init__(self):
         super().__init__("pages")

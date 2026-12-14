@@ -10,7 +10,7 @@ import java.util.Locale
 /**
  * 先把页面 HTML 拉下来，直接在源码里找流地址 —— 不依赖 WebView。
  *
- * 这类站（video.example.com 一系）多半是 Next/Nuxt 之类的 SSR 框架，播放器配置经常以
+ * 这类 SPA 站点多半是 Next/Nuxt 之类的 SSR 框架，播放器配置经常以
  * `__NEXT_DATA__` / `window.__INITIAL_STATE__` / 内联 JSON 的形式直接吐在 HTML 里，
  * 只是被 `\/` 转义过、被包在引号里，肉眼看不见。正则兜一遍比跑 WebView 快得多。
  */
@@ -228,7 +228,7 @@ object PageSniffer {
                 }
             }
 
-            // 给出足够诊断信息，但不把页面内容倒进日志
+            // 给出足够诊断信息，但不把页面原始内容倒进日志
             val allUrls = HTTP_URL_RE.findAll(text).count()
             val flags = buildList {
                 if (text.contains("__NEXT_DATA__")) add("NEXT")
@@ -237,6 +237,7 @@ object PageSniffer {
                 if (text.contains("player", true)) add("player")
                 if (iframes.isNotEmpty()) add("iframe=${iframes.size}")
                 if (ajaxUrls.isNotEmpty()) add("ajax=${ajaxUrls.size}")
+                if (text.contains("age-restricted", true)) add("age-restricted")
                 if (text.contains("cloudflare", true) || text.contains("Just a moment", true)) add("CF拦截")
             }.joinToString(",")
             return Snapshot(

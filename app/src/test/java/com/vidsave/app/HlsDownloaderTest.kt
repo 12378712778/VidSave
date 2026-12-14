@@ -104,7 +104,7 @@ class HlsDownloaderTest {
         val progressLines = ArrayList<String>()
         val file = HlsDownloader.download(
             playlistUrl = server.url("/master.m3u8").toString(),
-            referer = "https://media-cdn-example.com/",
+            referer = "https://media.example.net/",
             cookie = null,
             outDir = outDir,
             baseName = "test_video",
@@ -162,7 +162,7 @@ class HlsDownloaderTest {
         val logs = ArrayList<String>()
         val file = HlsDownloader.download(
             playlistUrl = server.url("/api/hls/vid1").toString(),
-            referer = "https://media-cdn-example.com/v/vid1",
+            referer = "https://media.example.net/v/vid1",
             cookie = null,
             outDir = outDir,
             baseName = "png_disguised",
@@ -244,7 +244,7 @@ class HlsDownloaderTest {
         val logs = ArrayList<String>()
         val file = HlsDownloader.download(
             playlistUrl = server.url("/index.m3u8").toString(),
-            referer = "https://media-cdn-example.com/",
+            referer = "https://media.example.net/",
             cookie = null,
             outDir = outDir,
             baseName = "fail_video",
@@ -844,8 +844,8 @@ class HlsDownloaderTest {
     fun hasSavedProgress_detectsDiskCacheByPlaylistUrlAfterColdStart() {
         val coldOutDir = File.createTempFile("vs_hls_cold_", "").apply { delete(); mkdirs() }
         try {
-            val playlistUrl = "https://c.stream-cdn-example.com/d0af4747-ef20-4971-b2c3-7a5eb94fd2da/playlist.m3u8?token=abc"
-            val baseName = "v999.fc2-ppv-4413473"
+            val playlistUrl = "https://cdn.example.org/d0af4747-ef20-4971-b2c3-7a5eb94fd2da/playlist.m3u8?token=abc"
+            val baseName = "v999.clip-1001"
             val key = HlsDownloader.normalizeCacheKey(playlistUrl, baseName)
             val cacheDir = HlsDownloader.cacheDirFor(coldOutDir, baseName, key)
             cacheDir.mkdirs()

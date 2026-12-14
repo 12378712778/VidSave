@@ -24,16 +24,16 @@ class LinkParserTest {
     @Test
     fun firstUrl_stripsChinesePunctuation() {
         assertEquals(
-            "https://video.example.com/v/abcdefgh12",
-            LinkParser.firstUrl("链接在这里：https://video.example.com/v/abcdefgh12。赶紧的")
+            "https://media.example.net/v/abcdefgh12",
+            LinkParser.firstUrl("链接在这里：https://media.example.net/v/abcdefgh12。赶紧的")
         )
         assertEquals(
-            "https://video.example.com/v/abcdefgh12",
-            LinkParser.firstUrl("（https://video.example.com/v/abcdefgh12）")
+            "https://media.example.net/v/abcdefgh12",
+            LinkParser.firstUrl("（https://media.example.net/v/abcdefgh12）")
         )
         assertEquals(
-            "https://video.example.com/v/abcdefgh12",
-            LinkParser.firstUrl("【https://video.example.com/v/abcdefgh12】")
+            "https://media.example.net/v/abcdefgh12",
+            LinkParser.firstUrl("【https://media.example.net/v/abcdefgh12】")
         )
     }
 
@@ -84,7 +84,7 @@ class LinkParserTest {
         assertEquals(LinkParser.Kind.TELEGRAM, LinkParser.kindOf("https://telegram.me/durov"))
         assertEquals(LinkParser.Kind.STREAM, LinkParser.kindOf("https://cdn.a.com/v/x.mp4"))
         assertEquals(LinkParser.Kind.STREAM, LinkParser.kindOf("https://cdn.a.com/v/x.M3U8?token=1"))
-        assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://video.example.com/v/abcdefgh12"))
+        assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://media.example.net/v/abcdefgh12"))
         // 不能把「看起来像」的域名认成 X
         assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://notx.com/a"))
         assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://x.com.evil.cn/a"))
@@ -123,23 +123,21 @@ class LinkParserTest {
         assertEquals(100, LinkParser.sniffPriority("https://a.com/x.mp4?token=zzz"))
     }
 
-    // ---------------------------------------------------------------- example-media.* 网页 HLS 站与番号提取（4.5.1）
+    // ---------------------------------------------------------------- 视频编号提取（4.5.1）
 
     @Test
-    fun linkParser_recognizesexample-mediaMirrorsAndExtractsVideoCode() {
-        assertTrue(LinkParser.isWebHlsSite("https://media.example.org/cn/v/fc2-ppv-4413473"))
-        assertTrue(LinkParser.isWebHlsSite("https://www.media.example.com/ja/v/abw-123"))
-        assertTrue(LinkParser.isWebHlsSite("https://media.example.net/en/v/ssni-999"))
-        assertFalse(LinkParser.isWebHlsSite("https://video.example.com/v/abc123"))
-        assertFalse(LinkParser.isWebHlsSite("https://fakemedia.example.org/v/abc"))
-
+    fun linkParser_extractsVideoCode() {
         assertEquals(
-            "fc2-ppv-4413473",
-            LinkParser.extractVideoCode("https://media.example.org/cn/v/fc2-ppv-4413473")
+            "clip-1001",
+            LinkParser.extractVideoCode("https://media.example.net/v/clip-1001")
         )
         assertEquals(
-            "ssni-999",
-            LinkParser.extractVideoCode("SSNI-999 高清中文")
+            "abc-1234",
+            LinkParser.extractVideoCode("ABC-1234 高清中文")
+        )
+        assertEquals(
+            "media-2026",
+            LinkParser.extractVideoCode("https://example.com/watch/media-2026?from=share")
         )
     }
 

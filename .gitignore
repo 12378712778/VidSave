@@ -7,7 +7,7 @@ app/build/
 # 本机路径配置（含 SDK 绝对路径，不进仓库）
 local.properties
 
-# 本机签名配置与密钥（含口令，不进仓库）
+# Release 正式签名配置与密钥（严禁提交至仓库）
 keystore.properties
 *.jks
 *.keystore
@@ -27,14 +27,3 @@ _*.txt
 *.iml
 .DS_Store
 Thumbs.db
-
-# 兼容旧目录结构残留（迁移前的 vidsave/ 前缀）
-.gradle/
-.kotlin/
-build/
-app/build/
-local.properties
-
-# 本地归档与历史备份（只留本机，不进仓库）
-归档/
-备份/

@@ -200,7 +200,7 @@ class PageSnifferTest {
 
     @Test
     fun pageSnifferAndWebViewExtractor_blockPrivateLoopbackAndIpv6MappedTargets() {
-        val pageUrl = "https://media.example.org/cn/v/fc2-ppv-4413473"
+        val pageUrl = "https://media.example.net/v/clip-1001"
         val badTargets = listOf(
             "http://127.0.0.1:8080/player",
             "http://192.168.1.1/embed/video",
@@ -217,7 +217,7 @@ class PageSnifferTest {
                 "WebViewExtractor 必须拦截内网导航: $target",
                 WebViewExtractor.shouldBlockNavigation(
                     targetUrl = target,
-                    pageHost = "media.example.org",
+                    pageHost = "media.example.net",
                     isForMainFrame = true,
                     isRedirect = false
                 )
@@ -226,7 +226,7 @@ class PageSnifferTest {
                 "WebViewExtractor 即使是 redirect 也必须拦截内网导航: $target",
                 WebViewExtractor.shouldBlockNavigation(
                     targetUrl = target,
-                    pageHost = "media.example.org",
+                    pageHost = "media.example.net",
                     isForMainFrame = true,
                     isRedirect = true
                 )
@@ -242,11 +242,11 @@ class PageSnifferTest {
             )
         )
 
-        // 合法公网跨 TLD 镜像主帧重定向放行（media.example.org -> media.example.net）
+        // 合法公网同主域子域主帧重定向放行（media.example.net -> cdn.example.net）
         assertFalse(
             WebViewExtractor.shouldBlockNavigation(
-                targetUrl = "https://media.example.net/cn/v/fc2-ppv-4413473",
-                pageHost = "media.example.org",
+                targetUrl = "https://cdn.example.net/v/clip-1001",
+                pageHost = "media.example.net",
                 isForMainFrame = true,
                 isRedirect = true
             )
@@ -356,18 +356,18 @@ class PageSnifferTest {
         assertTrue(
             "HTTPS 页面即使主帧 redirect 也必须拦截降级到 HTTP",
             WebViewExtractor.shouldBlockNavigation(
-                targetUrl = "http://media.example.net/cn/v/fc2-ppv-4413473",
-                pageHost = "media.example.org",
+                targetUrl = "http://cdn.example.net/v/clip-1001",
+                pageHost = "media.example.net",
                 isForMainFrame = true,
                 isRedirect = true,
                 pageScheme = "https"
             )
         )
         assertFalse(
-            "HTTPS 页面重定向到同协议 HTTPS 公网镜像应放行",
+            "HTTPS 页面重定向到同协议 HTTPS 同主域应放行",
             WebViewExtractor.shouldBlockNavigation(
-                targetUrl = "https://media.example.net/cn/v/fc2-ppv-4413473",
-                pageHost = "media.example.org",
+                targetUrl = "https://cdn.example.net/v/clip-1001",
+                pageHost = "media.example.net",
                 isForMainFrame = true,
                 isRedirect = true,
                 pageScheme = "https"

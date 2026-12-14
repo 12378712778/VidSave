@@ -41,11 +41,72 @@ import kotlinx.coroutines.withContext
  */
 class HistoryActivity : AppCompatActivity() {
 
-    private companion object {
-        const val FILTER_ALL = "all"
-        const val FILTER_DONE = "done"
-        const val FILTER_FAILED = "failed"
-        const val FILTER_NEW = "new"
+    companion object {
+        private const val FILTER_ALL = "all"
+        private const val FILTER_DONE = "done"
+        private const val FILTER_FAILED = "failed"
+        private const val FILTER_NEW = "new"
+
+        /**
+         * 视图层状态合并：将当前队列中在途（QUEUED / RUNNING）的 URL 经 [LinkParser.dedupKey] 归一化后，
+         * 覆盖映射为 [HistoryStore.STATUS_DOWNLOADING]，消除磁盘尚未落盘时并发 reload() 导致的按钮回退闪烁。
+         */
+        internal fun mergeInFlightStatus(
+            items: List<HistoryStore.Item>,
+            inFlightUrls: Set<String>
+        ): List<HistoryStore.Item> {
+            if (items.isEmpty() || inFlightUrls.isEmpty()) return items
+            val activeKeys = HashSet<String>(inFlightUrls.size * 2 + 4)
+            for (raw in inFlightUrls) {
+                if (raw.isNotBlank()) activeKeys.add(LinkParser.dedupKey(raw))
+            }
+            if (activeKeys.isEmpty()) return items
+            return items.map { item ->
+                if (item.status == HistoryStore.STATUS_DOWNLOADING) {
+                    item
+                } else {
+                    val hit = LinkParser.dedupKey(item.url) in activeKeys ||
+                        (item.pageUrl.isNotBlank() && LinkParser.dedupKey(item.pageUrl) in activeKeys)
+                    if (hit) item.copy(status = HistoryStore.STATUS_DOWNLOADING) else item
+                }
+            }
+        }
+
+        /**
+         * 乐观状态更新：将目标 URL 集合（按 [LinkParser.dedupKey] 归一化匹配）对应的历史条目立即置为
+         * [HistoryStore.STATUS_DOWNLOADING]，并从 [progressMap] 中清除对应的旧进度缓存。
+         */
+        internal fun markOptimisticDownloading(
+            items: List<HistoryStore.Item>,
+            targetUrls: Collection<String>,
+            progressMap: MutableMap<String, Int>? = null
+        ): List<HistoryStore.Item> {
+            if (targetUrls.isEmpty()) return items
+            val targetKeys = HashSet<String>(targetUrls.size * 2 + 4)
+            for (raw in targetUrls) {
+                if (raw.isNotBlank()) targetKeys.add(LinkParser.dedupKey(raw))
+            }
+            if (targetKeys.isEmpty()) return items
+            if (progressMap != null) {
+                for (key in targetKeys) {
+                    progressMap.remove(key)
+                }
+            }
+            if (items.isEmpty()) return items
+            return items.map { item ->
+                val itemKey = LinkParser.dedupKey(item.url)
+                if (itemKey in targetKeys) {
+                    progressMap?.remove(itemKey)
+                    if (item.status == HistoryStore.STATUS_DOWNLOADING) {
+                        item
+                    } else {
+                        item.copy(status = HistoryStore.STATUS_DOWNLOADING)
+                    }
+                } else {
+                    item
+                }
+            }
+        }
     }
 
     private lateinit var b: ActivityHistoryBinding
@@ -171,13 +232,53 @@ class HistoryActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun updateHeaderSummary(items: List<HistoryStore.Item>, done: Int, failed: Int) {
+        b.tvRetryFailed.visibility = if (failed > 0) View.VISIBLE else View.GONE
+        if (failed > 0) {
+            b.tvRetryFailed.text = "重试失败($failed)"
+        }
+
+        b.tvSummary.text = if (items.isEmpty()) {
+            "X 官方不给观看记录，这里留着你自己抓到过的"
+        } else {
+            val failPart = if (failed > 0) " · 失败 $failed 条" else ""
+            "共 ${items.size} 条 · 已下载 $done 条$failPart"
+        }
+    }
+
+    private fun applyOptimisticDownloading(targetUrls: Collection<String>) {
+        if (targetUrls.isEmpty()) return
+        reloadJob?.cancel()
+        filterJob?.cancel()
+        targetUrls.forEach { url ->
+            if (url.isNotBlank()) missedProgressReloaded.remove(LinkParser.dedupKey(url))
+        }
+        allItems = markOptimisticDownloading(allItems, targetUrls)
+        var done = 0
+        var failed = 0
+        for (it in allItems) {
+            when (it.status) {
+                HistoryStore.STATUS_DONE -> done++
+                HistoryStore.STATUS_FAILED -> failed++
+            }
+        }
+        updateHeaderSummary(allItems, done, failed)
+        adapter.markOptimisticDownloading(targetUrls)
+    }
+
     private fun reload() {
         reloadJob?.cancel()
         reloadJob = lifecycleScope.launch {
-            val activeUrls = DownloadService.queue.inFlightUrls()
+            val initialActiveUrls = DownloadService.queue.inFlightUrls()
             val loaded = withContext(Dispatchers.IO) {
-                HistoryStore.resetStaleDownloading(this@HistoryActivity, activeUrls)
-                val items = HistoryStore.all(this@HistoryActivity)
+                HistoryStore.resetStaleDownloading(this@HistoryActivity, initialActiveUrls)
+                val rawItems = HistoryStore.all(this@HistoryActivity)
+                val mergedActiveUrls = if (initialActiveUrls.isEmpty()) {
+                    DownloadService.queue.inFlightUrls()
+                } else {
+                    initialActiveUrls + DownloadService.queue.inFlightUrls()
+                }
+                val items = mergeInFlightStatus(rawItems, mergedActiveUrls)
                 var done = 0
                 var failed = 0
                 for (it in items) {
@@ -189,20 +290,7 @@ class HistoryActivity : AppCompatActivity() {
                 Triple(items, done, failed)
             }
             allItems = loaded.first
-            val done = loaded.second
-            val failed = loaded.third
-
-            b.tvRetryFailed.visibility = if (failed > 0) View.VISIBLE else View.GONE
-            if (failed > 0) {
-                b.tvRetryFailed.text = "重试失败($failed)"
-            }
-
-            b.tvSummary.text = if (allItems.isEmpty()) {
-                "X 官方不给观看记录，这里留着你自己抓到过的"
-            } else {
-                val failPart = if (failed > 0) " · 失败 $failed 条" else ""
-                "共 ${allItems.size} 条 · 已下载 $done 条$failPart"
-            }
+            updateHeaderSummary(allItems, loaded.second, loaded.third)
 
             if (selectMode) {
                 val existingKeys = allItems.mapTo(HashSet(allItems.size * 2 + 4)) {
@@ -320,8 +408,8 @@ class HistoryActivity : AppCompatActivity() {
                             )
                         }
                     )
+                    applyOptimisticDownloading(failedItems.map { it.url })
                     toast("已将 ${failedItems.size} 条任务重新加入队列")
-                    reload()
                 }
                 .setNegativeButton("取消", null)
         )
@@ -415,15 +503,17 @@ class HistoryActivity : AppCompatActivity() {
     }
 
     private fun download(item: HistoryStore.Item) {
-        DownloadService.start(
+        val started = DownloadService.start(
             context = this,
             url = item.url,
             referer = item.pageUrl.takeIf { it.isNotBlank() },
             useCookies = LinkParser.isOfficialXOrTwitterHost(item.host),
             hint = item.title
         )
-        toast("已加入队列")
-        reload()
+        if (started) {
+            applyOptimisticDownloading(listOf(item.url))
+            toast("已加入队列")
+        }
     }
 
     private fun openPublicDownload(item: HistoryStore.Item) {
@@ -491,6 +581,50 @@ class HistoryActivity : AppCompatActivity() {
             // 已经不是「下载中」的条目，清掉它的进度缓存
             progressMap.keys.retainAll(live)
             diff.dispatchUpdatesTo(this)
+        }
+
+        /**
+         * 主线程乐观刷新：将目标 URL 对应条目的内存状态立即置为 STATUS_DOWNLOADING、清除旧进度缓存并局部刷新，
+         * 使按钮 0ms 变为「排队中」且置灰防连点。
+         */
+        fun markOptimisticDownloading(targetUrls: Collection<String>) {
+            if (targetUrls.isEmpty() || data.isEmpty()) return
+            val targetKeys = HashSet<String>(targetUrls.size * 2 + 4)
+            for (u in targetUrls) {
+                if (u.isNotBlank()) targetKeys.add(LinkParser.dedupKey(u))
+            }
+            if (targetKeys.isEmpty()) return
+
+            val updated = HistoryActivity.markOptimisticDownloading(data, targetUrls, progressMap)
+            val changedIndices = ArrayList<Int>()
+            for (i in data.indices) {
+                if (data[i] != updated[i]) {
+                    data[i] = updated[i]
+                    changedIndices.add(i)
+                } else if (LinkParser.dedupKey(data[i].url) in targetKeys) {
+                    changedIndices.add(i)
+                }
+            }
+            if (changedIndices.isEmpty()) return
+
+            for (idx in changedIndices) {
+                val item = data[idx]
+                val itemKey = LinkParser.dedupKey(item.url)
+                keyToIndex[itemKey] = idx
+                if (item.pageUrl.isNotBlank()) {
+                    pageKeyToIndex[LinkParser.dedupKey(item.pageUrl)] = idx
+                }
+            }
+
+            if (changedIndices.size == 1) {
+                notifyItemChanged(changedIndices[0])
+            } else if (changedIndices.size == data.size) {
+                notifyItemRangeChanged(0, data.size)
+            } else {
+                for (idx in changedIndices) {
+                    notifyItemChanged(idx)
+                }
+            }
         }
 
         /** @return false 表示列表里还没有这条，调用方应整体刷新 */

@@ -15,7 +15,7 @@ import kotlin.math.floor
  * - 常规路径每次下载都要拉起 Android 内的 Python + yt-dlp，冷启动和初始化就要 2.5~5 秒；
  * - 公开的 Telegram 单帖和 X 视频推文只需一次轻量级 HTTP/2 请求（约 150~300ms）即可拿到
  *   最高码率 MP4 直链（复用 [VideoJson.extract]），随后直接交给 [DirectDownloader] 的 4~6 路并发下载器；
- * - 若遇到 18+/受限推文且本地已导入 X 登录态，自动尝试带认证头的 X 接口；仍不可直连则无缝回落 yt-dlp。
+ * - 若遇到受限内容推文且本地已导入 X 登录态，自动尝试带认证头的 X 接口；仍不可直连则无缝回落 yt-dlp。
  */
 object FastExtractors {
 
@@ -153,7 +153,7 @@ object FastExtractors {
     /**
      * X / Twitter 推文直连快通道：
      * 1. 先走第一方 `cdn.syndication.twimg.com`（复用 [VideoJson.extract]），公开推文 150~300ms 命中；
-     * 2. 若未命中（如 18+/受保护推文）且已提供 [xAuth]，尝试带认证头的 X 接口；
+     * 2. 若未命中（如受限/受保护推文）且已提供 [xAuth]，尝试带认证头的 X 接口；
      * 3. 仍未命中或多视频推文返回 null，交回 yt-dlp + cookies.txt。
      */
     suspend fun extractXPostCancellable(
@@ -191,7 +191,7 @@ object FastExtractors {
             if (res.isNotEmpty()) return res
         }
 
-        // 公开通道未命中且有登录态：先走动态 GraphQL TweetResultByRestId（18+ / 受限内容）
+        // 公开通道未命中且有登录态：先走动态 GraphQL TweetResultByRestId（age-restricted / 受限内容）
         if (xAuth != null && (baseUrlOverride == null || graphqlBaseUrlOverride != null)) {
             val qid = graphqlQueryId?.takeIf { it.isNotBlank() } ?: Prefs.DEFAULT_X_GRAPHQL_QUERY_ID
             val gqlBase = (graphqlBaseUrlOverride ?: X_GRAPHQL_BASE).trimEnd('/')
