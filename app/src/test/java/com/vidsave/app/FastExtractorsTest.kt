@@ -134,7 +134,7 @@ class FastExtractorsTest {
                     "__typename": "TweetWithVisibilityResults",
                     "tweet": {
                       "legacy": {
-                        "full_text": "Age restricted clip",
+                        "full_text": "Visibility restricted clip",
                         "extended_entities": {
                           "media": [{
                             "video_info": {
@@ -147,7 +147,7 @@ class FastExtractorsTest {
                         }
                       },
                       "core": {
-                        "user_results": { "result": { "legacy": { "screen_name": "adultuser" } } }
+                        "user_results": { "result": { "legacy": { "screen_name": "authuser" } } }
                       }
                     }
                   }
@@ -177,7 +177,7 @@ class FastExtractorsTest {
         )
         val res = runBlocking {
             FastExtractors.extractXPostAllCancellable(
-                rawUrl = "https://x.com/adultuser/status/1890123456789012345",
+                rawUrl = "https://x.com/authuser/status/1890123456789012345",
                 baseUrlOverride = root,
                 xAuth = auth,
                 graphqlQueryId = "QID_42",
@@ -187,7 +187,7 @@ class FastExtractorsTest {
 
         assertEquals(1, res.size)
         assertEquals("https://video.twimg.com/high.mp4", res[0].mediaUrl)
-        assertEquals("adultuser_Age restricted clip", res[0].title)
+        assertEquals("authuser_Visibility restricted clip", res[0].title)
     }
 
     @Test
@@ -208,7 +208,7 @@ class FastExtractorsTest {
         val auth = com.vidsave.app.util.CookieStore.XAuth("t", "c", "auth_token=t; ct0=c")
         val res = runBlocking {
             FastExtractors.extractXPostAllCancellable(
-                rawUrl = "https://x.com/adultuser/status/1890123456789012345",
+                rawUrl = "https://x.com/authuser/status/1890123456789012345",
                 baseUrlOverride = root,
                 xAuth = auth,
                 graphqlQueryId = "OLD_QID",

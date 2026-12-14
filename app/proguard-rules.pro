@@ -1,4 +1,4 @@
-# VidSave 4.5.0 R8 优化与混淆配置
+# VidSave R8 优化与混淆配置
 # 已开启全量代码混淆（移除 -dontobfuscate），并输出 mapping.txt 供 L4 探针核验与堆栈反混淆
 
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable

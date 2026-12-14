@@ -32,13 +32,13 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.13"
-DEFAULT_VERSION_CODE = 105
+DEFAULT_VERSION_NAME = "4.6.14"
+DEFAULT_VERSION_CODE = 106
 ALLOWED_ABI = {"arm64-v8a"}
 REQUIRED_NATIVE_LIBS = [
     "lib/arm64-v8a/libc++_shared.so",
 ]
-EXPECTED_CERT_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
+EXPECTED_CERT_SHA256 = os.environ.get("VS_EXPECTED_CERT_SHA256", "").strip().lower()
 
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
 PROBES = [
@@ -153,8 +153,8 @@ def find_apksigner() -> str | None:
     return candidates[0][1]
 
 
-def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None) -> None:
-    """核验 Release APK 已签名且证书 SHA-256 指纹与锁定指纹一致（fail-closed，必须通过 apksigner）。"""
+def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None, expected_cert_sha256: str = "") -> None:
+    """核验 Release APK 签名完整性，并在配置了期望指纹时校验证书 SHA-256（fail-closed，必须通过 apksigner）。"""
     apksigner = find_apksigner()
     if not apksigner:
         ok(
@@ -172,13 +172,21 @@ def verify_apk_signature(apk_path: str, zip_names: list[str] | None = None) -> N
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     ok(proc.returncode == 0, "apksigner 签名完整性校验通过", output.strip().splitlines()[-1] if output.strip() else "exit != 0")
     digests = [m.replace(":", "").lower() for m in CERT_SHA256_RE.findall(output)]
-    cert_matched = bool(digests) and all(d == EXPECTED_CERT_SHA256 for d in digests)
-    detail = (
-        f"实际={digests} 期望={EXPECTED_CERT_SHA256}"
-        if digests
-        else "未从 apksigner 输出中解析到证书 SHA-256 指纹"
-    )
-    ok(cert_matched, f"Release APK 证书 SHA-256 指纹锁定匹配 ({EXPECTED_CERT_SHA256[:12]}...)", detail)
+    expected = (expected_cert_sha256 or EXPECTED_CERT_SHA256).replace(":", "").strip().lower()
+    if expected:
+        cert_matched = bool(digests) and all(d == expected for d in digests)
+        detail = (
+            f"实际={digests} 期望={expected}"
+            if digests
+            else "未从 apksigner 输出中解析到证书 SHA-256 指纹"
+        )
+        ok(cert_matched, f"Release APK 证书 SHA-256 指纹锁定匹配 ({expected[:12]}...)", detail)
+    else:
+        ok(
+            bool(digests),
+            f"Release APK 证书 SHA-256 已解析（未设置 VS_EXPECTED_CERT_SHA256，跳过严格指纹锁定；当前={digests[0][:12] + '...' if digests else '无'}）",
+            "未从 apksigner 输出中解析到证书 SHA-256 指纹",
+        )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -188,6 +196,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--mapping",
         default=None,
         help="可选 R8 mapping.txt 路径（未指定时默认检测 app/build/outputs/mapping/release/mapping.txt）",
+    )
+    parser.add_argument(
+        "--expected-cert-sha256",
+        default=None,
+        help="可选期望的签名证书 SHA-256 指纹（也可通过环境变量 VS_EXPECTED_CERT_SHA256 指定）",
     )
     return parser.parse_args(argv)
 
@@ -244,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         blob = b"".join(z.read(d) for d in dexes)
 
     # ---------- 2.5 签名与证书 SHA-256 指纹锁定核验
-    verify_apk_signature(APK, names)
+    verify_apk_signature(APK, names, args.expected_cert_sha256 or EXPECTED_CERT_SHA256)
 
     # ---------- 3. 强制读取 R8 mapping.txt 辅助核验混淆后的核心类
     class_map: dict[str, str] = {}

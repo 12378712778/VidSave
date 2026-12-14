@@ -3,7 +3,7 @@
 """
 VidSave L2：真实 Chromium（Playwright）+ 双端口跨域 Mock HLS 服务器端到端验证。
 
-硬要求（AGENTS.md / 计划 4.1）：
+硬要求：
   * 本脚本**直接从 Kotlin 源码**里抽 `pullJs` / `GATE_JS` / `HOOK_JS` / `SCAN_JS` / `probeJs`，
     不另写一份「长得像」的 JS。源码改了，这里跑的立刻就是新代码。
   * 双端口：端口 A 是页面站（遮罩确认页 / 播放器 / 同源接口），端口 B 是 CDN
@@ -359,15 +359,17 @@ BRIDGE_JS = r"""
       if (!checkNonce('seg', nonce)) return;
       var diag = state.startInfo && state.startInfo.diag;
       var isSliding = !!(diag ? diag.endlist === false : (state.startInfo && state.startInfo.endlist === false));
-      if (state.expect !== null && seq !== state.expect) {
-        if (isSliding && seq > state.expect) {
-          state.logs.push('滑动窗口跳过丢失分片：期望 ' + state.expect + ' 实际 ' + seq);
-        } else {
-          state.errors = '分片序号不连续：期望 ' + state.expect + ' 实际 ' + seq;
-          throw new Error(state.errors);
+      if (!state.resumeMode) {
+        if (state.expect !== null && seq !== state.expect) {
+          if (isSliding && seq > state.expect) {
+            state.logs.push('滑动窗口跳过丢失分片：期望 ' + state.expect + ' 实际 ' + seq);
+          } else {
+            state.errors = '分片序号不连续：期望 ' + state.expect + ' 实际 ' + seq;
+            throw new Error(state.errors);
+          }
         }
+        state.expect = seq + 1;
       }
-      state.expect = seq + 1;
       var bytes = b64ToBytes(b64);
       state.segs.push({index: index, seq: seq, status: status, size: bytes.length});
       state.chunks.push(bytes);

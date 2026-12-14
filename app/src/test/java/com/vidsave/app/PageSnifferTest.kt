@@ -61,7 +61,7 @@ class PageSnifferTest {
         serve(
             pad(
                 """
-                <html><head><title>片子</title></head><body>
+                <html><head><title>示例视频</title></head><body>
                 <script>window.__DATA__ = {"playUrl":"https:\/\/cdn.example.com\/hls\/v1\/index.m3u8"};</script>
                 </body></html>
                 """.trimIndent()
@@ -71,7 +71,7 @@ class PageSnifferTest {
         val snap = runBlocking { PageSniffer.fetchCancellable(context, server.url("/v/abc").toString()) }
         val hit = requireNotNull(snap.hit) { "应该嗅到地址：${snap.note}" }
         assertEquals("https://cdn.example.com/hls/v1/index.m3u8", hit.url)
-        assertEquals("片子", hit.title)
+        assertEquals("示例视频", hit.title)
         assertEquals(server.url("/v/abc").toString(), hit.referer)
     }
 

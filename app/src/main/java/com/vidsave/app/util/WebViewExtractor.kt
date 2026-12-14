@@ -62,6 +62,46 @@ object WebViewExtractor {
         val requests: List<String> = emptyList()
     )
 
+    /**
+     * 点掉前置确认遮罩弹窗（如“同意并继续访问”）。
+     * 从最深层的元素往上找，谁第一个同时满足「文本匹配确认词」和「能点」就点谁。
+     */
+    private const val GATE_JS = """
+(function(){
+  function compact(t){ return (t||'').replace(/\s+/g,''); }
+  function visible(el){
+    try{ var r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }catch(e){ return false; }
+  }
+  var RE = /(進入|进入|同意|繼續|继续访问|确认|確認|enter|continue|agree)/i;
+  var clicked = 0;
+  try{
+    var all = document.querySelectorAll('button, a, [role=button], [class*=btn], [class*=enter], [class*=confirm], [class*=agree]');
+    for (var i=0;i<all.length && clicked < 2;i++){
+      var el = all[i];
+      var t = compact(el.textContent);
+      var al = compact(el.getAttribute && (el.getAttribute('aria-label')||el.getAttribute('title')||''));
+      if (!RE.test(t) && !RE.test(al)) continue;
+      if (!visible(el)) continue;
+      var inner = null;
+      try{
+        var kids = el.querySelectorAll('button, a, span, [role=button]');
+        for (var k=0;k<kids.length;k++){
+          var kt = compact(kids[k].textContent);
+          if (kt && RE.test(kt) && visible(kids[k])) { inner = kids[k]; break; }
+        }
+      }catch(e){}
+      var target = inner || el;
+      try{ target.click(); clicked++; }catch(e){}
+      try{
+        var ev = document.createEvent('MouseEvents');
+        ev.initMouseEvent('click', true, true, window, 0, 0, 0, 0, 0, false, false, false, false, 0, null);
+        target.dispatchEvent(ev);
+      }catch(e){}
+    }
+  }catch(e){}
+  return clicked ? ('clicked:'+clicked) : 'none';
+})()
+"""
 
     private const val HOOK_JS = """
 (function(){
@@ -241,7 +281,7 @@ object WebViewExtractor {
 
     internal val TRACKER_OR_AD_HOSTS = listOf(
         "googlesyndication", "doubleclick", "google-analytics", "googletagmanager",
-        "adnet-a", "adnet-b", "adnet-c", "popads", "adserver",
+        "popads", "adserver",
         "facebook.net", "connect.facebook", "hotjar", "clarity.ms", "mc.yandex",
         "hm.baidu.com", "cnzz.com"
     )
@@ -298,7 +338,7 @@ object WebViewExtractor {
 
     /** 纯广告域与广告路径黑名单（供导航拦截与媒体过滤共用） */
     private val AD_NAV_BLOCK_TOKENS = listOf(
-        "playhubconnect", "bkcdn.net", "adnet-a", "adnet-b", "adnet-c", "popads",
+        "popads",
         "doubleclick", "googlesyndication", "adserver",
         "/bn/", "/banner", "/ads/", "/ad/", "-alt.mp4", "advert"
     )
@@ -339,7 +379,7 @@ object WebViewExtractor {
         val p = l.substringBefore('?').substringBefore('#')
         if (NON_MEDIA_CONFIG_EXT.any { p.endsWith(it) }) return 0
         if (hlsOnly) {
-            // rou 一系正片永远是 HLS 流；网页里的 .mp4 全是贴片/横幅广告，直接忽略
+            // 仅 HLS 模式：只匹配 HLS 播放列表，忽略网页内的 .mp4 贴片/横幅广告
             val hasSig = l.contains("auth=") || l.contains("exp=") || l.contains("token=") || l.contains("sign=")
             val isHlsIndex = p.contains("/hls/") && (
                 p.contains("index") || p.contains("master") || p.contains("playlist")
@@ -654,7 +694,7 @@ object WebViewExtractor {
                     if (probeUrls.isNotEmpty()) {
                         runCatching { wv.evaluateJavascript(probeScript, null) }
                     }
-                    // 前置遮罩可能比首次注入晚出现，前 9 秒且页面尚未出现 <video> 时每轮试一次
+                    // 前置遮罩弹窗可能比首次注入晚出现，前 9 秒且页面尚未出现 <video> 时每轮试一次
                     if (!gateClicked && now - startedAt < 9_000) {
                         runCatching {
                             wv.evaluateJavascript(GATE_JS) { r ->

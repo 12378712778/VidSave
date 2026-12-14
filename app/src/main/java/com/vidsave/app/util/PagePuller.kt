@@ -1305,9 +1305,7 @@ object PagePuller {
                         if (u.contains("/stream/") || playlistUrls.any { it.equals(rawUrl, ignoreCase = true) }) {
                             return null
                         }
-                        if (WebViewExtractor.shouldShortCircuitStaticRequest(rawUrl, request.requestHeaders) ||
-                            u.contains("playhubconnect") || u.contains("bkcdn.net")
-                        ) {
+                        if (WebViewExtractor.shouldShortCircuitStaticRequest(rawUrl, request.requestHeaders)) {
                             return WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
                         }
                         return null

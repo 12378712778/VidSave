@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 单任务下载流水线：直连快通道 → yt-dlp / rou 专用通道 → 嗅探兜底。
+ * 单任务下载流水线：直连快通道 → yt-dlp 主通道 → 嗅探兜底。
  *
  * 从原 `DownloadService.runOne` 整体搬出，Service 只保留生命周期与调度，
  * 方便单测和后续替换执行层。
@@ -490,7 +490,7 @@ class DownloadEngine(
     }
 
     /**
-     * 原子交付阶段（P0-2）：
+     * 原子交付阶段：
      * 在真正落盘入库/公开导出前校验取消与暂停状态；一旦加密入库或导出成功，
      * 在 NonCancellable 上下文内立刻标记已交付并清理取消 tombstone，防止并发取消误删 `$vaultId.vse` 或覆写公开历史。
      */

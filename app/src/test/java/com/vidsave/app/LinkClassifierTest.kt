@@ -43,7 +43,7 @@ class LinkClassifierTest {
 
     @Test
     fun l3_majorPlatforms_requireVideoPathAndRejectHomepages() {
-        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://x.com/user/status/2131102671738483010"))
+        assertEquals(VideoConfidence.HIGH, LinkParser.classify("https://x.com/user/status/1234567890123456789"))
         assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://x.com/home"))
         assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://x.com/search?q=kotlin"))
         assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://x.com/elonmusk"))
@@ -83,7 +83,7 @@ class LinkClassifierTest {
 
     @Test
     fun l4_nicheVideoSites_matchBalancedHeuristics() {
-        assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://video.example.org/v/cmskn9glh0"))
+        assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://video.example.org/v/abcdefgh12"))
         assertEquals(VideoConfidence.IGNORE, LinkParser.classify("https://unknown-site.org/watch/9988"))
         assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://unknown-site.org/watch?v=9988"))
         assertEquals(VideoConfidence.LIKELY, LinkParser.classify("https://myvod.example.org/watch/9988"))

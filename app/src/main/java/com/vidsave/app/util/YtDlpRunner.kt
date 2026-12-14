@@ -732,7 +732,7 @@ class YtDlpRunner(private val context: Context) {
 
         raw.contains("ffmpeg", ignoreCase = true) && raw.contains("not", ignoreCase = true) ->
             "这台机的 ffmpeg 二进制跑不起来，所以 yt-dlp 没法自己合并。启动时已经自动切到" +
-                "「分开下 + 本机合并」了；如果还看到这句，把主页左上角那行「合并✗」截图发我。"
+                "「音画分流 + 本机合并」；若仍遇到此提示，反馈问题时请附上主页左上角「合并✗」状态截图。"
 
         else -> raw
     }

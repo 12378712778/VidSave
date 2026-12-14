@@ -16,6 +16,8 @@ keystore.properties
 # 打包产物（体积大，交付时单独放）
 *.apk
 
+# 一次性探测脚本与抓取产物（含第三方二进制，不参与构建）
+_probe/
 tools/__pycache__/
 
 # 本地跑测试时落的临时日志
