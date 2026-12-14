@@ -1,6 +1,6 @@
 # VidSave · 安卓视频下载器
 
-> 当前版本 **4.6.9**（versionCode 101）
+> 当前版本 **4.6.11**（versionCode 103）
 >
 > 自研安卓视频下载与私密播放器，底层下载引擎集成 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 与
 > [youtubedl-android](https://github.com/yausername/youtubedl-android)（`io.github.junkfood02.youtubedl-android:library` / `ffmpeg` 均为 `0.18.1`），
@@ -18,6 +18,16 @@
 | B 站 / YouTube / 1800+ 站点 | 主页粘链接，yt-dlp 原生支持 |
 
 **为什么不用单一开源项目**：`yt-dlp` 的 Telegram extractor 只有 `telegram:embed`，只能下 `t.me` 单条公开帖；公开频道历史通过服务端渲染预览页 `t.me/s/<频道>` 翻页采集后逐条入队。私密频道 / 群组需要 MTProto（API 凭据），未内置。
+
+## v4.6.11 后台电池优化自动权限申请闭环亮点
+
+- **忽略电池优化 / 允许后台耗电自动权限申请**：打通启动阶段与下载前的电池优化白名单自动引导闭环；通过 `Prefs` 持久化防骚扰标记避免反复弹窗打扰，启动权限链按序串联触发，并内置自动化测试环境守卫避免干扰 L3/UI 自动化测试。
+- **三级 ROM 兜底跳转与下载前非阻塞提示**：针对各厂商定制 ROM 的权限页面差异提供三级兜底跳转策略确保可达，并在发起下载前提供非阻塞提示引导开启后台白名单；版本号升级至 `4.6.11`（`versionCode = 103`）。
+
+## v4.6.10 下载引擎稳速与后台保活加固亮点
+
+- **HTTP/2 多连接池+掉速轮换与 epoch 防惊群**：优化下载连接池策略，支持 HTTP/2 多连接池及掉速自动轮换，并引入 epoch 版本号防惊群，避免并发协程在切换连接池时同时重连抖动；收紧分片读超时至 `15s` 以更快止损卡死连接。
+- **后台保活与系统省电协同**：启用静音高权通知渠道 `vidsave_download_v2` 并配合 WakeLock 30 分钟自动续期保障长任务后台稳定运行；新增网络回调防抖减少切网抖动干扰，并提供电池优化白名单原生引导；版本号升级至 `4.6.10`（`versionCode = 102`）。
 
 ## v4.6.9 缓存防误清与 403 限流破锁加固亮点
 
@@ -274,7 +284,7 @@ Release 构建已启用 **fail-fast 签名门禁**，禁止静默回退 debug �
 python3 tools/verify_release.py
 ```
 
-产物位于 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`，核验通过后自动在根目录生成 `VidSave-4.6.9-arm64.apk`。
+产物位于 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`，核验通过后自动在根目录生成 `VidSave-4.6.11-arm64.apk`。
 
 
 ## 自动化验证（四层）
@@ -284,7 +294,7 @@ python3 tools/verify_release.py
 | L1 | `./gradlew testDebugUnitTest --offline` | 18 个主测试类：`DirectDownloaderTest` / `DownloadQueuePersistenceTest` / `DownloadQueueTest` / `FastExtractorsTest` / `HlsDownloaderTest` / `LinkClassifierTest` / `LinkParserTest` / `Mp4MuxPtsTest` / `NetClientTest` / `PagePullerBridgeTest` / `PageSnifferTest` / `CustomAdapterTest` / `StoresTest` / `TelegramChannelTest` / `VaultChunkedTest` / `VaultSecurityTest` / `VideoJsonTest` / `YtDlpRunnerTest` | 不要 |
 | L2 | `python3 tools/test_js_e2e.py` | 直接从 Kotlin 源码抽取注入 JS，在真实 Chromium（Playwright）中验证 HLS/AES-128/滑动窗口/前置遮罩/fetch-XHR 钩子 | 不要（需本机浏览器） |
 | L3 | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | 真 Android WebView 端到端：不可见挂载无穿模、页面内拉流→解密→重封装→校验、VSE3/ExoPlayer 播放 | 要模拟器/真机 |
-| L4 | `python3 tools/verify_release.py` | Release 包 versionCode/versionName（4.6.9 / 101）、arm64-v8a 单架构 ABI 与 `lib/arm64-v8a/libc++_shared.so` 原生库门禁、签名证书 SHA-256 指纹锁定、DEX 探针 + R8 `mapping.txt` 映射核验、SHA-256 | 不要 |
+| L4 | `python3 tools/verify_release.py` | Release 包 versionCode/versionName（4.6.11 / 103）、arm64-v8a 单架构 ABI 与 `lib/arm64-v8a/libc++_shared.so` 原生库门禁、签名证书 SHA-256 指纹锁定、DEX 探针 + R8 `mapping.txt` 映射核验、SHA-256 | 不要 |
 
 ## 已知限制
 

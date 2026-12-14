@@ -1,12 +1,16 @@
 package com.vidsave.app
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CompoundButton
@@ -46,9 +50,47 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val MAX_CLIPBOARD_CHARS = 100 * 1024
+        private const val REQ_PERMISSIONS = 1001
 
         @Volatile
         private var lastHandledClipHash: String? = null
+
+        /**
+         * 判断当前进程是否运行在自动化测试环境中（如 UI Automator / Espresso / Test Harness），
+         * 避免在测试流程中拉起系统原生弹窗遮挡界面。
+         */
+        internal fun isRunningInAutomatedTest(
+            isUserTestHarness: () -> Boolean = {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    runCatching { ActivityManager.isRunningInUserTestHarness() }.getOrDefault(false)
+            },
+            hasInstrumentationRegistry: () -> Boolean = {
+                runCatching {
+                    val cls = Class.forName("androidx.test.platform.app.InstrumentationRegistry")
+                    cls.getMethod("getInstrumentation").invoke(null) != null
+                }.getOrDefault(false)
+            }
+        ): Boolean = runCatching { isUserTestHarness() }.getOrDefault(false) ||
+            runCatching { hasInstrumentationRegistry() }.getOrDefault(false)
+
+        /**
+         * 决策是否应拉起系统“忽略电池优化”授权弹窗。
+         * 仅在 API >= M、非自动化测试、未豁免且未提示过时调用 [markPrompted] 落盘并返回 true。
+         */
+        internal fun shouldRequestBatteryOptimizationExemption(
+            sdkInt: Int = Build.VERSION.SDK_INT,
+            isAutomatedTest: () -> Boolean = { isRunningInAutomatedTest() },
+            isIgnoringBatteryOptimizations: () -> Boolean,
+            alreadyPrompted: () -> Boolean,
+            markPrompted: () -> Unit
+        ): Boolean {
+            if (sdkInt < Build.VERSION_CODES.M) return false
+            if (isAutomatedTest()) return false
+            if (isIgnoringBatteryOptimizations()) return false
+            if (alreadyPrompted()) return false
+            markPrompted()
+            return true
+        }
 
         /**
          * 对外部传入的非本机 http:// 链接默认升级为 https://，
@@ -387,7 +429,86 @@ class MainActivity : AppCompatActivity() {
             need += Manifest.permission.WRITE_EXTERNAL_STORAGE
         }
         if (need.isNotEmpty()) {
-            runCatching { requestPermissions(need.toTypedArray(), 1001) }
+            val requested = runCatching {
+                requestPermissions(need.toTypedArray(), REQ_PERMISSIONS)
+                true
+            }.getOrDefault(false)
+            if (!requested) {
+                b.root.post { maybeRequestBatteryOptimizationExemption() }
+            }
+        } else {
+            b.root.post { maybeRequestBatteryOptimizationExemption() }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERMISSIONS) {
+            b.root.post { maybeRequestBatteryOptimizationExemption() }
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun maybeRequestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        if (isFinishing || isDestroyed) return
+        val shouldPrompt = shouldRequestBatteryOptimizationExemption(
+            sdkInt = Build.VERSION.SDK_INT,
+            isAutomatedTest = { isRunningInAutomatedTest() },
+            isIgnoringBatteryOptimizations = {
+                val pm = getSystemService(PowerManager::class.java)
+                if (pm == null) {
+                    true
+                } else {
+                    runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(true)
+                }
+            },
+            alreadyPrompted = { Prefs.batteryOptPrompted(this) },
+            markPrompted = { Prefs.setBatteryOptPrompted(this, true) }
+        )
+        if (!shouldPrompt) return
+
+        val openedPrimary = runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+            true
+        }.getOrDefault(false)
+        if (openedPrimary) return
+
+        val openedFallback1 = runCatching {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (openedFallback1) return
+
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
+    }
+
+    private fun checkBatteryOptimizationBeforeDownload() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        val ignoring = runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(true)
+        if (ignoring) return
+
+        appendLog("提示：建议允许后台耗电，防止切后台下载变慢")
+        if (!Prefs.batteryOptPrompted(this)) {
+            maybeRequestBatteryOptimizationExemption()
         }
     }
 
@@ -519,6 +640,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dispatchBatchItems(urls: List<String>, needCookieHint: Boolean) {
+        checkBatteryOptimizationBeforeDownload()
         if (needCookieHint) {
             appendLog("提示：X 现在大多要登录态才给高清，建议先点下方 Cookies 导一次")
         }
@@ -534,6 +656,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun enqueueUrl(rawUrl: String) {
+        checkBatteryOptimizationBeforeDownload()
         val url = upgradeHttpToHttps(rawUrl)
         val kind = LinkParser.kindOf(url)
         appendLog("识别为 ${LinkParser.label(kind)}")
@@ -661,6 +784,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         DownloadService.queue.removeTerminal(entry.id)
+        checkBatteryOptimizationBeforeDownload()
         appendLog("已重新加入队列：${entry.title}")
         toast("已重新加入队列")
     }
@@ -801,6 +925,7 @@ class MainActivity : AppCompatActivity() {
                     appendLog("已请求暂停：${holder.latestTitle}")
                 }
                 vb.tvQueueResume.setOnClickListener {
+                    checkBatteryOptimizationBeforeDownload()
                     DownloadService.resumeTask(this, holder.id)
                     appendLog("继续下载：${holder.latestTitle}")
                 }

@@ -353,6 +353,27 @@ object NetClient {
             .build()
 
     /**
+     * 创建独立的单会话 HTTP/2 连接池（供多池并行打破单 TCP 限速与队头阻塞，并支持按需轮换驱逐）。
+     */
+    fun newHttp2Pool(maxIdle: Int = 8, keepAliveSec: Long = 60L): ConnectionPool =
+        ConnectionPool(maxIdle, keepAliveSec, TimeUnit.SECONDS)
+
+    /**
+     * 基于指定 [ConnectionPool] 派生默认 HTTP/2 + HTTP/1.1 协商的超时客户端（不强锁 `Protocol.HTTP_1_1`），
+     * 保留 `client` 的 `dispatcher`、`cachingDns`、`RedirectInterceptor`、TLS/Cookie/重定向与重试策略。
+     */
+    fun withHttp2Pool(
+        pool: ConnectionPool,
+        connectMs: Long = 12_000L,
+        readMs: Long = 15_000L
+    ): OkHttpClient =
+        client.newBuilder()
+            .connectionPool(pool)
+            .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readMs, TimeUnit.MILLISECONDS)
+            .build()
+
+    /**
      * 异步驱逐指定连接池中的全部空闲连接：派发至 OkHttp 调度线程池执行，
      * 避免阻塞调用方锁或触发主线程 `NetworkOnMainThreadException`。
      */

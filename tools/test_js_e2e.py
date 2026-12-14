@@ -359,8 +359,8 @@ BRIDGE_JS = r"""
       if (!checkNonce('seg', nonce)) return;
       var diag = state.startInfo && state.startInfo.diag;
       var isSliding = !!(diag ? diag.endlist === false : (state.startInfo && state.startInfo.endlist === false));
-      // 断点续传（resumeMode）下 Kotlin 侧走 cache 模式：已完成分片已落盘、只补拉缺片，
-      // seq 天然带洞（如 [2,3,5]），因此这里不做连续性断言，也不能推进 expect。
+      // resumeMode（共享 .hls_cache_* 断点续传）下走真实 Kotlin 的 cache 分支：
+      // PagePuller 按 index 落盘并累加 completedIndices，seq 天然带洞，不做连续性强校验。
       if (!state.resumeMode && state.expect !== null && seq !== state.expect) {
         if (isSliding && seq > state.expect) {
           state.logs.push('滑动窗口跳过丢失分片：期望 ' + state.expect + ' 实际 ' + seq);

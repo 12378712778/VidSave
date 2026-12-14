@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -37,6 +38,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicReferenceArray
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -212,6 +214,11 @@ object HlsDownloader {
 
     private const val LARGE_SEG_THRESHOLD_BYTES = 2L * 1024 * 1024
     private const val MIN_ADAPTIVE_CONCURRENCY = 1
+    internal const val MIN_THROTTLE_CONCURRENCY = 2
+    internal const val HTTP2_POOL_COUNT = 3
+    internal const val HTTP2_SOFT_MAX_CONCURRENCY = 6
+    private const val SEG_CONNECT_TIMEOUT_MS = 12_000L
+    private const val SEG_READ_TIMEOUT_MS = 15_000L
     private const val WORKER_STAGGER_DELAY_MS = 180L
     private const val MAX_FORBIDDEN_RETRIES = 4
 
@@ -220,17 +227,166 @@ object HlsDownloader {
     internal var rateLimitCooldownStepsMs: LongArray = longArrayOf(3_000L, 8_000L, 15_000L)
 
     /**
+     * 会话级多连接池 HTTP/2 管理器（默认 3 条独立 TCP 连接池）：
+     * - worker 按 `workerIdx % size` 分发至独立 HTTP/2 连接池，保留浏览器 TLS/H2 指纹的同时打破单 TCP 限速与队头阻塞；
+     * - 支持单槽（worker 掉速/超时）与全池（全局速率衰减）无锁读 + 锁内原子替换并异步驱逐旧池。
+     */
+    internal class Http2PoolGroup(
+        val size: Int = HTTP2_POOL_COUNT,
+        private val poolFactory: () -> ConnectionPool = { NetClient.newHttp2Pool() },
+        private val clientFactory: (ConnectionPool) -> OkHttpClient = { pool ->
+            NetClient.withHttp2Pool(pool, SEG_CONNECT_TIMEOUT_MS, SEG_READ_TIMEOUT_MS)
+        },
+        private val evictPool: (ConnectionPool) -> Unit = { NetClient.evictPoolAsync(it) }
+    ) {
+        private val rotateLock = Any()
+        private val h2Pools = AtomicReferenceArray<ConnectionPool>(size)
+        private val h2Clients = AtomicReferenceArray<OkHttpClient>(size)
+
+        init {
+            require(size > 0) { "HTTP/2 pool count must be > 0" }
+            for (i in 0 until size) {
+                val pool = poolFactory()
+                h2Pools.set(i, pool)
+                h2Clients.set(i, clientFactory(pool))
+            }
+        }
+
+        fun slotFor(workerIdx: Int): Int = Math.floorMod(workerIdx, size)
+
+        fun clientFor(workerIdx: Int): OkHttpClient = h2Clients.get(slotFor(workerIdx))
+
+        fun poolFor(workerIdx: Int): ConnectionPool = h2Pools.get(slotFor(workerIdx))
+
+        fun rotateSlot(workerIdx: Int): ConnectionPool {
+            val slot = slotFor(workerIdx)
+            val oldPool = synchronized(rotateLock) {
+                val newPool = poolFactory()
+                val newClient = clientFactory(newPool)
+                val prev = h2Pools.getAndSet(slot, newPool)
+                h2Clients.set(slot, newClient)
+                prev
+            }
+            evictPool(oldPool)
+            return oldPool
+        }
+
+        fun rotateAll(): List<ConnectionPool> {
+            val oldPools = synchronized(rotateLock) {
+                List(size) { i ->
+                    val newPool = poolFactory()
+                    val newClient = clientFactory(newPool)
+                    val prev = h2Pools.getAndSet(i, newPool)
+                    h2Clients.set(i, newClient)
+                    prev
+                }
+            }
+            oldPools.forEach { evictPool(it) }
+            return oldPools
+        }
+
+        fun evictAll() {
+            val snapshot = synchronized(rotateLock) {
+                List(size) { i -> h2Pools.get(i) }
+            }
+            snapshot.forEach { evictPool(it) }
+        }
+    }
+
+    /**
+     * 自适应并发与节流控制器：
+     * - `dynamicLimit == 1` 时连续成功 2 片即升到 2 路，快速脱离单路串行瓶颈；
+     * - 切入 HTTP/2 降级模式后软上限压至 6 路，避免高频冲刺反复触发 403；
+     * - 普通超时/截断（[onSegThrottle]）每次仅 `-1` 路且保留下限 2 路（仅 403/429 限流允许降到 1 路）。
+     */
+    internal class AdaptiveConcurrencyController(
+        val dynamicLimit: AtomicInteger,
+        private val maxConcurrencyCap: Int,
+        private val isHttp2Fallback: () -> Boolean,
+        private val onThrottleEvict: (workerIdx: Int) -> Unit,
+        private val clockMs: () -> Long = { monoMs() }
+    ) {
+        private val consecutiveOk = AtomicInteger(0)
+        private val startMonoMs = clockMs()
+        private val lastAdjustMs = AtomicLong(startMonoMs)
+        private val lastThrottleEvictMs = AtomicLong(startMonoMs - 5_000L)
+        private val observedSegBytes = AtomicLong(0L)
+        private val observedSegCount = AtomicInteger(0)
+
+        fun onSegSuccess(segBytes: Long) {
+            val totalObsBytes = observedSegBytes.addAndGet(segBytes.coerceAtLeast(0L))
+            val obsCount = observedSegCount.incrementAndGet()
+            val avgSegBytes = totalObsBytes / obsCount
+            val observedLarge = obsCount >= 3 && avgSegBytes >= LARGE_SEG_THRESHOLD_BYTES
+            val baseCap = if (observedLarge || segBytes >= LARGE_SEG_THRESHOLD_BYTES) {
+                LARGE_SEG_MAX_CONCURRENCY
+            } else {
+                maxConcurrencyCap
+            }
+            val useH2 = isHttp2Fallback()
+            val curCap = if (useH2) minOf(baseCap, HTTP2_SOFT_MAX_CONCURRENCY) else baseCap
+            if (observedLarge || useH2) {
+                while (true) {
+                    val cur = dynamicLimit.get()
+                    if (cur <= curCap) break
+                    if (dynamicLimit.compareAndSet(cur, curCap)) break
+                }
+            }
+            val curLimit = dynamicLimit.get()
+            val okCount = consecutiveOk.incrementAndGet()
+            if (curLimit == MIN_ADAPTIVE_CONCURRENCY) {
+                if (okCount >= 2 && curLimit < curCap) {
+                    val now = clockMs()
+                    consecutiveOk.set(0)
+                    if (dynamicLimit.compareAndSet(MIN_ADAPTIVE_CONCURRENCY, minOf(curCap, 2))) {
+                        lastAdjustMs.set(now)
+                    }
+                }
+            } else if (okCount >= 4) {
+                val now = clockMs()
+                val prevAdj = lastAdjustMs.get()
+                if ((now - prevAdj).coerceAtLeast(0L) >= 2_500L && lastAdjustMs.compareAndSet(prevAdj, now)) {
+                    consecutiveOk.set(0)
+                    val cur = dynamicLimit.get()
+                    if (cur < curCap) {
+                        dynamicLimit.compareAndSet(cur, minOf(curCap, cur + 2))
+                    }
+                }
+            }
+        }
+
+        fun onSegThrottle(workerIdx: Int = -1) {
+            consecutiveOk.set(0)
+            val now = clockMs()
+            val prevEv = lastThrottleEvictMs.get()
+            if ((now - prevEv).coerceAtLeast(0L) >= 5_000L && lastThrottleEvictMs.compareAndSet(prevEv, now)) {
+                onThrottleEvict(workerIdx)
+            }
+            val prevAdj = lastAdjustMs.get()
+            if ((now - prevAdj).coerceAtLeast(0L) >= 1_200L && lastAdjustMs.compareAndSet(prevAdj, now)) {
+                val cur = dynamicLimit.get()
+                if (cur > MIN_THROTTLE_CONCURRENCY) {
+                    dynamicLimit.compareAndSet(cur, maxOf(MIN_THROTTLE_CONCURRENCY, cur - 1))
+                }
+            }
+        }
+    }
+
+    /**
      * 会话级 403/429 限流恢复协调器：
      * - 全局冷却屏障（rateLimitUntilMonoMs，严格基于 System.nanoTime()，兼容纯 JVM 单测）；
+     * - 纪元号（epoch）防惊群竞态：每次 403/429 递增 epoch，无锁分支 onSuccess(reqEpoch) 仅当
+     *   epoch 未变化时才允许清零冷却/阶梯，彻底杜绝在途老请求 200 误清新建冷却屏障；
      * - 会话级 403 探测阶梯（0=原头, 1=HTTP/2, 2=HTTP/2+裁Referer, 3=HTTP/2+裁Referer+去Origin），
      *   任意分片成功时归零探测阶梯与熔断计数，同时保留已生效的降级策略供后续分片直接沿用；
      * - 进入限流串行模式时通过 serialGate 串行化「冷却等待 -> 读取阶梯 -> 单次请求 -> 推进状态」，
      *   杜绝多 worker 惊群连发或重复撞同一阶梯导致提前熔断。
      */
-    private class SessionRateLimiter(
+    internal class SessionRateLimiter(
         private val dynamicLimit: AtomicInteger,
         private val onLog: (String) -> Unit
     ) {
+        val epoch = AtomicLong(0L)
         val rateLimitUntilMonoMs = AtomicLong(0L)
         val consecutiveForbidden = AtomicInteger(0)
         val forbiddenProbeStage = AtomicInteger(0)
@@ -260,7 +416,10 @@ object HlsDownloader {
             return serialGate.withLock { block() }
         }
 
-        fun onSuccess(usedTrimmedReferer: Boolean = false, droppedOrigin: Boolean = false) {
+        /**
+         * 仅在持有 serialGate 锁时调用：串行探测成功后直接清零限流状态。
+         */
+        fun onSuccessLocked(usedTrimmedReferer: Boolean = false, droppedOrigin: Boolean = false) {
             if (usedTrimmedReferer) preferTrimmedReferer.set(true)
             if (droppedOrigin) preferDropOrigin.set(true)
             consecutiveForbidden.set(0)
@@ -269,13 +428,37 @@ object HlsDownloader {
             rateLimitUntilMonoMs.set(0L)
         }
 
-        fun onRateLimited429(): Long = advanceCooldown()
+        /**
+         * 无锁分支成功回调：仅当 [reqEpoch] 与当前 [epoch] 一致时才允许清零状态，
+         * 防止在途老请求返回 200 把新触发的 403/429 冷却屏障清零。
+         */
+        fun onSuccess(
+            reqEpoch: Long,
+            usedTrimmedReferer: Boolean = false,
+            droppedOrigin: Boolean = false
+        ): Boolean {
+            if (usedTrimmedReferer) preferTrimmedReferer.set(true)
+            if (droppedOrigin) preferDropOrigin.set(true)
+            if (epoch.get() != reqEpoch) return false
+            consecutiveForbidden.set(0)
+            forbiddenProbeStage.set(0)
+            cooldownStep.set(0)
+            rateLimitUntilMonoMs.set(0L)
+            return true
+        }
+
+        fun onRateLimited429(): Long {
+            epoch.incrementAndGet()
+            dropConcurrencyFor403()
+            return advanceCooldown()
+        }
 
         /**
          * 仅在持有 serialGate 锁时调用（或经 [recordForbidden] 加锁后调用）：
          * 统一推进并发降档、会话级探测阶梯与全局冷却屏障。
          */
         fun onForbiddenLocked(observedStage: Int, deletedRangeTmp: Boolean): Long {
+            epoch.incrementAndGet()
             dropConcurrencyFor403()
             consecutiveForbidden.incrementAndGet()
             val now = monoMs()
@@ -288,7 +471,7 @@ object HlsDownloader {
                 if (forbiddenProbeStage.compareAndSet(curStage, nextStage)) {
                     stageAdvanced = true
                     if (nextStage >= 1 && useHttp2Fallback.compareAndSet(false, true)) {
-                        onLog("连续遇 HTTP 403，切回 HTTP/2 共享连接池探测恢复…")
+                        onLog("连续遇 HTTP 403，切回 HTTP/2 多连接池探测恢复…")
                     }
                 }
             }
@@ -1068,12 +1251,7 @@ object HlsDownloader {
             val maxConcurrencyCap = if (isLargeSeg) LARGE_SEG_MAX_CONCURRENCY else MAX_ADAPTIVE_CONCURRENCY
             val dynamicLimit = AtomicInteger(initialConcurrency)
             val activeWorkers = AtomicInteger(0)
-            val consecutiveOk = AtomicInteger(0)
             val startMonoMs = monoMs()
-            val lastAdjustMs = AtomicLong(startMonoMs)
-            val lastThrottleEvictMs = AtomicLong(startMonoMs - 5_000L)
-            val observedSegBytes = AtomicLong(0L)
-            val observedSegCount = AtomicInteger(0)
 
             if (reusedCount > 0) {
                 onLog(
@@ -1094,8 +1272,10 @@ object HlsDownloader {
             var lastEmittedDone = reusedCount
             var lastEmittedBytes = reusedBytes
             val activePool = AtomicReference(NetClient.newHttp1Pool())
-            val activeClient = AtomicReference(NetClient.withHttp1Pool(activePool.get(), 12_000L, 45_000L))
-            val http2Client = NetClient.withTimeouts(12_000L, 45_000L)
+            val activeClient = AtomicReference(
+                NetClient.withHttp1Pool(activePool.get(), SEG_CONNECT_TIMEOUT_MS, SEG_READ_TIMEOUT_MS)
+            )
+            val h2PoolGroup = Http2PoolGroup()
             val rateLimiter = SessionRateLimiter(dynamicLimit = dynamicLimit, onLog = onLog)
             val rotateLock = Any()
             val strippedLogged = AtomicBoolean(false)
@@ -1104,16 +1284,38 @@ object HlsDownloader {
             val firstFailHttpCode = AtomicInteger(0)
             val aborted = AtomicBoolean(false)
 
-            fun rotateSessionPool() {
-                val oldPool = synchronized(rotateLock) {
-                    val newPool = NetClient.newHttp1Pool()
-                    val newClient = NetClient.withHttp1Pool(newPool, 12_000L, 45_000L)
-                    val prev = activePool.getAndSet(newPool)
-                    activeClient.set(newClient)
-                    prev
+            val concurrencyController = AdaptiveConcurrencyController(
+                dynamicLimit = dynamicLimit,
+                maxConcurrencyCap = maxConcurrencyCap,
+                isHttp2Fallback = { rateLimiter.useHttp2Fallback.get() },
+                onThrottleEvict = { workerIdx ->
+                    if (rateLimiter.useHttp2Fallback.get()) {
+                        if (workerIdx >= 0) {
+                            h2PoolGroup.rotateSlot(workerIdx)
+                        } else {
+                            h2PoolGroup.rotateAll()
+                        }
+                    } else {
+                        NetClient.evictPoolAsync(activePool.get())
+                    }
                 }
-                NetClient.evictPoolAsync(oldPool)
-                onLog("速率持续衰减，已轮换 HTTP/1.1 连接池")
+            )
+
+            fun rotateSessionPool() {
+                if (rateLimiter.useHttp2Fallback.get()) {
+                    h2PoolGroup.rotateAll()
+                    onLog("速率持续衰减，已轮换 HTTP/2 多连接池")
+                } else {
+                    val oldPool = synchronized(rotateLock) {
+                        val newPool = NetClient.newHttp1Pool()
+                        val newClient = NetClient.withHttp1Pool(newPool, SEG_CONNECT_TIMEOUT_MS, SEG_READ_TIMEOUT_MS)
+                        val prev = activePool.getAndSet(newPool)
+                        activeClient.set(newClient)
+                        prev
+                    }
+                    NetClient.evictPoolAsync(oldPool)
+                    onLog("速率持续衰减，已轮换 HTTP/1.1 连接池")
+                }
             }
 
             fun emitProgress(force: Boolean = false) {
@@ -1150,54 +1352,8 @@ object HlsDownloader {
                     val pct = emitDone * 100f / total
                     onProgress(pct, -1L, "[download] HLS $emitDone/$total · ${FormatUtil.humanSize(emitBytes)} · $speed · ${emitConc}路")
                 }
-                if (shouldRotate && !rateLimiter.useHttp2Fallback.get()) {
+                if (shouldRotate) {
                     rotateSessionPool()
-                }
-            }
-
-            fun onSegSuccess(segBytes: Long) {
-                val totalObsBytes = observedSegBytes.addAndGet(segBytes.coerceAtLeast(0L))
-                val obsCount = observedSegCount.incrementAndGet()
-                val avgSegBytes = totalObsBytes / obsCount
-                val observedLarge = obsCount >= 3 && avgSegBytes >= LARGE_SEG_THRESHOLD_BYTES
-                val curCap = if (observedLarge || segBytes >= LARGE_SEG_THRESHOLD_BYTES) {
-                    LARGE_SEG_MAX_CONCURRENCY
-                } else {
-                    maxConcurrencyCap
-                }
-                if (observedLarge) {
-                    while (true) {
-                        val cur = dynamicLimit.get()
-                        if (cur <= LARGE_SEG_MAX_CONCURRENCY) break
-                        if (dynamicLimit.compareAndSet(cur, LARGE_SEG_MAX_CONCURRENCY)) break
-                    }
-                }
-                if (consecutiveOk.incrementAndGet() >= 4) {
-                    val now = monoMs()
-                    val prevAdj = lastAdjustMs.get()
-                    if ((now - prevAdj).coerceAtLeast(0L) >= 2_500L && lastAdjustMs.compareAndSet(prevAdj, now)) {
-                        consecutiveOk.set(0)
-                        val cur = dynamicLimit.get()
-                        if (cur < curCap) {
-                            dynamicLimit.compareAndSet(cur, minOf(curCap, cur + 2))
-                        }
-                    }
-                }
-            }
-
-            fun onSegThrottle() {
-                consecutiveOk.set(0)
-                val now = monoMs()
-                val prevEv = lastThrottleEvictMs.get()
-                if ((now - prevEv).coerceAtLeast(0L) >= 5_000L && lastThrottleEvictMs.compareAndSet(prevEv, now)) {
-                    NetClient.evictPoolAsync(activePool.get())
-                }
-                val prevAdj = lastAdjustMs.get()
-                if ((now - prevAdj).coerceAtLeast(0L) >= 1_200L && lastAdjustMs.compareAndSet(prevAdj, now)) {
-                    val cur = dynamicLimit.get()
-                    if (cur > MIN_ADAPTIVE_CONCURRENCY) {
-                        dynamicLimit.compareAndSet(cur, maxOf(MIN_ADAPTIVE_CONCURRENCY, cur - 2))
-                    }
                 }
             }
 
@@ -1273,9 +1429,9 @@ object HlsDownloader {
                                                     sessionBytes.addAndGet(delta)
                                                     emitProgress(false)
                                                 },
-                                                onThrottle = { onSegThrottle() },
-                                                clientProvider = {
-                                                    if (rateLimiter.useHttp2Fallback.get()) http2Client else activeClient.get()
+                                                onThrottle = { concurrencyController.onSegThrottle(workerIdx) },
+                                                clientProvider = { useH2 ->
+                                                    if (useH2) h2PoolGroup.clientFor(workerIdx) else activeClient.get()
                                                 },
                                                 rateLimiter = rateLimiter,
                                                 isAborted = { aborted.get() }
@@ -1294,8 +1450,7 @@ object HlsDownloader {
                                                 aborted.set(true)
                                                 return@async false
                                             }
-                                            rateLimiter.onSuccess()
-                                            onSegSuccess(res.bytesWritten)
+                                            concurrencyController.onSegSuccess(res.bytesWritten)
                                             if (res.strippedDiff > 0 && strippedLogged.compareAndSet(false, true)) {
                                                 onLog("检测到伪装图片头，已自动对齐 TS 包（剥离 ${res.strippedDiff} 字节）")
                                             }
@@ -1319,6 +1474,7 @@ object HlsDownloader {
                     }
                 } finally {
                     NetClient.evictPoolAsync(activePool.get())
+                    h2PoolGroup.evictAll()
                 }
             }
 
@@ -2220,7 +2376,13 @@ object HlsDownloader {
         stripFakeTs: Boolean,
         onChunkBytes: (Long) -> Unit,
         onThrottle: () -> Unit = {},
-        clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(12_000L, 45_000L) },
+        clientProvider: (useHttp2: Boolean) -> OkHttpClient = { useH2 ->
+            if (useH2) {
+                NetClient.withTimeouts(SEG_CONNECT_TIMEOUT_MS, SEG_READ_TIMEOUT_MS)
+            } else {
+                NetClient.withHttp1Timeouts(SEG_CONNECT_TIMEOUT_MS, SEG_READ_TIMEOUT_MS)
+            }
+        },
         rateLimiter: SessionRateLimiter? = null,
         isAborted: () -> Boolean = { false }
     ): StreamSegResult {
@@ -2246,6 +2408,7 @@ object HlsDownloader {
             var useTrimmedRef = false
             var includeOrigin = true
             var handledInSerialGate = false
+            var reqEpoch = 0L
 
             val useSerialGate = rateLimiter != null &&
                 (inForbiddenProbe || forbiddenRetries > 0 || rateLimiter.needsSerialGate())
@@ -2262,6 +2425,7 @@ object HlsDownloader {
                         useTrimmedRef = (observedStage >= 2) || rateLimiter.preferTrimmedReferer.get()
                         includeOrigin = !((observedStage >= 3) || rateLimiter.preferDropOrigin.get())
                         val effectiveReferer = if (useTrimmedRef) trimmedReferer else referer
+                        val useHttp2 = rateLimiter.useHttp2Fallback.get()
                         val res = downloadSegToFileOnce(
                             seg = seg,
                             target = target,
@@ -2271,12 +2435,13 @@ object HlsDownloader {
                             stripFakeTs = stripFakeTs,
                             onChunkBytes = onChunkBytes,
                             forceNewConn = needFreshConn,
+                            useHttp2 = useHttp2,
                             includeOrigin = includeOrigin,
-                            clientProvider = clientProvider
+                            clientProvider = { clientProvider(useHttp2) }
                         )
                         when {
                             res.ok -> {
-                                rateLimiter.onSuccess(
+                                rateLimiter.onSuccessLocked(
                                     usedTrimmedReferer = useTrimmedRef,
                                     droppedOrigin = !includeOrigin
                                 )
@@ -2299,10 +2464,12 @@ object HlsDownloader {
             } else {
                 rateLimiter?.awaitCooldown(isAborted)
                 if (isAborted()) break
+                reqEpoch = rateLimiter?.epoch?.get() ?: 0L
                 observedStage = rateLimiter?.forbiddenProbeStage?.get() ?: 0
                 useTrimmedRef = (observedStage >= 2) || (rateLimiter?.preferTrimmedReferer?.get() == true)
                 includeOrigin = !((observedStage >= 3) || (rateLimiter?.preferDropOrigin?.get() == true))
                 val effectiveReferer = if (useTrimmedRef) trimmedReferer else referer
+                val useHttp2 = rateLimiter?.useHttp2Fallback?.get() == true
                 last = downloadSegToFileOnce(
                     seg = seg,
                     target = target,
@@ -2312,13 +2479,15 @@ object HlsDownloader {
                     stripFakeTs = stripFakeTs,
                     onChunkBytes = onChunkBytes,
                     forceNewConn = needFreshConn,
+                    useHttp2 = useHttp2,
                     includeOrigin = includeOrigin,
-                    clientProvider = clientProvider
+                    clientProvider = { clientProvider(useHttp2) }
                 )
             }
             if (last.ok) {
                 if (!handledInSerialGate) {
                     rateLimiter?.onSuccess(
+                        reqEpoch = reqEpoch,
                         usedTrimmedReferer = useTrimmedRef,
                         droppedOrigin = !includeOrigin
                     )
@@ -2395,8 +2564,9 @@ object HlsDownloader {
         stripFakeTs: Boolean,
         onChunkBytes: (Long) -> Unit,
         forceNewConn: Boolean = false,
+        useHttp2: Boolean = false,
         includeOrigin: Boolean = true,
-        clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(12_000L, 45_000L) }
+        clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(SEG_CONNECT_TIMEOUT_MS, SEG_READ_TIMEOUT_MS) }
     ): StreamSegResult {
         currentCoroutineContext().ensureActive()
         val tmp = File(target.parentFile, "${target.name}.tmp")
@@ -2431,7 +2601,7 @@ object HlsDownloader {
                 sentRangeStart = existingOffset
                 reqBuilder.header("Range", "bytes=$existingOffset-")
             }
-            if (forceNewConn) {
+            if (forceNewConn && !useHttp2) {
                 reqBuilder.header("Connection", "close")
             }
             NetClient.useCancellable(reqBuilder.build(), clientProvider()) { resp ->
@@ -2694,7 +2864,7 @@ object HlsDownloader {
                                 written += n
                                 deltaThisAttempt += n
                                 unflushBytes += n
-                                if (unflushBytes >= 128 * 1024L) {
+                                if (unflushBytes >= 256 * 1024L) {
                                     if (wPos > 0) {
                                         fos.write(writeBuf, 0, wPos)
                                         wPos = 0

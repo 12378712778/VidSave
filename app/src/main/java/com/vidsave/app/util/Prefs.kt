@@ -20,6 +20,7 @@ object Prefs {
     private const val K_QUALITY_PREF = "quality_pref"
     private const val K_PLAYER_SPEED = "player_speed"
     private const val K_PLAYER_AUTO_NEXT = "player_auto_next"
+    internal const val K_BATTERY_OPT_PROMPTED = "battery_opt_prompted"
 
     const val SORT_TIME = "time"
     const val SORT_SIZE = "size"
@@ -125,6 +126,14 @@ object Prefs {
 
     fun setPlayerAutoNext(context: Context, enabled: Boolean) {
         p(context).edit().putBoolean(K_PLAYER_AUTO_NEXT, enabled).apply()
+    }
+
+    /** 是否已弹过系统忽略电池优化授权弹窗（默认 false） */
+    fun batteryOptPrompted(ctx: Context): Boolean =
+        p(ctx).getBoolean(K_BATTERY_OPT_PROMPTED, false)
+
+    fun setBatteryOptPrompted(ctx: Context, value: Boolean) {
+        p(ctx).edit().putBoolean(K_BATTERY_OPT_PROMPTED, value).apply()
     }
 
     /** 私密空间列表排序方式：time / size / name */

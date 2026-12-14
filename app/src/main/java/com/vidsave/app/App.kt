@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class App : Application() {
 
@@ -49,6 +50,7 @@ class App : Application() {
 
     private val enginesBooted = AtomicBoolean(false)
     private var startedActivities = 0
+    private val networkTracker = NetworkSwitchTracker<Network>()
 
     override fun onCreate() {
         super.onCreate()
@@ -116,13 +118,17 @@ class App : Application() {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    NetClient.clearDnsCache()
-                    NetClient.evictAllIdleAsync()
+                    if (networkTracker.onAvailable(network)) {
+                        NetClient.clearDnsCache()
+                        NetClient.evictAllIdleAsync()
+                    }
                 }
 
                 override fun onLost(network: Network) {
-                    NetClient.clearDnsCache()
-                    NetClient.evictAllIdleAsync()
+                    if (networkTracker.onLost(network)) {
+                        NetClient.clearDnsCache()
+                        NetClient.evictAllIdleAsync()
+                    }
                 }
             })
         }.onFailure {
@@ -208,6 +214,30 @@ class App : Application() {
                 FfmpegCheck.markReady()
                 engineState.value = "ERR: ${e.message ?: e.javaClass.simpleName}"
             }
+        }
+    }
+}
+
+/**
+ * 追踪当前活跃网络并仅在真正发生网络切换或当前活跃网络断开时触发清理，
+ * 过滤首次注册、同一网络重复 onAvailable 及后台副卡/旧网络 onLost 抖动。
+ */
+internal class NetworkSwitchTracker<T : Any> {
+    private val activeRef = AtomicReference<T?>(null)
+
+    val activeNetwork: T?
+        get() = activeRef.get()
+
+    fun onAvailable(network: T): Boolean {
+        val prev = activeRef.getAndSet(network)
+        return prev != null && prev != network
+    }
+
+    fun onLost(network: T): Boolean {
+        while (true) {
+            val cur = activeRef.get()
+            if (cur == null || cur != network) return false
+            if (activeRef.compareAndSet(cur, null)) return true
         }
     }
 }

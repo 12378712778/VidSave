@@ -1,6 +1,12 @@
 package com.vidsave.app
 
 import com.vidsave.app.util.HlsDownloader
+import java.util.concurrent.atomic.AtomicLong
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertNotSame
+import okhttp3.Protocol
+import okhttp3.ConnectionPool
+import com.vidsave.app.util.NetClient
 import com.vidsave.app.util.Prefs
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
@@ -1466,5 +1472,190 @@ class HlsDownloaderTest {
         assertFalse(legacyMeta.hasKey)
         assertEquals("", legacyMeta.mapUrl)
         assertEquals("none", legacyMeta.byteRange)
+    }
+
+    @Test
+    fun sessionRateLimiter_epochProtectsCooldownAndStageFromStaleSuccess() {
+        HlsDownloader.rateLimitCooldownStepsMs = longArrayOf(500L, 1_000L, 2_000L)
+        val dynamicLimit = AtomicInteger(6)
+        val logs = ArrayList<String>()
+        val limiter = HlsDownloader.SessionRateLimiter(dynamicLimit = dynamicLimit, onLog = { logs += it })
+
+        val reqEpoch = limiter.epoch.get()
+        assertEquals(0L, reqEpoch)
+
+        // 记录 reqEpoch 后发生 403，推进 epoch、探测阶梯并建立冷却屏障
+        val waitMs = limiter.onForbiddenLocked(observedStage = 0, deletedRangeTmp = false)
+        assertTrue("403 应建立正冷却时间", waitMs > 0L)
+        assertTrue("403 应推进 epoch", limiter.epoch.get() > reqEpoch)
+        assertEquals(1, limiter.consecutiveForbidden.get())
+        assertEquals(1, limiter.forbiddenProbeStage.get())
+        assertTrue("stage>=1 应切入 HTTP/2 降级", limiter.useHttp2Fallback.get())
+        val cooldownBeforeStale = limiter.rateLimitUntilMonoMs.get()
+        assertTrue("冷却截止时间戳应已设置", cooldownBeforeStale > 0L)
+
+        // 在途老请求携带旧 reqEpoch 返回 200：绝不能清零冷却时间、连续 403 计数或探测阶梯
+        val clearedByStale = limiter.onSuccess(reqEpoch = reqEpoch)
+        assertFalse("旧 epoch 的 onSuccess 不应清零限流状态", clearedByStale)
+        assertEquals("冷却屏障不得被旧请求清零", cooldownBeforeStale, limiter.rateLimitUntilMonoMs.get())
+        assertEquals("consecutiveForbidden 不得被旧请求清零", 1, limiter.consecutiveForbidden.get())
+        assertEquals("forbiddenProbeStage 不得被旧请求清零", 1, limiter.forbiddenProbeStage.get())
+
+        // 429 同样推进 epoch 并允许将并发降至 1 路
+        val epochBefore429 = limiter.epoch.get()
+        limiter.onRateLimited429()
+        assertTrue("429 应推进 epoch", limiter.epoch.get() > epochBefore429)
+        assertEquals("429 限流应允许并发降到 1 路", 1, dynamicLimit.get())
+        assertFalse("过期的 epochBefore429 不应清零 429 冷却", limiter.onSuccess(reqEpoch = epochBefore429))
+
+        // 使用最新 epoch 调用 onSuccess 才能正常清零
+        val latestEpoch = limiter.epoch.get()
+        val clearedByLatest = limiter.onSuccess(reqEpoch = latestEpoch)
+        assertTrue("最新 epoch 的 onSuccess 应正常清零", clearedByLatest)
+        assertEquals(0, limiter.consecutiveForbidden.get())
+        assertEquals(0, limiter.forbiddenProbeStage.get())
+        assertEquals(0L, limiter.rateLimitUntilMonoMs.get())
+    }
+
+    @Test
+    fun http2MultiPoolDispatchRotationNoConnectionClose_andAdaptiveConcurrencyRules() = runBlocking {
+        // 1. 验证 Http2PoolGroup：3 池按 workerIdx % 3 分发、默认保留 HTTP/2 协商、读超时 15s、单槽与全池轮换均驱逐旧池
+        val evictedPools = ArrayList<ConnectionPool>()
+        val h2Group = HlsDownloader.Http2PoolGroup(
+            size = HlsDownloader.HTTP2_POOL_COUNT,
+            evictPool = { evictedPools += it }
+        )
+        assertEquals(3, h2Group.size)
+
+        val c0 = h2Group.clientFor(0)
+        val c1 = h2Group.clientFor(1)
+        val c2 = h2Group.clientFor(2)
+        assertNotSame(c0, c1)
+        assertNotSame(c1, c2)
+        assertNotSame(c0, c2)
+        assertSame("workerIdx=3 应映射到 slot 0", c0, h2Group.clientFor(3))
+        assertSame("workerIdx=4 应映射到 slot 1", c1, h2Group.clientFor(4))
+        assertSame("workerIdx=5 应映射到 slot 2", c2, h2Group.clientFor(5))
+
+        val p0 = h2Group.poolFor(0)
+        val p1 = h2Group.poolFor(1)
+        val p2 = h2Group.poolFor(2)
+        assertNotSame(p0, p1)
+        assertNotSame(p1, p2)
+        assertEquals("分片读超时应收紧为 15_000ms", 15_000, c0.readTimeoutMillis)
+        assertTrue("H2 客户端必须保留 HTTP/2 协议协商", c0.protocols.contains(Protocol.HTTP_2))
+        val h1Client = NetClient.withHttp1Pool(NetClient.newHttp1Pool(), 12_000L, 15_000L)
+        assertEquals(listOf(Protocol.HTTP_1_1), h1Client.protocols)
+
+        // 单槽掉速轮换（workerIdx=4 -> slot 1）
+        val rotatedOld1 = h2Group.rotateSlot(4)
+        assertSame(p1, rotatedOld1)
+        assertNotSame("slot 1 client 应已替换", c1, h2Group.clientFor(1))
+        assertNotSame("slot 1 pool 应已替换", p1, h2Group.poolFor(1))
+        assertSame("未轮换的 slot 0 应保持不变", c0, h2Group.clientFor(0))
+        assertSame("未轮换的 slot 2 应保持不变", c2, h2Group.clientFor(2))
+        assertEquals(listOf(p1), evictedPools)
+
+        // 全池轮换应替换全部 3 个槽位并驱逐全部旧池
+        val beforeRotateAll = listOf(h2Group.poolFor(0), h2Group.poolFor(1), h2Group.poolFor(2))
+        val rotatedAllOld = h2Group.rotateAll()
+        assertEquals(beforeRotateAll, rotatedAllOld)
+        for (slot in 0 until 3) {
+            assertNotSame("全池轮换后 slot $slot 应为新池", beforeRotateAll[slot], h2Group.poolFor(slot))
+        }
+        assertEquals(4, evictedPools.size)
+        h2Group.evictAll()
+        assertEquals(7, evictedPools.size)
+
+        // 2. MockWebServer 端到端验证：切入 HTTP/2 降级后即便触发重试（needFreshConn=true）也绝不携带 Connection: close
+        val seg0 = ByteArray(188 * 2) { idx -> if (idx % 188 == 0) 0x47 else 0x31 }
+        val seg1 = ByteArray(188 * 2) { idx -> if (idx % 188 == 0) 0x47 else 0x32 }
+        val s0Attempt = AtomicInteger(0)
+        val connHeadersAfterH2 = java.util.Collections.synchronizedList(ArrayList<String?>())
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/hls/h2noclose/index.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXTINF:4.0,
+                        s0.ts
+                        #EXTINF:4.0,
+                        s1.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/hls/h2noclose/s0.ts" -> {
+                        val n = s0Attempt.incrementAndGet()
+                        if (n >= 2) {
+                            connHeadersAfterH2 += request.getHeader("Connection")
+                        }
+                        when (n) {
+                            1 -> MockResponse().setResponseCode(403) // 触发 useHttp2Fallback=true 与 needFreshConn=true
+                            2 -> MockResponse().setResponseCode(500) // H2 模式下再触发 onThrottle 与 needFreshConn=true
+                            else -> MockResponse().setResponseCode(200).setBody(Buffer().write(seg0))
+                        }
+                    }
+                    "/hls/h2noclose/s1.ts" -> MockResponse().setResponseCode(200).setBody(Buffer().write(seg1))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val outFile = HlsDownloader.download(
+            playlistUrl = server.url("/hls/h2noclose/index.m3u8").toString(),
+            referer = "https://cdn.example.com/watch/h2test",
+            cookie = null,
+            outDir = outDir,
+            baseName = "h2_no_conn_close",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> },
+            sourceKey = "track1_h2_no_conn_close"
+        )
+        assertNotNull("切入 HTTP/2 并经历 500 重试后应下载成功：${logs.joinToString()}", outFile)
+        assertArrayEquals(seg0 + seg1, outFile!!.readBytes())
+        assertTrue("切入 HTTP/2 后应至少观测到 2 次重试请求", connHeadersAfterH2.size >= 2)
+        assertTrue(
+            "HTTP/2 模式下严禁发送 Connection: close 请求头，实际=$connHeadersAfterH2",
+            connHeadersAfterH2.none { it.equals("close", ignoreCase = true) }
+        )
+
+        // 3. 验证 AdaptiveConcurrencyController：1 路连续 2 片升 2 路、H2 软上限 6 路、onSegThrottle 每次 -1 且下限 2 路
+        val fakeNowMs = AtomicLong(10_000L)
+        val h2FallbackFlag = AtomicBoolean(true)
+        val dynLimit = AtomicInteger(1)
+        val throttleEvictWorkers = ArrayList<Int>()
+        val controller = HlsDownloader.AdaptiveConcurrencyController(
+            dynamicLimit = dynLimit,
+            maxConcurrencyCap = 16,
+            isHttp2Fallback = { h2FallbackFlag.get() },
+            onThrottleEvict = { w -> throttleEvictWorkers += w },
+            clockMs = { fakeNowMs.get() }
+        )
+
+        // dynamicLimit == 1 时连续成功 2 片即升到 2 路
+        controller.onSegSuccess(512 * 1024L)
+        assertEquals("仅成功 1 片时仍为 1 路", 1, dynLimit.get())
+        controller.onSegSuccess(512 * 1024L)
+        assertEquals("dynamicLimit==1 连续成功 2 片应立即升到 2 路", 2, dynLimit.get())
+
+        // H2 降级模式下软上限为 6 路（2 -> 4 -> 6，不再突破 6）
+        repeat(4) {
+            fakeNowMs.addAndGet(3_000L)
+            repeat(4) { controller.onSegSuccess(512 * 1024L) }
+        }
+        assertEquals("HTTP/2 会话并发软上限应为 6 路", 6, dynLimit.get())
+
+        // onSegThrottle 每次 -1 路，且保留下限 2 路
+        val expectedDrops = listOf(5, 4, 3, 2, 2)
+        expectedDrops.forEachIndexed { idx, expected ->
+            fakeNowMs.addAndGet(2_000L)
+            controller.onSegThrottle(workerIdx = idx)
+            assertEquals("第 ${idx + 1} 次 onSegThrottle 后并发应为 $expected", expected, dynLimit.get())
+        }
+        assertTrue("onSegThrottle 应触发连接池驱逐/轮换回调", throttleEvictWorkers.isNotEmpty())
     }
 }

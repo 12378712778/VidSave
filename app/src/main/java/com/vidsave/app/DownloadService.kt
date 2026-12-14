@@ -60,7 +60,8 @@ class DownloadService : Service(), DownloadEngine.Host {
 
     companion object {
         private const val TAG = "VidSave"
-        private const val CHANNEL_ID = "vidsave_download"
+        private const val LEGACY_CHANNEL_ID = "vidsave_download"
+        private const val CHANNEL_ID = "vidsave_download_v2"
         private const val NOTIF_ID = 41
         internal const val QUEUE_STORE_FILE = "download_queue.json"
 
@@ -84,6 +85,8 @@ class DownloadService : Service(), DownloadEngine.Host {
 
         const val MAX_CONCURRENT_TASKS = 3
         private const val WAKELOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 30L * 60L * 1000L
+        private const val NOTIF_THROTTLE_MS = 1200L
 
         @Volatile
         private var liveInstance: DownloadService? = null
@@ -524,6 +527,8 @@ class DownloadService : Service(), DownloadEngine.Host {
     private val powerLockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile
+    private var lastPowerLockAcquiredAtMs = 0L
 
     @Volatile
     private var destroyed = false
@@ -681,6 +686,7 @@ class DownloadService : Service(), DownloadEngine.Host {
                         emit(Event.Log("该链接已在队列或下载中，已跳过重复入队"))
                         launchWorkersIfNeeded()
                         if (activeWorkers.get() == 0 && !queue.hasWork()) {
+                            releasePowerLocks()
                             stopForegroundCompat()
                             stopSelfSafely(startId)
                         }
@@ -1053,11 +1059,12 @@ class DownloadService : Service(), DownloadEngine.Host {
         }
 
         val now = SystemClock.elapsedRealtime()
+        renewPowerLocksIfNeeded(now)
         synchronized(notifLock) {
             if (destroyed || !queue.hasWork()) return
             if (text == lastNotifText && pct == lastNotifPct) return
-            // 对所有 pct < 100 统一 500ms 节流，减少 AMS/NMS Binder IPC 与 SystemUI 重绘；完成立即放行
-            if (lastNotifAtMs > 0L && pct < 100 && now - lastNotifAtMs < 500L) return
+            // 对所有 pct < 100 统一 1200ms 节流，避免 Android NMS 限流丢通知；完成立即放行
+            if (lastNotifAtMs > 0L && pct < 100 && now - lastNotifAtMs < NOTIF_THROTTLE_MS) return
             lastNotifAtMs = now
             lastNotifText = text
             lastNotifPct = pct
@@ -1071,13 +1078,17 @@ class DownloadService : Service(), DownloadEngine.Host {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = notifManager ?: getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
         val ch = NotificationChannel(
             CHANNEL_ID,
             "视频下载",
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
             description = "下载进度"
             setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
+            enableLights(false)
         }
         nm.createNotificationChannel(ch)
     }
@@ -1096,6 +1107,9 @@ class DownloadService : Service(), DownloadEngine.Host {
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setSilent(true)
             .setContentIntent(open)
 
         if (progress > 0f) {
@@ -1184,6 +1198,14 @@ class DownloadService : Service(), DownloadEngine.Host {
         }
     }
 
+    private fun renewPowerLocksIfNeeded(nowMs: Long) {
+        if (destroyed || activeWorkers.get() <= 0 || !queue.hasWork()) return
+        val last = lastPowerLockAcquiredAtMs
+        if (last == 0L || nowMs - last >= WAKELOCK_RENEW_INTERVAL_MS) {
+            acquirePowerLocks()
+        }
+    }
+
     private fun acquirePowerLocks() {
         synchronized(powerLockGuard) {
             runCatching {
@@ -1211,6 +1233,7 @@ class DownloadService : Service(), DownloadEngine.Host {
                     wf.acquire()
                 }
             }.onFailure { Log.w(TAG, "acquire wifiLock failed", it) }
+            lastPowerLockAcquiredAtMs = SystemClock.elapsedRealtime()
         }
     }
 
@@ -1222,6 +1245,7 @@ class DownloadService : Service(), DownloadEngine.Host {
             runCatching {
                 wifiLock?.let { if (it.isHeld) it.release() }
             }.onFailure { Log.w(TAG, "release wifiLock failed", it) }
+            lastPowerLockAcquiredAtMs = 0L
         }
     }
 
