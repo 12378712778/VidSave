@@ -21,6 +21,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -905,5 +906,234 @@ class HlsDownloaderTest {
             "重试日志应提示切换 HTTP/1.1 独立连接",
             logs.any { it.contains("切换 HTTP/1.1 独立连接") }
         )
+    }
+
+    @Test
+    fun download_preservesSavedSegmentsWhenVariantDynamicTokenChanges() = runBlocking {
+        val seg0 = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x11 }
+        val seg1 = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x22 }
+        val seg2 = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x33 }
+        var tokenVersion = 1
+        var failSeg2 = true
+        val segHits = java.util.concurrent.ConcurrentHashMap<String, AtomicInteger>()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val pathNoQuery = (request.path ?: "").substringBefore('?')
+                return when (pathNoQuery) {
+                    "/hls/vid777/master.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080
+                        hd/index.m3u8?res=1080&token=v${tokenVersion}&exp=${tokenVersion * 1000}&sign=sig${tokenVersion}
+                        """.trimIndent()
+                    )
+                    "/hls/vid777/hd/index.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXTINF:4.0,
+                        s0.ts?token=s${tokenVersion}&exp=${tokenVersion * 1000}
+                        #EXTINF:4.0,
+                        s1.ts?token=s${tokenVersion}&exp=${tokenVersion * 1000}
+                        #EXTINF:4.0,
+                        s2.ts?token=s${tokenVersion}&exp=${tokenVersion * 1000}
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/hls/vid777/hd/s0.ts" -> {
+                        segHits.computeIfAbsent(pathNoQuery) { AtomicInteger(0) }.incrementAndGet()
+                        MockResponse().setBody(Buffer().write(seg0))
+                    }
+                    "/hls/vid777/hd/s1.ts" -> {
+                        segHits.computeIfAbsent(pathNoQuery) { AtomicInteger(0) }.incrementAndGet()
+                        MockResponse().setBody(Buffer().write(seg1))
+                    }
+                    "/hls/vid777/hd/s2.ts" -> {
+                        segHits.computeIfAbsent(pathNoQuery) { AtomicInteger(0) }.incrementAndGet()
+                        if (failSeg2) {
+                            MockResponse().setResponseCode(403)
+                        } else {
+                            MockResponse().setBody(Buffer().write(seg2))
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val urlV1 = server.url("/hls/vid777/master.m3u8?token=m1&exp=1000&sign=ms1").toString()
+        val first = HlsDownloader.download(
+            playlistUrl = urlV1,
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "vault1.dynamic_token_resume",
+            onLog = {},
+            onProgress = { _, _, _ -> }
+        )
+        assertNull(first)
+        assertTrue(
+            "首次失败后应保留已下载分片断点",
+            HlsDownloader.hasSavedProgress(outDir, "vault1.dynamic_token_resume", playlistUrl = urlV1)
+        )
+        val s0HitsBefore = segHits["/hls/vid777/hd/s0.ts"]?.get() ?: 0
+        val s1HitsBefore = segHits["/hls/vid777/hd/s1.ts"]?.get() ?: 0
+        assertEquals(1, s0HitsBefore)
+        assertEquals(1, s1HitsBefore)
+
+        // 更换动态 token/exp/sign 参数重试，manifest.meta 的 variant 校验必须命中缓存而非清空目录
+        tokenVersion = 2
+        failSeg2 = false
+        val logs = ArrayList<String>()
+        val urlV2 = server.url("/hls/vid777/master.m3u8?token=m2&exp=2000&sign=ms2").toString()
+        val second = HlsDownloader.download(
+            playlistUrl = urlV2,
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "vault2.dynamic_token_resume",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> }
+        )
+
+        assertNotNull("动态 token 刷新后应命中缓存续传成功：${logs.joinToString()}", second)
+        assertArrayEquals(seg0 + seg1 + seg2, second!!.readBytes())
+        assertEquals("s0 不应因动态 token 变化被清空重下", s0HitsBefore, segHits["/hls/vid777/hd/s0.ts"]?.get() ?: 0)
+        assertEquals("s1 不应因动态 token 变化被清空重下", s1HitsBefore, segHits["/hls/vid777/hd/s1.ts"]?.get() ?: 0)
+        assertTrue("日志应提示复用 2/3 个已下分片：${logs.joinToString()}", logs.any { it.contains("已复用 2/3 个分片") })
+    }
+
+    @Test
+    fun download_keyFetchRetriesWithHttp1ConnectionCloseOn503() = runBlocking {
+        val key = ByteArray(16) { (it + 3).toByte() }
+        val plain0 = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x66 }
+        val iv0 = ByteArray(16)
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv0))
+        val enc0 = cipher.doFinal(plain0)
+
+        val keyAttempts = AtomicInteger(0)
+        val keyConnectionHeaders = java.util.Collections.synchronizedList(ArrayList<String?>())
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/key_retry.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-MEDIA-SEQUENCE:0
+                        #EXT-X-KEY:METHOD=AES-128,URI="enc.key"
+                        #EXTINF:4.0,
+                        seg0.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/enc.key" -> {
+                        keyConnectionHeaders += request.getHeader("Connection")
+                        if (keyAttempts.incrementAndGet() == 1) {
+                            MockResponse().setResponseCode(503)
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(Buffer().write(key))
+                        }
+                    }
+                    "/seg0.ts" -> MockResponse().setResponseCode(200).setBody(Buffer().write(enc0))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val logs = ArrayList<String>()
+        val file = HlsDownloader.download(
+            playlistUrl = server.url("/key_retry.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "key_retry_503",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> }
+        )
+
+        assertNotNull("密钥首次 503 后切 HTTP/1.1 重试应成功：${logs.joinToString()}", file)
+        assertArrayEquals(plain0, file!!.readBytes())
+        assertEquals("密钥应请求 2 次（首试 503 + HTTP/1.1 重试 200）", 2, keyConnectionHeaders.size)
+        assertFalse(
+            "首次密钥请求不应携带 Connection: close，实际=${keyConnectionHeaders[0]}",
+            keyConnectionHeaders[0].equals("close", ignoreCase = true)
+        )
+        assertTrue(
+            "第 2 次密钥重试必须切 HTTP/1.1 并携带 Connection: close，实际=${keyConnectionHeaders[1]}",
+            keyConnectionHeaders[1].equals("close", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun download_fetchBytesFastFailsWithoutRetryOn403And404() = runBlocking {
+        val key403Hits = AtomicInteger(0)
+        val map404Hits = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/key403.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-MEDIA-SEQUENCE:0
+                        #EXT-X-KEY:METHOD=AES-128,URI="forbidden.key"
+                        #EXTINF:4.0,
+                        seg0.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/forbidden.key" -> {
+                        key403Hits.incrementAndGet()
+                        MockResponse().setResponseCode(403)
+                    }
+                    "/map404.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:7
+                        #EXT-X-MAP:URI="missing.mp4"
+                        #EXTINF:4.0,
+                        seg0.m4s
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/missing.mp4" -> {
+                        map404Hits.incrementAndGet()
+                        MockResponse().setResponseCode(404)
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val logs403 = ArrayList<String>()
+        val res403 = HlsDownloader.download(
+            playlistUrl = server.url("/key403.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "key_403_fast_fail",
+            onLog = { logs403 += it },
+            onProgress = { _, _, _ -> }
+        )
+        assertNull("密钥返回 403 应失败回退", res403)
+        assertEquals("非 408/429 的 403 必须快速失败不重试", 1, key403Hits.get())
+        assertTrue("日志应包含 HTTP 403：${logs403.joinToString()}", logs403.any { it.contains("HTTP 403") })
+
+        val logs404 = ArrayList<String>()
+        val res404 = HlsDownloader.download(
+            playlistUrl = server.url("/map404.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "map_404_fast_fail",
+            onLog = { logs404 += it },
+            onProgress = { _, _, _ -> }
+        )
+        assertNull("EXT-X-MAP 返回 404 应失败回退", res404)
+        assertEquals("非 408/429 的 404 必须快速失败不重试", 1, map404Hits.get())
+        assertTrue("日志应包含 HTTP 404：${logs404.joinToString()}", logs404.any { it.contains("HTTP 404") })
     }
 }

@@ -17,8 +17,10 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.vidsave.app.util.DownloadEngine
 import com.vidsave.app.util.DownloadQueue
+import com.vidsave.app.util.HlsDownloader
 import com.vidsave.app.util.LinkParser
 import com.vidsave.app.util.Prefs
+import com.vidsave.app.util.VaultStore
 import com.vidsave.app.util.YtDlpRunner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -88,6 +90,7 @@ class DownloadService : Service(), DownloadEngine.Host {
 
         /** 已发出前台启动但尚未被 onStartCommand 消费的计数，保护新入队任务不被旧实例 onDestroy 误暂停 */
         private val pendingStartCount = AtomicInteger(0)
+        private val terminalCleanupMutex = Mutex()
 
         /** 全局唯一队列：Service 重启后 UI 仍能看到暂停/已完成的任务 */
         val queue = DownloadQueue(MAX_CONCURRENT_TASKS)
@@ -166,6 +169,143 @@ class DownloadService : Service(), DownloadEngine.Host {
                 events.tryEmit(Event.Log(msg))
             }
             return ok
+        }
+
+        /**
+         * 单条同步入队并走受 pendingStartCount 保护的 ACTION_START_BATCH 唤醒服务：
+         * 保留既有 vaultId / hlsCacheDirName，消除异步入队与服务退场/清盘竞态。
+         */
+        fun enqueueAndStartSingle(
+            context: Context,
+            url: String,
+            referer: String?,
+            useCookies: Boolean,
+            hint: String?,
+            directUrl: String? = null,
+            vaultId: String? = null,
+            hlsCacheDirName: String? = null
+        ): Boolean {
+            val normalized = LinkParser.normalize(url).ifBlank { url }
+            if (normalized.isBlank()) return false
+            pendingStartCount.incrementAndGet()
+            var handedOff = false
+            try {
+                val newTask = queue.enqueue(
+                    url = normalized,
+                    referer = referer,
+                    useCookies = useCookies,
+                    hint = hint,
+                    directUrl = directUrl,
+                    vaultId = vaultId,
+                    hlsCacheDirName = hlsCacheDirName
+                )
+                val i = Intent(context, DownloadService::class.java).apply {
+                    action = ACTION_START_BATCH
+                    putExtra(EXTRA_TRACKED_START, true)
+                    putExtra(EXTRA_BATCH_ADDED, 1)
+                    putExtra(EXTRA_BATCH_IDS, intArrayOf(newTask.id))
+                }
+                if (startForegroundServiceCompat(context, i)) {
+                    handedOff = true
+                    return true
+                }
+                if (queue.stateOf(newTask.id) == DownloadQueue.State.QUEUED) {
+                    queue.cancel(newTask.id)
+                    queue.clearCancelled(newTask.id)
+                }
+                val msg = "系统限制后台启动下载服务，请回到应用重试"
+                recordLog(msg)
+                events.tryEmit(Event.Log(msg))
+                return false
+            } finally {
+                if (!handedOff) {
+                    pendingStartCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+                }
+            }
+        }
+
+        /**
+         * 后台清理被「清除已结束」移出队列的 FAILED 条目残片与 `.hls_cache_*`，
+         * 自动过滤仍被队列其他条目引用的 vaultId / hlsCacheDirName / 公开工作目录。
+         */
+        fun cleanupRemovedFailedTasks(context: Context, removed: List<DownloadQueue.Entry>) {
+            val failedTasks = removed
+                .filter { it.state == DownloadQueue.State.FAILED }
+                .map { it.task }
+            if (failedTasks.isEmpty()) return
+
+            val remaining = queue.snapshot()
+            val refVaultIds = remaining.mapNotNull { it.task.vaultId?.takeIf(String::isNotBlank) }.toHashSet()
+            val refCacheDirs = remaining.mapNotNull { it.task.hlsCacheDirName?.takeIf(String::isNotBlank) }.toHashSet()
+            val refPublicWorkDirs = remaining
+                .filter { it.task.vaultId.isNullOrBlank() }
+                .map { DownloadEngine.stableWorkDirName(it.task.url, it.task.directUrl) }
+                .toHashSet()
+
+            val toClean = ArrayList<DownloadQueue.Task>()
+            val orphanVaultCachesOnly = ArrayList<String>()
+            for (t in failedTasks) {
+                val origVaultId = t.vaultId?.takeIf { it.isNotBlank() }
+                val origCacheDir = t.hlsCacheDirName?.takeIf { it.isNotBlank() }
+                if (origVaultId == null) {
+                    if (DownloadEngine.stableWorkDirName(t.url, t.directUrl) in refPublicWorkDirs) continue
+                    val safeCache = origCacheDir?.takeIf { it !in refCacheDirs }
+                    toClean.add(t.copy(hlsCacheDirName = safeCache))
+                } else {
+                    val safeVault = origVaultId.takeIf { it !in refVaultIds }
+                    val safeCache = origCacheDir?.takeIf { it !in refCacheDirs }
+                    if (safeVault != null) {
+                        toClean.add(t.copy(vaultId = safeVault, hlsCacheDirName = safeCache))
+                    } else if (safeCache != null) {
+                        // vaultId 仍被活跃条目引用时，仅定向清掉不再被引用的私密 .hls_cache_*，避免误按公开目录清理
+                        orphanVaultCachesOnly.add(safeCache)
+                    }
+                }
+            }
+            if (toClean.isEmpty() && orphanVaultCachesOnly.isEmpty()) return
+
+            val appCtx = context.applicationContext
+            val cleanupScope = runCatching { App.instance.io }.getOrElse { CoroutineScope(Dispatchers.IO) }
+            if (orphanVaultCachesOnly.isNotEmpty()) {
+                cleanupScope.launch(Dispatchers.IO) {
+                    terminalCleanupMutex.withLock {
+                        val vaultDir = VaultStore.dir(appCtx)
+                        orphanVaultCachesOnly.forEach { dirName ->
+                            runCatching { HlsDownloader.clearCacheByDirName(vaultDir, dirName) }
+                        }
+                    }
+                }
+            }
+            if (toClean.isEmpty()) return
+
+            val svc = liveInstance
+            if (svc != null && svc.tryLaunchPausedCleanup(toClean, clearRunner = false, markHistoryFailed = false)) {
+                return
+            }
+
+            cleanupScope.launch(Dispatchers.IO) {
+                terminalCleanupMutex.withLock {
+                    val engine = DownloadEngine(
+                        context = appCtx,
+                        queue = queue,
+                        runner = YtDlpRunner(appCtx),
+                        host = object : DownloadEngine.Host {
+                            override fun log(text: String) {}
+                            override fun progress(url: String, percent: Float, eta: Long, detail: String) {}
+                            override fun done(fileName: String, galleryUri: String?, sizeBytes: Long, mime: String, vaulted: Boolean) {}
+                            override fun failed(message: String) {}
+                            override fun queued(remaining: Int) {}
+                            override fun updateNotification(progress: Float, hint: String?, detail: String) {}
+                            override fun launchWorkers() {}
+                            override fun activeWorkers(): Int = 0
+                        }
+                    )
+                    toClean.forEach { task ->
+                        runCatching { engine.cleanupPausedCancelled(task, markHistoryFailed = false) }
+                            .onFailure { Log.w(TAG, "cleanupRemovedFailedTasks failed", it) }
+                    }
+                }
+            }
         }
 
         /**
@@ -994,10 +1134,21 @@ class DownloadService : Service(), DownloadEngine.Host {
         }
     }
 
+    private fun tryLaunchPausedCleanup(
+        tasks: List<DownloadQueue.Task>,
+        clearRunner: Boolean = true,
+        markHistoryFailed: Boolean = true
+    ): Boolean {
+        if (!::engine.isInitialized) return false
+        launchPausedCleanup(tasks, clearRunner = clearRunner, markHistoryFailed = markHistoryFailed)
+        return true
+    }
+
     private fun launchPausedCleanup(
         tasks: List<DownloadQueue.Task>,
         clearRunner: Boolean = true,
-        waitForJobs: List<Job> = emptyList()
+        waitForJobs: List<Job> = emptyList(),
+        markHistoryFailed: Boolean = true
     ) {
         if (tasks.isEmpty() || !::engine.isInitialized) return
         val cleanupScope = runCatching { App.instance.io }.getOrElse { CoroutineScope(Dispatchers.IO) }
@@ -1008,7 +1159,7 @@ class DownloadService : Service(), DownloadEngine.Host {
             cleanupMutex.withLock {
                 tasks.forEach { task ->
                     if (!engine.isDelivered(task.id)) {
-                        runCatching { engine.cleanupPausedCancelled(task) }
+                        runCatching { engine.cleanupPausedCancelled(task, markHistoryFailed = markHistoryFailed) }
                             .onFailure { Log.w(TAG, "cleanupPausedCancelled failed", it) }
                     }
                     queue.clearCancelled(task.id)

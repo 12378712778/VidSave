@@ -662,6 +662,70 @@ def scenario_6(page, cdn, scripts):
           "场景6 stopScrollJs 执行后状态为 stopped 且定时器已清理", str(stopped_state))
 
 
+def scenario_7(page, cdn, ts: bytes, scripts):
+    """credsByOrigin 缓存命中（已锁定 include）后，后续分片遇连接重置不得回退发 omit 请求。"""
+    print("\n[场景 7] credsByOrigin 锁定 include 后断连不回退 omit")
+    cdn.s7_seg1_hits = 0
+    cdn.s7_omit_requests.clear()
+    page.context.add_cookies([{"name": "vs_auth", "value": "1", "url": cdn.origin}])
+    try:
+        page.goto(cdn.page_origin + "/page/7", wait_until="load")
+        page.evaluate(BRIDGE_JS)
+        page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s7/index.m3u8"]))
+        wait_settled(page, timeout=90_000)
+
+        err = page.evaluate("() => window.__vs.errors")
+        segs = page.evaluate("() => window.__vs.segs")
+        got = bytes_from_state(page)
+
+        check(err is None, "场景7 断连重试后成功收口且无报错", str(err))
+        check([s["seq"] for s in segs] == [0, 1, 2],
+              "场景7 三片按序落盘 [0, 1, 2]", str([s["seq"] for s in segs]))
+        check(got == ts, "场景7 还原字节与母本 100% 一致", f"got={len(got)} expect={len(ts)}")
+        check(len(cdn.s7_omit_requests) == 0,
+              "场景7 已锁定 include 后断连绝不补发无 Cookie 的 omit 回退请求",
+              f"omit_requests={cdn.s7_omit_requests}")
+        check(cdn.s7_seg1_hits == 2,
+              "场景7 seg1 恰好命中 2 次（第 1 次断连 + 第 2 次 include 重试）",
+              f"seg1_hits={cdn.s7_seg1_hits}")
+    finally:
+        page.context.clear_cookies()
+
+
+def scenario_8(page, cdn, ts: bytes, scripts):
+    """16 片（>=15）并发背压与队头阻塞重试：验证并发 <= 4、窗口背压与按序完整收口。"""
+    print("\n[场景 8] 16 片并发背压与队头慢片重试收口")
+    with cdn.s8_lock:
+        cdn.s8_in_flight = 0
+        cdn.s8_max_in_flight = 0
+        cdn.s8_seg0_hits = 0
+        cdn.s8_seg0_done = False
+        cdn.s8_max_idx_before_seg0_done = -1
+
+    page.goto(cdn.page_origin + "/page/8", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+    page.evaluate(fill_pull(scripts["pull"], [f"{cdn.origin}/hls/s8/index.m3u8"]))
+    wait_settled(page, timeout=120_000)
+
+    err = page.evaluate("() => window.__vs.errors")
+    segs = page.evaluate("() => window.__vs.segs")
+    got = bytes_from_state(page)
+
+    check(err is None, "场景8 16 片队头重试后无报错收口", str(err))
+    check([s["seq"] for s in segs] == list(range(16)),
+          "场景8 16 片严格按 seq 0..15 顺序落盘", str([s["seq"] for s in segs]))
+    check(got == ts, "场景8 16 片拼接字节与母本 100% 一致", f"got={len(got)} expect={len(ts)}")
+    check(cdn.s8_seg0_hits == 2,
+          "场景8 队头 seg0 触发 1 次重试后成功（共请求 2 次）",
+          f"seg0_hits={cdn.s8_seg0_hits}")
+    check(2 <= cdn.s8_max_in_flight <= 4,
+          "场景8 服务端实测并发峰值在 [2, 4] 之间（未超过 SEG_CONC=4 上限）",
+          f"max_in_flight={cdn.s8_max_in_flight}")
+    check(cdn.s8_max_idx_before_seg0_done <= 7,
+          "场景8 队头阻塞期间受 SEG_CONC*2 背压窗口约束（未提前拉取 seg8..15）",
+          f"max_idx_before_seg0_done={cdn.s8_max_idx_before_seg0_done}")
+
+
 # --------------------------------------------------------------------------- 路由
 
 PAGE_HTML = """<!doctype html>
@@ -703,6 +767,17 @@ class Cdn(BaseMock):
         self.s3_segs: list[bytes] = []
         self.s3_round = 0
         self.s4a_round = 0
+        self.s7_segs: list[bytes] = []
+        self.s7_lock = threading.Lock()
+        self.s7_seg1_hits = 0
+        self.s7_omit_requests: list[str] = []
+        self.s8_segs: list[bytes] = []
+        self.s8_lock = threading.Lock()
+        self.s8_in_flight = 0
+        self.s8_max_in_flight = 0
+        self.s8_seg0_hits = 0
+        self.s8_seg0_done = False
+        self.s8_max_idx_before_seg0_done = -1
 
     def key_iv_hex(self) -> str:
         return self.s2_iv.hex()
@@ -884,6 +959,90 @@ class Cdn(BaseMock):
             self.serve_media(handler, path, self.ts[:1880])
             return
 
+        # ---------- 场景 7：credsByOrigin 锁定 include 后遇连接重置不回退 omit
+        if path.startswith("/hls/s7/"):
+            cookie = handler.headers.get("Cookie") or ""
+            if "vs_auth=1" not in cookie:
+                with self.s7_lock:
+                    self.s7_omit_requests.append(path)
+            if path == "/hls/s7/index.m3u8":
+                body = (
+                    "#EXTM3U\n"
+                    "#EXT-X-VERSION:3\n"
+                    "#EXT-X-TARGETDURATION:4\n"
+                    "#EXT-X-MEDIA-SEQUENCE:0\n"
+                    "#EXTINF:4.0,\nseg0.ts\n"
+                    "#EXTINF:4.0,\nseg1.ts\n"
+                    "#EXTINF:4.0,\nseg2.ts\n"
+                    "#EXT-X-ENDLIST\n"
+                )
+                self.serve_media(handler, path, body, "application/vnd.apple.mpegurl")
+                return
+            if path == "/hls/s7/seg0.ts":
+                self.serve_media(handler, path, self.s7_segs[0])
+                return
+            if path == "/hls/s7/seg1.ts":
+                with self.s7_lock:
+                    self.s7_seg1_hits += 1
+                    hit = self.s7_seg1_hits
+                if hit == 1:
+                    # 模拟非超时网络断连/重置（不回任何字节直接断 TCP）
+                    handler.close_connection = True
+                    try:
+                        handler.connection.close()
+                    except Exception:
+                        pass
+                    return
+                self.serve_media(handler, path, self.s7_segs[1])
+                return
+            if path == "/hls/s7/seg2.ts":
+                self.serve_media(handler, path, self.s7_segs[2])
+                return
+
+        # ---------- 场景 8：16 片并发背压与队头阻塞重试
+        if path == "/hls/s8/index.m3u8":
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:0"]
+            for i in range(len(self.s8_segs)):
+                lines.append("#EXTINF:2.0,")
+                lines.append(f"seg{i}.ts")
+            lines.append("#EXT-X-ENDLIST")
+            self.serve_media(handler, path, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+            return
+        if path.startswith("/hls/s8/seg") and path.endswith(".ts"):
+            m = re.search(r"seg(\d+)\.ts", path)
+            idx = int(m.group(1)) if m else -1
+            if 0 <= idx < len(self.s8_segs):
+                with self.s8_lock:
+                    self.s8_in_flight += 1
+                    if self.s8_in_flight > self.s8_max_in_flight:
+                        self.s8_max_in_flight = self.s8_in_flight
+                    if not self.s8_seg0_done and idx > self.s8_max_idx_before_seg0_done:
+                        self.s8_max_idx_before_seg0_done = idx
+                    if idx == 0:
+                        self.s8_seg0_hits += 1
+                        seg0_hit = self.s8_seg0_hits
+                    else:
+                        seg0_hit = 0
+                try:
+                    if idx == 0 and seg0_hit == 1:
+                        time.sleep(0.25)
+                        send(handler, 504, "gateway timeout", "text/plain", self.cors_headers(handler))
+                        return
+                    if idx == 0:
+                        time.sleep(0.55)
+                        with self.s8_lock:
+                            self.s8_seg0_done = True
+                        self.serve_media(handler, path, self.s8_segs[0])
+                        return
+                    time.sleep(0.15)
+                    self.serve_media(handler, path, self.s8_segs[idx])
+                    return
+                finally:
+                    with self.s8_lock:
+                        self.s8_in_flight -= 1
+            send(handler, 404, "no such seg")
+            return
+
         send(handler, 404, "not found")
 
 
@@ -965,6 +1124,10 @@ def main() -> int:
     cdn.s2_plain = s2_parts[1] + s2_parts[2]
     # 场景 3：5 片
     cdn.s3_segs = split_ts(ts, 5)
+    # 场景 7：3 片
+    cdn.s7_segs = split_ts(ts, 3)
+    # 场景 8：16 片（>=15 片并发背压与队头重试）
+    cdn.s8_segs = split_ts(ts, 16)
 
     cdn.page_origin = pages.origin
 
@@ -1036,6 +1199,14 @@ def main() -> int:
 
             page = ctx.new_page()
             scenario_6(page, cdn, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_7(page, cdn, ts, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_8(page, cdn, ts, scripts)
             page.close()
         finally:
             ctx.close()

@@ -7,6 +7,7 @@ import android.util.Log
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * 探一下 ffmpeg 到底能不能跑起来。
@@ -37,11 +38,21 @@ object FfmpegCheck {
     /** App 那边 FFmpeg.init() 跑完就 countDown，避免下载服务在初始化没完时误判 */
     private val ready = CountDownLatch(1)
 
+    /** 可中断互斥锁，替代 synchronized(this) 以支持 runInterruptible(Dispatchers.IO) 及时响应取消 */
+    internal val probeLock = ReentrantLock()
+
     @Volatile
     private var cached: Status? = null
 
     fun markReady() {
         ready.countDown()
+    }
+
+    /** 仅读内存缓存（不加锁、不触发探测），命中有效缓存时可直接复用 */
+    fun cachedStatus(context: Context): Status? = validCached(context)
+
+    internal fun setCachedForTest(status: Status?) {
+        cached = status
     }
 
     private const val CACHE_PREF = "vidsave_ffmpeg_cache"
@@ -81,7 +92,7 @@ object FfmpegCheck {
     private fun hasFfmpegRuntimeFiles(context: Context): Boolean =
         hasFfmpegBinary(context) && hasFfmpegLibs(context)
 
-    private fun isTransientMissingLibrary(reason: String): Boolean {
+    private fun isMissingLibraryReason(reason: String): Boolean {
         return reason.contains("not found", ignoreCase = true) ||
             reason.contains("cannot open shared object", ignoreCase = true) ||
             reason.contains("no such file", ignoreCase = true) ||
@@ -93,11 +104,15 @@ object FfmpegCheck {
                     reason.contains("unable to locate", ignoreCase = true)))
     }
 
-    internal fun isDeterministicIncompatibility(status: Status): Boolean {
+    internal fun isDeterministicIncompatibility(
+        status: Status,
+        initFinished: Boolean = ready.count == 0L
+    ): Boolean {
         if (status.usable) return false
         val r = status.reason
-        // 排除冷启动 FFmpeg.init() 解压半途造成的瞬态缺库错误，避免被永久负缓存
-        if (isTransientMissingLibrary(r)) return false
+        // 仅当 FFmpeg.init() 尚未完成（ready.count > 0）时将缺库视为瞬态错误拒绝缓存；
+        // 初始化完成后（ready.count == 0L）仍缺库属于确定性不可用，允许负缓存避免每次下载重复 fork 必败探测。
+        if (isMissingLibraryReason(r)) return initFinished
         return r.contains("16KB", ignoreCase = true) ||
             r.contains("16 KB", ignoreCase = true) ||
             r.contains("Exec format error", ignoreCase = true) ||
@@ -106,7 +121,10 @@ object FfmpegCheck {
             r.contains("instead of 64-bit", ignoreCase = true) ||
             r.contains("instead of 32-bit", ignoreCase = true) ||
             r.contains("CANNOT LINK", ignoreCase = true) ||
-            r.contains("动态链接失败")
+            r.contains("动态链接失败") ||
+            r.contains("Permission denied", ignoreCase = true) ||
+            r.contains("没有执行权限") ||
+            r.contains("没有 libffmpeg.so")
     }
 
     private fun validCached(context: Context): Status? {
@@ -118,7 +136,15 @@ object FfmpegCheck {
 
     fun status(context: Context): Status {
         validCached(context)?.let { return it }
-        synchronized(this) {
+        try {
+            probeLock.lockInterruptibly()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            val interrupted = Status(false, pageSize(), "探测被中断")
+            Log.i(TAG, "ffmpeg probe interrupted while waiting lock pageSize=${interrupted.pageSize}")
+            return interrupted
+        }
+        try {
             validCached(context)?.let { return it }
             val stamp = appStamp(context)
             val sp = runCatching { context.getSharedPreferences(CACHE_PREF, Context.MODE_PRIVATE) }.getOrNull()
@@ -175,6 +201,8 @@ object FfmpegCheck {
             }
             Log.i(TAG, "ffmpeg probe usable=${s.usable} pageSize=${s.pageSize} reason=${s.reason}")
             return s
+        } finally {
+            probeLock.unlock()
         }
     }
 

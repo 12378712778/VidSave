@@ -5,7 +5,7 @@ L4：正式发布包的二进制核验。
 
 不改包、不猜，全部按字节查：
   1. output-metadata.json 的 versionCode / versionName（与 app/build.gradle.kts 对齐）
-  2. `lib/` 下只允许 arm64-v8a（出现 x86_64 或 armeabi-v7a 直接判死）
+  2. `lib/` 下只允许 arm64-v8a（出现 x86_64 或 armeabi-v7a 直接判死），且必须包含非空 `lib/arm64-v8a/libc++_shared.so`
   3. 签名证书 SHA-256 指纹锁定（防止误换签名导致无法原地覆盖升级）
   4. `classes*.dex` 里能搜到本轮/上轮的关键字符串探针，并支持可选读取 R8 `mapping.txt`
      配合核验混淆后的核心类符号（兼容开启全量混淆的 Release APK）
@@ -32,9 +32,12 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.6"
-DEFAULT_VERSION_CODE = 98
+DEFAULT_VERSION_NAME = "4.6.7"
+DEFAULT_VERSION_CODE = 99
 ALLOWED_ABI = {"arm64-v8a"}
+REQUIRED_NATIVE_LIBS = [
+    "lib/arm64-v8a/libc++_shared.so",
+]
 EXPECTED_CERT_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
 
 # 这些字符串必须能在 dex 里找到：既证明「新代码打进去了」，也证明没被打包流程吃掉
@@ -56,6 +59,8 @@ PROBES = [
     "VidSave:DownloadWakeLock",      # 4.5.6：前台下载局部唤醒锁（DownloadService）
     "速率持续衰减，已轮换 HTTP/1.1 连接池",  # 4.6.5：HLS 会话级 HTTP/1.1 连接池衰减轮换（HlsDownloader）
     "切换 HTTP/1.1 独立连接",              # 4.6.6：HLS 播放列表弱网重试与 HTTP/1.1 兜底（HlsDownloader）
+    "m3u8:native",                         # 4.6.7：YtDlpRunner HLS 强制原生拉流防 .jpeg 伪装分片被拒
+    "探测被中断",                           # 4.6.7：FfmpegCheck 可中断 ReentrantLock 锁保护
 ]
 
 # 当提供 R8 mapping.txt 时，额外核验核心业务类已编译进混淆后的 DEX
@@ -221,6 +226,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  lib/ 下的 ABI：{abis}")
         ok(set(abis) == ALLOWED_ABI, f"lib/ 只含 {sorted(ALLOWED_ABI)}", str(abis))
         ok("x86_64" not in abis, "绝无 x86_64", str(abis))
+
+        name_set = set(names)
+        arm64_libs = sorted(n for n in names if n.startswith("lib/arm64-v8a/"))
+        for req_lib in REQUIRED_NATIVE_LIBS:
+            present = req_lib in name_set and z.getinfo(req_lib).file_size > 0
+            detail = (
+                "文件大小为 0 字节"
+                if req_lib in name_set
+                else f"缺失 {req_lib}；lib/arm64-v8a/ 实际包含 {len(arm64_libs)} 个文件: {arm64_libs}"
+            )
+            ok(present, f"APK 包含必需原生库「{req_lib}」", detail)
 
         dexes = [n for n in names if n.startswith("classes") and n.endswith(".dex")]
         ok(len(dexes) > 0, "APK 里有 dex", str(dexes))

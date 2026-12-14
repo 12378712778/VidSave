@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
  * - 维护 `QUEUED / RUNNING / PAUSED / DONE / FAILED` 五态与并发槽位（由 [maxConcurrent] 控制）
  * - 单任务暂停 / 继续 / 取消；取消后留下 tombstone，runner 靠 [isCancelled] 决定要不要清残片
  * - 每次状态变化都在锁内原子发射一份不可变快照，消除并发乱序覆盖 UI
- * - 可选轻量 JSON 持久化：将未完成的 `QUEUED / PAUSED`（含 `vaultId`）异步原子落盘，进程重启后可 [restorePersisted] 恢复断点
+ * - 可选轻量 JSON 持久化：将未完成的 `QUEUED / PAUSED`、带断点任务及近期 `FAILED`（含 `vaultId` 与 `hlsCacheDirName`）异步原子落盘，进程重启后可 [restorePersisted] 恢复断点
  *
  * 这里**不碰** Android API，也不负责真正下载；调度与执行分别由 Service / DownloadEngine 承担。
  */
@@ -25,9 +25,22 @@ class DownloadQueue(
 ) {
 
     companion object {
+        private const val FAILED_PERSIST_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val MAX_PERSISTED_NON_BREAKPOINT_FAILED = 20
+
         private val persistExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "vidsave-queue-io").apply { isDaemon = true }
         }
+
+        internal fun sanitizeHlsCacheDirName(raw: String?): String? {
+            val name = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (!name.startsWith(".hls_cache_")) return null
+            if (name.contains('/') || name.contains('\\') || name.contains("..")) return null
+            return name
+        }
+
+        private fun JSONObject.optNonBlankString(key: String): String? =
+            if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
     }
 
     @Volatile
@@ -46,7 +59,9 @@ class DownloadQueue(
         val hint: String? = null,
         val directUrl: String? = null,
         /** 私密下载首次执行时分配；暂停后继续必须复用，断点 .part 才接得上 */
-        val vaultId: String? = null
+        val vaultId: String? = null,
+        /** HLS 断点缓存目录名（如 `.hls_cache_xxxx`）；持久化后进程重启取消 PAUSED 任务可精准清理孤儿缓存 */
+        val hlsCacheDirName: String? = null
     )
 
     data class Entry(
@@ -54,7 +69,8 @@ class DownloadQueue(
         val state: State,
         val progress: Float = -1f,
         val detail: String = "",
-        val error: String? = null
+        val error: String? = null,
+        val failedAtMs: Long = 0L
     ) {
         val id: Int get() = task.id
         val title: String get() = task.hint?.takeIf { it.isNotBlank() } ?: task.url
@@ -88,8 +104,9 @@ class DownloadQueue(
     }
 
     /**
-     * 进程重启后从持久化文件恢复未完成的 QUEUED / PAUSED 任务（幂等：同一持久化文件仅首次恢复）。
-     * 统一恢复为 PAUSED 状态，避免冷启动重启后无调度器拉起导致任务永久卡在 QUEUED 无法 resume()。
+     * 进程重启后从持久化文件恢复未完成的 QUEUED / PAUSED 任务以及带断点/近期 FAILED 任务（幂等：同一持久化文件仅首次恢复）。
+     * 未完成任务统一恢复为 PAUSED 状态，避免冷启动重启后无调度器拉起导致任务永久卡在 QUEUED 无法 resume()；
+     * FAILED 任务保留 FAILED 状态与错误信息供用户重试或清理。
      * @return 本次恢复的任务数量
      */
     fun restorePersisted(): Int = synchronized(lock) {
@@ -100,26 +117,43 @@ class DownloadQueue(
         val raw = runCatching { file.readText() }.getOrNull() ?: return 0
         if (raw.isBlank()) return 0
 
+        val now = System.currentTimeMillis()
         val existingKeys = entries.values.mapTo(HashSet()) { it.task.url to it.task.directUrl }
         var added = 0
         runCatching {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val url = o.optString("url").trim()
+                val url = o.optNonBlankString("url")?.trim().orEmpty()
                 if (url.isBlank()) continue
-                val directUrl = o.optString("directUrl").takeIf { it.isNotBlank() }
+                val directUrl = o.optNonBlankString("directUrl")
                 if (!existingKeys.add(url to directUrl)) continue
+                val vaultId = o.optNonBlankString("vaultId")
+                val hlsCacheDirName = sanitizeHlsCacheDirName(o.optNonBlankString("hlsCacheDirName"))
+                val persistedState = o.optNonBlankString("state")
+                val isFailed = persistedState == State.FAILED.name
+                val failedAtMs = if (isFailed) o.optLong("failedAtMs", 0L).coerceAtLeast(0L) else 0L
+                val hasBreakpoint = !vaultId.isNullOrBlank() || !hlsCacheDirName.isNullOrBlank()
+                if (isFailed && !hasBreakpoint && failedAtMs > 0L && (now - failedAtMs) > FAILED_PERSIST_TTL_MS) {
+                    continue
+                }
                 val task = Task(
                     id = nextId++,
                     url = url,
-                    referer = o.optString("referer").takeIf { it.isNotBlank() },
+                    referer = o.optNonBlankString("referer"),
                     useCookies = o.optBoolean("useCookies", false),
-                    hint = o.optString("hint").takeIf { it.isNotBlank() },
+                    hint = o.optNonBlankString("hint"),
                     directUrl = directUrl,
-                    vaultId = o.optString("vaultId").takeIf { it.isNotBlank() }
+                    vaultId = vaultId,
+                    hlsCacheDirName = hlsCacheDirName
                 )
-                entries[task.id] = Entry(task, State.PAUSED, detail = "已暂停")
+                entries[task.id] = if (isFailed) {
+                    val err = o.optNonBlankString("error")
+                    val detail = o.optNonBlankString("detail") ?: err ?: "下载失败"
+                    Entry(task, State.FAILED, detail = detail, error = err, failedAtMs = failedAtMs)
+                } else {
+                    Entry(task, State.PAUSED, detail = "已暂停")
+                }
                 added++
             }
         }
@@ -135,9 +169,19 @@ class DownloadQueue(
         useCookies: Boolean = false,
         hint: String? = null,
         directUrl: String? = null,
-        vaultId: String? = null
+        vaultId: String? = null,
+        hlsCacheDirName: String? = null
     ): Task = synchronized(lock) {
-        val task = Task(nextId++, url, referer, useCookies, hint, directUrl, vaultId = vaultId)
+        val task = Task(
+            id = nextId++,
+            url = url,
+            referer = referer,
+            useCookies = useCookies,
+            hint = hint,
+            directUrl = directUrl,
+            vaultId = vaultId?.takeIf { it.isNotBlank() },
+            hlsCacheDirName = sanitizeHlsCacheDirName(hlsCacheDirName)
+        )
         entries[task.id] = Entry(task, State.QUEUED)
         cancelledIds.remove(task.id)
         updates.tryEmit(snapshotLocked())
@@ -151,7 +195,11 @@ class DownloadQueue(
         return synchronized(lock) {
             val added = ArrayList<Entry>(tasks.size)
             for (raw in tasks) {
-                val task = raw.copy(id = nextId++)
+                val task = raw.copy(
+                    id = nextId++,
+                    vaultId = raw.vaultId?.takeIf { it.isNotBlank() },
+                    hlsCacheDirName = sanitizeHlsCacheDirName(raw.hlsCacheDirName)
+                )
                 val entry = Entry(task, State.QUEUED)
                 entries[task.id] = entry
                 cancelledIds.remove(task.id)
@@ -191,10 +239,24 @@ class DownloadQueue(
 
     /** 私密下载第一次真正开工时分配 id；暂停后继续要复用它，才能接到原来的 .part */
     fun setVaultId(id: Int, vaultId: String) {
+        val clean = vaultId.trim()
+        if (clean.isEmpty()) return
         synchronized(lock) {
             val e = entries[id] ?: return
             if (e.task.vaultId != null) return
-            entries[id] = e.copy(task = e.task.copy(vaultId = vaultId))
+            entries[id] = e.copy(task = e.task.copy(vaultId = clean))
+            updates.tryEmit(snapshotLocked())
+            persistLocked()
+        }
+    }
+
+    /** 记录任务实际使用的 HLS 断点缓存目录名（如 `.hls_cache_xxxx`），落盘供进程重启后取消清理 */
+    fun setHlsCacheDirName(id: Int, dirName: String) {
+        val clean = sanitizeHlsCacheDirName(dirName) ?: return
+        synchronized(lock) {
+            val e = entries[id] ?: return
+            if (e.task.hlsCacheDirName == clean) return
+            entries[id] = e.copy(task = e.task.copy(hlsCacheDirName = clean))
             updates.tryEmit(snapshotLocked())
             persistLocked()
         }
@@ -204,7 +266,7 @@ class DownloadQueue(
         synchronized(lock) {
             val e = entries[id] ?: return
             if (e.state != State.RUNNING) return
-            entries[id] = e.copy(state = State.DONE, progress = 100f, detail = "已完成")
+            entries[id] = e.copy(state = State.DONE, progress = 100f, detail = "已完成", failedAtMs = 0L)
             updates.tryEmit(snapshotLocked())
             persistLocked()
         }
@@ -214,7 +276,12 @@ class DownloadQueue(
         synchronized(lock) {
             val e = entries[id] ?: return
             if (e.state != State.RUNNING) return
-            entries[id] = e.copy(state = State.FAILED, detail = message, error = message)
+            entries[id] = e.copy(
+                state = State.FAILED,
+                detail = message,
+                error = message,
+                failedAtMs = System.currentTimeMillis()
+            )
             updates.tryEmit(snapshotLocked())
             persistLocked()
         }
@@ -223,9 +290,15 @@ class DownloadQueue(
     /** 前台服务拉起失败等异常场景：将所有待跑/运行中任务统一标记失败 */
     fun failAllActive(message: String): Int = synchronized(lock) {
         var count = 0
+        val now = System.currentTimeMillis()
         for ((id, e) in entries) {
             if (e.state == State.QUEUED || e.state == State.RUNNING) {
-                entries[id] = e.copy(state = State.FAILED, detail = message, error = message)
+                entries[id] = e.copy(
+                    state = State.FAILED,
+                    detail = message,
+                    error = message,
+                    failedAtMs = now
+                )
                 count++
             }
         }
@@ -234,6 +307,17 @@ class DownloadQueue(
             persistLocked()
         }
         count
+    }
+
+    /** 更新暂停态条目的卡片提示文案与进度（如页内兜底不支持断点续传时覆盖默认提示） */
+    fun updatePausedDetail(id: Int, detail: String, progress: Float = -1f) {
+        synchronized(lock) {
+            val e = entries[id] ?: return
+            if (e.state != State.PAUSED) return
+            if (e.detail == detail && e.progress == progress) return
+            entries[id] = e.copy(detail = detail, progress = progress)
+            updates.tryEmit(snapshotLocked())
+        }
     }
 
     /** 排队中或下载中的任务都能暂停；下载中的任务由 Service 断掉协程与 yt-dlp 进程 */
@@ -372,12 +456,20 @@ class DownloadQueue(
         entries.values.any { it.state == State.QUEUED || it.state == State.RUNNING }
     }
 
-    fun removeFinished() {
-        synchronized(lock) {
-            val removed = entries.entries.removeAll { it.value.state == State.DONE || it.value.state == State.FAILED }
-            if (!removed) return
-            updates.tryEmit(snapshotLocked())
+    fun removeFinished(): List<Entry> = synchronized(lock) {
+        val removed = ArrayList<Entry>()
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next().value
+            if (entry.state == State.DONE || entry.state == State.FAILED) {
+                removed.add(entry)
+                it.remove()
+            }
         }
+        if (removed.isEmpty()) return emptyList()
+        updates.tryEmit(snapshotLocked())
+        persistLocked()
+        removed
     }
 
     /** 仅供单测等待异步持久化写盘全部完成 */
@@ -389,15 +481,31 @@ class DownloadQueue(
 
     private fun snapshotLocked(): List<Entry> = ArrayList(entries.values)
 
+    private fun hasBreakpointLocked(task: Task): Boolean =
+        !task.vaultId.isNullOrBlank() || !task.hlsCacheDirName.isNullOrBlank()
+
+    private fun isRecentFailureLocked(entry: Entry, nowMs: Long): Boolean =
+        entry.failedAtMs == 0L || (nowMs - entry.failedAtMs) <= FAILED_PERSIST_TTL_MS
+
     /**
      * 非阻塞原子落盘：锁内仅完成 JSON 快照序列化，实际磁盘写入投递至单线程 IO 执行器，
      * 避免 UI 线程调用 startBatch/pause/cancel 时在锁内阻塞主线程。
-     * 仅持久化未完成任务（RUNNING 记作 PAUSED，进程意外退出后下次启动可接续断点）。
+     * 持久化未完成任务（RUNNING 记作 PAUSED）、带有效断点的任务以及近期 FAILED 任务（含 vaultId / hlsCacheDirName）。
      */
     private fun persistLocked() {
         val target = storeFile ?: return
-        val persistable = entries.values.filter {
-            it.state == State.QUEUED || it.state == State.PAUSED || it.state == State.RUNNING
+        val now = System.currentTimeMillis()
+        val recentNonBreakpointFailedIds = entries.values
+            .filter { it.state == State.FAILED && !hasBreakpointLocked(it.task) && isRecentFailureLocked(it, now) }
+            .takeLast(MAX_PERSISTED_NON_BREAKPOINT_FAILED)
+            .mapTo(HashSet()) { it.id }
+
+        val persistable = entries.values.filter { e ->
+            when (e.state) {
+                State.QUEUED, State.PAUSED, State.RUNNING -> true
+                State.FAILED -> hasBreakpointLocked(e.task) || e.id in recentNonBreakpointFailedIds
+                State.DONE -> false
+            }
         }
         val json: String? = if (persistable.isEmpty()) {
             null
@@ -405,7 +513,11 @@ class DownloadQueue(
             runCatching {
                 val arr = JSONArray()
                 for (e in persistable) {
-                    val persistedState = if (e.state == State.QUEUED) State.QUEUED else State.PAUSED
+                    val persistedState = when (e.state) {
+                        State.QUEUED -> State.QUEUED
+                        State.FAILED -> State.FAILED
+                        else -> State.PAUSED
+                    }
                     arr.put(
                         JSONObject().apply {
                             put("url", e.task.url)
@@ -414,7 +526,13 @@ class DownloadQueue(
                             if (e.task.hint != null) put("hint", e.task.hint)
                             if (e.task.directUrl != null) put("directUrl", e.task.directUrl)
                             if (e.task.vaultId != null) put("vaultId", e.task.vaultId)
+                            if (e.task.hlsCacheDirName != null) put("hlsCacheDirName", e.task.hlsCacheDirName)
                             put("state", persistedState.name)
+                            if (persistedState == State.FAILED) {
+                                if (e.error != null) put("error", e.error)
+                                if (e.detail.isNotBlank()) put("detail", e.detail)
+                                if (e.failedAtMs > 0L) put("failedAtMs", e.failedAtMs)
+                            }
                         }
                     )
                 }

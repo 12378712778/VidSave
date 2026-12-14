@@ -507,19 +507,23 @@ object PagePuller {
         }
 
         /** 原子终止写入并清理残片，避免迟到的 JS 回调在删文件后复活临时文件 */
-        fun cancelAndDrop() {
+        fun cancelAndDrop(cancelled: Boolean = false) {
             synchronized(ioLock) {
                 finished = true
-                dropPartialLocked()
+                dropPartialLocked(cancelled = cancelled)
             }
         }
 
-        private fun dropPartialLocked() {
+        private fun dropPartialLocked(cancelled: Boolean = false) {
             closeQuietly()
             val len = out.length()
             if (out.exists()) {
                 runCatching { out.delete() }
-                onLog("已删除未完成的临时文件（${len / 1024} KB）")
+                if (cancelled) {
+                    onLog("页内拉流已中断，已清理未完成临时文件（${len / 1024} KB）；页内兜底暂不支持断点续传")
+                } else {
+                    onLog("已删除未完成的临时文件（${len / 1024} KB）")
+                }
             }
         }
 
@@ -648,6 +652,7 @@ object PagePuller {
             maxBytes = dynamicMaxBytes
         )
         var resultFile: File? = null
+        var cancelled = false
         try {
             resultFile = withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine<File?> { cont ->
@@ -709,6 +714,7 @@ object PagePuller {
                     override fun run() {
                         if (finished) return
                         val now = SystemClock.elapsedRealtime()
+                        val idleMs = if (injectedAt > 0L) (now - maxOf(injectedAt, bridge.lastAt)).coerceAtLeast(0L) else 0L
                         when {
                             bridge.finished -> {
                                 val err = bridge.error
@@ -738,8 +744,8 @@ object PagePuller {
                                 finish(null)
                             }
 
-                            injectedAt > 0L && now - maxOf(injectedAt, bridge.lastAt) > IDLE_TIMEOUT_MS -> {
-                                onLog("页面内取分片卡住了（${IDLE_TIMEOUT_MS / 1000}s 没有新分片）")
+                            injectedAt > 0L && idleMs > IDLE_TIMEOUT_MS -> {
+                                onLog("页面内取分片卡住了（${idleMs / 1000}s 没有新分片）")
                                 finish(null)
                             }
 
@@ -1023,11 +1029,14 @@ object PagePuller {
                 }
             }
             return resultFile
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+            throw e
         } finally {
             // 没产出完整文件时在返回前同步完成清理，杜绝迟到清理误删回退下载器复用的目标文件
             if (resultFile == null) {
                 withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { bridge.cancelAndDrop() }
+                    runCatching { bridge.cancelAndDrop(cancelled = cancelled) }
                 }
             }
         }
@@ -1050,7 +1059,7 @@ object PagePuller {
   var VS = window.VS;
   var NONCE = "$nonce";
   var LIST = [$arr];
-  var SEG_CONC = 10;
+  var SEG_CONC = 4;
   var MAX_UNACKED_SEGS = 8;
   var MAX_BUFFERED_BYTES = 24 * 1024 * 1024;
   var MAX_UNACKED_BYTES = $JS_MAX_UNACKED_MSG_BYTES;
@@ -1143,7 +1152,7 @@ object PagePuller {
     var idx = s.indexOf('#EXTM3U');
     return (idx > 0 && idx <= 4096) ? s.substring(idx) : trimmed;
   }
-  var SEG_TIMEOUT_MS = 25000;
+  var SEG_TIMEOUT_MS = 45000;
   var TEXT_TIMEOUT_MS = 20000;
   var credsByOrigin = {};
   function originOf(safeUrl){ try { return new URL(safeUrl).origin || ''; } catch(_) { return ''; } }
@@ -1165,6 +1174,7 @@ object PagePuller {
     });
   }
   function fetchFlex(u, timeoutMs){
+    var t0 = Date.now();
     var safeUrl;
     try { safeUrl = assertSafeUrl(u); } catch(e) { return Promise.reject(e); }
     var origin = originOf(safeUrl);
@@ -1175,10 +1185,11 @@ object PagePuller {
       if (origin && !cached && r && r.ok) credsByOrigin[origin] = first;
       return wrap;
     }, function(err){
-      // 按 origin 隔离缓存；仅非超时中止且目标源未锁定为 omit 时回退 omit，且仅在 r.ok 时写入缓存，杜绝 401/弱网污染
+      // 按 origin 隔离缓存；仅尚未缓存该源且非超时中止时，在剩余预算内回退 omit，确保单次尝试严格不超过 timeoutMs
       var isAbort = err && (err.name === 'AbortError' || String(err.message || '').toLowerCase().indexOf('abort') >= 0);
-      if (first === 'include' && !isAbort) {
-        return fetchTimed(safeUrl, 'omit', timeoutMs).then(function(wrap){
+      var remain = timeoutMs ? (timeoutMs - (Date.now() - t0)) : 0;
+      if (!cached && first === 'include' && !isAbort && (!timeoutMs || remain > 1000)) {
+        return fetchTimed(safeUrl, 'omit', timeoutMs ? remain : 0).then(function(wrap){
           var r = wrap && wrap.resp ? wrap.resp : wrap;
           if (origin && r && r.ok) credsByOrigin[origin] = 'omit';
           return wrap;
@@ -1415,7 +1426,7 @@ object PagePuller {
           (function(slot){
             var s = list[slot];
             inFlight++;
-            tryBytes(s.uri, 4).then(function(g){
+            tryBytes(s.uri, 3).then(function(g){
               inFlight--;
               if (failed) return;
               ready[slot] = g;

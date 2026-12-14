@@ -205,6 +205,14 @@ class YtDlpRunner(private val context: Context) {
 
     // ---------------------------------------------------------------- 请求构建
 
+    private fun escapeOuttmpl(raw: String): String = raw.replace("%", "%%")
+
+    private fun buildOutputTemplate(outDir: File, fileBase: String, escapeBase: Boolean): String {
+        val dirPath = escapeOuttmpl(outDir.absolutePath).trimEnd(File.separatorChar)
+        val safeBase = if (escapeBase) escapeOuttmpl(fileBase) else fileBase
+        return "$dirPath${File.separator}$safeBase.%(ext)s"
+    }
+
     fun buildRequest(
         url: String,
         outDir: File,
@@ -216,7 +224,7 @@ class YtDlpRunner(private val context: Context) {
     ): YoutubeDLRequest {
         require(isPublicHttpUrl(url)) { "Only public http/https URLs are allowed" }
         return YoutubeDLRequest(url.trim()).apply {
-        addOption("-o", File(outDir, "$stem.%(ext)s").absolutePath)
+        addOption("-o", buildOutputTemplate(outDir, stem, escapeBase = false))
 
         val hFilter = qualityHeightFilter()
         if (preferBest) {
@@ -257,7 +265,7 @@ class YtDlpRunner(private val context: Context) {
         return YoutubeDLRequest(url.trim()).apply {
         val tag = if (kind == "v") "v" else "a"
         val hFilter = qualityHeightFilter()
-        addOption("-o", File(outDir, "$stem.$tag.%(ext)s").absolutePath)
+        addOption("-o", buildOutputTemplate(outDir, "$stem.$tag", escapeBase = false))
         val fmt = if (kind == "v") {
             if (hFilter.isNotEmpty()) {
                 "bv*[vcodec^=avc1]$hFilter[protocol^=http]/bv*[vcodec^=avc1]$hFilter/" +
@@ -291,7 +299,7 @@ class YtDlpRunner(private val context: Context) {
         require(isPublicHttpUrl(url)) { "Only public http/https URLs are allowed" }
         return YoutubeDLRequest(url.trim()).apply {
         val hFilter = qualityHeightFilter()
-        addOption("-o", File(outDir, "$stem.%(ext)s").absolutePath)
+        addOption("-o", buildOutputTemplate(outDir, stem, escapeBase = false))
         val fmt = if (hFilter.isNotEmpty()) {
             "b$hFilter[protocol^=http]/b$hFilter/b[protocol^=http]/b"
         } else {
@@ -312,11 +320,12 @@ class YtDlpRunner(private val context: Context) {
         cookieFile: File? = null
     ): YoutubeDLRequest {
         require(isPublicHttpUrl(found.url)) { "Only public http/https URLs are allowed" }
-        val ffmpegUsable = withTimeoutOrNull(3_000L) {
-            runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context).usable }
-        } ?: false
+        val ffmpegUsable = FfmpegCheck.cachedStatus(context)?.usable
+            ?: withTimeoutOrNull(12_000L) {
+                runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context).usable }
+            } ?: false
         return YoutubeDLRequest(found.url.trim()).apply {
-            addOption("-o", File(outDir, "$base.%(ext)s").absolutePath)
+            addOption("-o", buildOutputTemplate(outDir, base, escapeBase = true))
             val hFilter = qualityHeightFilter()
             val fmt = if (ffmpegUsable) {
                 if (hFilter.isNotEmpty()) "bv*$hFilter+ba/b$hFilter/bv*+ba/b" else "bv*+ba/b"
@@ -324,10 +333,10 @@ class YtDlpRunner(private val context: Context) {
                 if (hFilter.isNotEmpty()) "b$hFilter/b" else "b"
             }
             addOption("-f", fmt)
+            // 无论 ffmpeg 是否可用均强制走 yt-dlp 原生 HLS 下载器，避免 FFmpeg 7.1.1+ 拒拉 .jpeg 伪装分片
+            addOption("--downloader", "m3u8:native")
             if (ffmpegUsable) {
                 addOption("--merge-output-format", "mp4")
-            } else {
-                addOption("--downloader", "m3u8:native")
             }
             applyCommonOptions(this, withFragments = true)
             addOption("--user-agent", NetClient.MOBILE_UA)
@@ -448,11 +457,13 @@ class YtDlpRunner(private val context: Context) {
         }
 
         fun freshFiles(): List<File> = listFreshFiles(outDir, before, vaultId)
+        fun allAttemptFiles(): List<File> = listAllAttemptFiles(outDir, before, vaultId)
 
         stage("探测 ffmpeg")
-        val ffmpeg = withTimeoutOrNull(12_000) {
-            runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
-        } ?: FfmpegCheck.Status(false, FfmpegCheck.pageSize(), "探测超时（12s）")
+        val ffmpeg = FfmpegCheck.cachedStatus(context)
+            ?: withTimeoutOrNull(12_000L) {
+                runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
+            } ?: FfmpegCheck.Status(false, FfmpegCheck.pageSize(), "探测超时（12s）")
         currentCoroutineContext().ensureActive()
         if (!ffmpeg.usable) {
             log("ffmpeg 不可用（本机页大小 ${ffmpeg.pageSize}）：${ffmpeg.reason.take(170)}")
@@ -497,8 +508,8 @@ class YtDlpRunner(private val context: Context) {
                 if (run.error.isNotBlank()) {
                     log("yt-dlp 报错：${extractErrorLine(run.error)}")
                 }
-                // 非零退出码时可能残留未合并的无声视频轨或损坏中间文件，严禁当成成品交付并同步清理残片
-                freshFiles().forEach { runCatching { it.delete() } }
+                // 非零退出码时可能残留未合并的无声视频轨或损坏中间文件（含 .part/.part-Frag/.ytdl/.temp），严禁当成成品交付并同步清理残片
+                allAttemptFiles().forEach { runCatching { it.delete() } }
                 return Outcome(null, lastError)
             }
             return Outcome(freshFiles().maxByOrNull { it.length() }, lastError)
@@ -519,8 +530,8 @@ class YtDlpRunner(private val context: Context) {
             if (vRes.error.isNotBlank()) {
                 log("画面流报错：${extractErrorLine(vRes.error)}")
             }
-            // 非零退出码严禁交付残缺画面文件，清理残留后返回失败
-            freshFiles().filter { it.name.contains(".v.") }.forEach { runCatching { it.delete() } }
+            // 非零退出码严禁交付残缺画面文件，清理残留（含 .part/.part-Frag/.ytdl/.temp）后返回失败
+            allAttemptFiles().filter { it.name.contains(".v.") }.forEach { runCatching { it.delete() } }
             return Outcome(null, lastError)
         }
 
@@ -544,8 +555,8 @@ class YtDlpRunner(private val context: Context) {
                 if (aRes.error.isNotBlank()) {
                     log("声音流报错：${extractErrorLine(aRes.error)}")
                 }
-                // 声音流退出码非 0 严禁交付残缺产物，清理中间文件后返回失败
-                freshFiles().filter { it.name.contains(".a.") || it.name.contains(".v.") }
+                // 声音流退出码非 0 严禁交付残缺产物，清理中间文件（含 .part/.part-Frag/.ytdl/.temp）后返回失败
+                allAttemptFiles().filter { it.name.contains(".a.") || it.name.contains(".v.") }
                     .forEach { runCatching { it.delete() } }
                 return Outcome(null, lastError)
             }
@@ -553,6 +564,7 @@ class YtDlpRunner(private val context: Context) {
         }
 
         if (vPart == null) {
+            allAttemptFiles().filter { it.name.contains(".v.") }.forEach { runCatching { it.delete() } }
             log("两遍都没拿到画面，这条大概被限流了")
             return Outcome(null, lastError)
         }
@@ -592,7 +604,7 @@ class YtDlpRunner(private val context: Context) {
                     if (simpleRes.error.isNotBlank()) {
                         log("单文件回退报错：${extractErrorLine(simpleRes.error)}")
                     }
-                    freshFiles()
+                    allAttemptFiles()
                         .filter { !it.name.contains(".v.") && !it.name.contains(".a.") }
                         .forEach { runCatching { it.delete() } }
                     null
@@ -646,7 +658,7 @@ class YtDlpRunner(private val context: Context) {
 
         // 统一要求 exitCode == 0 才交付成品；非 0 时一律丢弃全部新产生残片，严禁把残缺产物当成成功交付
         if (res.exitCode != 0) {
-            listFreshFiles(outDir, before, vaultId).forEach { partial ->
+            listAllAttemptFiles(outDir, before, vaultId).forEach { partial ->
                 log("HLS 下载未成功（退出码 ${res.exitCode}），丢弃残片：${partial.name}（${FormatUtil.humanSize(partial.length())}）")
                 runCatching { partial.delete() }
             }
@@ -768,20 +780,25 @@ class YtDlpRunner(private val context: Context) {
     }
 
     private fun cleanVaultAttemptPartials(outDir: File, before: Set<String>, vaultId: String) {
-        (outDir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name !in before && it.name.startsWith("$vaultId.") }
-            .forEach { runCatching { it.delete() } }
+        listAllAttemptFiles(outDir, before, vaultId).forEach { runCatching { it.delete() } }
     }
 
-    private fun listFreshFiles(outDir: File, before: Set<String>, vaultId: String? = null): List<File> =
+    /**
+     * 列出本次尝试新产生的所有文件（含 .part / .part-Frag* / .ytdl / .temp / .hls_tmp.ts 及 0 字节残片），
+     * 专用于失败分支彻底清理残片；仅排除 .meta 元数据与前置快照 [before]。
+     */
+    internal fun listAllAttemptFiles(outDir: File, before: Set<String>, vaultId: String? = null): List<File> =
         (outDir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.length() > 0 && it.name !in before }
+            .filter { it.isFile && it.name !in before && !it.name.endsWith(".meta") }
             .filter { vaultId == null || it.name.startsWith("$vaultId.") }
+
+    private fun listFreshFiles(outDir: File, before: Set<String>, vaultId: String? = null): List<File> =
+        listAllAttemptFiles(outDir, before, vaultId)
+            .filter { it.length() > 0 }
             .filter {
                 !it.name.endsWith(".part") &&
                     !it.name.contains(".part-Frag") &&
                     !it.name.endsWith(".ytdl") &&
-                    !it.name.endsWith(".meta") &&
                     !it.name.endsWith(".temp") &&
                     !it.name.endsWith(".hls_tmp.ts")
             }

@@ -639,4 +639,73 @@ class PagePullerBridgeTest {
         assertTrue("进度行必须包含实时速率，实际=$lastLine", lastLine.contains("/s"))
         out.delete()
     }
+
+    @Test
+    fun pullJs_enforcesConcurrency4Timeout45sAndCachedCredsGuard() {
+        val pullMethod = PagePuller::class.java.getDeclaredMethod(
+            "pullJs",
+            List::class.java,
+            String::class.java
+        ).apply { isAccessible = true }
+        val js = pullMethod.invoke(PagePuller, listOf("https://cdn.example.com/a.m3u8"), "nonce123") as String
+        assertTrue("SEG_CONC 应降为 4 避免大分片抢带宽", js.contains("var SEG_CONC = 4;"))
+        assertTrue("SEG_TIMEOUT_MS 应提至 45000", js.contains("var SEG_TIMEOUT_MS = 45000;"))
+        assertTrue(
+            "credsByOrigin 缓存命中后遇断连不得回退 omit，且未缓存源回退须在剩余预算内",
+            js.contains("if (!cached && first === 'include' && !isAbort && (!timeoutMs || remain > 1000))")
+        )
+
+        val timeoutMatch = Regex("""var\s+SEG_TIMEOUT_MS\s*=\s*(\d+)\s*;""").find(js)
+        val triesMatch = Regex("""tryBytes\(\s*s\.uri\s*,\s*(\d+)\s*\)""").find(js)
+        assertNotNull("应能从 pullJs 提取 SEG_TIMEOUT_MS", timeoutMatch)
+        assertNotNull("应能从 pullJs 提取 tryBytes(s.uri, N)", triesMatch)
+
+        val segTimeoutMs = timeoutMatch!!.groupValues[1].toLong()
+        val tries = triesMatch!!.groupValues[1].toInt()
+        assertEquals("分片最大尝试次数应为 3 以满足看门狗预算", 3, tries)
+
+        // tryBytes 指数退避：400ms * 2^attempt（第 0 次失败后等 400ms，第 1 次失败后等 800ms）
+        var backoffMs = 0L
+        for (attempt in 0 until (tries - 1)) {
+            backoffMs += 400L shl attempt
+        }
+
+        val idleField = PagePuller::class.java.getDeclaredField("IDLE_TIMEOUT_MS").apply {
+            isAccessible = true
+        }
+        val idleTimeoutMs = idleField.getLong(null)
+        val worstCaseMs = tries * segTimeoutMs + backoffMs
+        assertTrue(
+            "最坏单分片重试预算(${worstCaseMs}ms = ${tries}*${segTimeoutMs} + ${backoffMs}) 必须严格小于看门狗(${idleTimeoutMs}ms)",
+            worstCaseMs < idleTimeoutMs
+        )
+    }
+
+    @Test
+    fun bridge_cancelAndDropWithCancelledReportsNoResumeAndBlocksLateSegs() {
+        val out = tmpFile()
+        val logs = mutableListOf<String>()
+        val bridge = PagePuller.Bridge(out, { logs += it }, { _, _ -> })
+
+        bridge.start(JSONObject().apply { put("count", 3); put("diag", diag(3, 12.0)) }.toString(), "")
+        bridge.seg(0, b64(payload(91, 2048)), 0, 200, "")
+        assertTrue("首片落盘后临时文件应存在", out.exists() && out.length() > 0)
+
+        bridge.cancelAndDrop(cancelled = true)
+
+        assertTrue("cancelAndDrop 必须标记 finished", bridge.finished)
+        assertFalse("取消/暂停后必须删除未完成临时文件", out.exists())
+        assertTrue(
+            "日志应如实提示页内兜底暂不支持断点续传：${logs.joinToString(" | ")}",
+            logs.any { it.contains("页内兜底暂不支持断点续传") }
+        )
+        assertFalse(
+            "日志绝不能误报断点已保留",
+            logs.any { it.contains("断点已保留") }
+        )
+
+        // 迟到的 JS 回调不得复活临时文件
+        bridge.seg(1, b64(payload(92, 1024)), 1, 200, "")
+        assertFalse("迟到的 seg 回调不得复活已清理的临时文件", out.exists())
+    }
 }

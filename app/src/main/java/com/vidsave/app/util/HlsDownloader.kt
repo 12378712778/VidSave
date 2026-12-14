@@ -31,6 +31,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -525,6 +526,14 @@ object HlsDownloader {
         }
     }
 
+    /** 按已持久化的 `.hls_cache_*` 目录名在目录锁保护下安全清理断点缓存 */
+    internal fun clearCacheByDirName(outDir: File, dirName: String): Boolean {
+        val safeName = DownloadQueue.sanitizeHlsCacheDirName(dirName) ?: return false
+        val target = File(outDir, safeName)
+        if (!target.isDirectory) return false
+        return clearCacheDirSafely(target)
+    }
+
     /** 用户明确取消任务时彻底清除断点目录（若目录正被活跃下载任务占用则跳过，避免无锁误删） */
     fun clearCache(outDir: File, baseName: String, sourceKey: String? = null) {
         clearCacheDirSafely(cacheDirFor(outDir, baseName, sourceKey))
@@ -776,7 +785,7 @@ object HlsDownloader {
                     .take(8)
                     .joinToString("") { "%02x".format(it) }
             }
-            val normalizedVariant = activeOriginUrl.substringBefore('#')
+            val normalizedVariant = normalizeCacheKey(activeOriginUrl, "")
             val legacyMeta = buildString {
                 append("count=").append(total).append('\n')
                 append("first=").append(firstSeg.uri.substringBefore('?')).append('\n')
@@ -1655,6 +1664,49 @@ object HlsDownloader {
             box == 0x77696465       // wide
     }
 
+    private fun checkFfmpegUsableWithGuard(
+        context: Context,
+        timeoutMs: Long = 12_000L,
+        isCancelled: () -> Boolean
+    ): Boolean {
+        if (isCancelled() || Thread.currentThread().isInterrupted) return false
+        FfmpegCheck.cachedStatus(context)?.let { return it.usable }
+        val resultRef = AtomicReference<FfmpegCheck.Status?>(null)
+        val done = CountDownLatch(1)
+        val worker = Thread({
+            try {
+                resultRef.set(runCatching { FfmpegCheck.status(context) }.getOrNull())
+            } finally {
+                done.countDown()
+            }
+        }, "vidsave-ffmpeg-status").apply {
+            isDaemon = true
+            start()
+        }
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        try {
+            while (true) {
+                if (isCancelled() || Thread.currentThread().isInterrupted) {
+                    worker.interrupt()
+                    return false
+                }
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) {
+                    worker.interrupt()
+                    return false
+                }
+                val waitMs = minOf(100L, TimeUnit.NANOSECONDS.toMillis(remainingNs).coerceAtLeast(1L))
+                if (done.await(waitMs, TimeUnit.MILLISECONDS)) {
+                    return resultRef.get()?.usable == true
+                }
+            }
+        } catch (_: InterruptedException) {
+            worker.interrupt()
+            Thread.currentThread().interrupt()
+            return false
+        }
+    }
+
     /**
      * 公开单文件 TS 无损转 MP4 方法（供 [YtDlpRunner.maybeRemuxTs] 等调用）：
      * - 优先使用内置 ffmpeg 无损封装，附带 `-bsf:a aac_adtstoasc`；
@@ -1669,9 +1721,9 @@ object HlsDownloader {
         onLog: (String) -> Unit = {},
         isCancelled: () -> Boolean = { false }
     ): Boolean {
+        if (isCancelled() || Thread.currentThread().isInterrupted) return false
         if (!srcTs.isFile || srcTs.length() <= 0L) return false
-        val status = runCatching { FfmpegCheck.status(context) }.getOrNull()
-        if (status?.usable != true) return false
+        if (!checkFfmpegUsableWithGuard(context, timeoutMs = 12_000L, isCancelled = isCancelled)) return false
         val bin = FfmpegCheck.ffmpegBinary(context)
         if (!bin.isFile || bin.length() <= 0L) return false
         val ldPath = FfmpegCheck.ldLibraryPath(context)
@@ -1726,7 +1778,7 @@ object HlsDownloader {
             val deadlineNs = System.nanoTime() + TimeUnit.MINUTES.toNanos(5)
             try {
                 while (true) {
-                    if (isCancelled()) {
+                    if (isCancelled() || Thread.currentThread().isInterrupted) {
                         runCatching { proc.destroyForcibly() }
                         runCatching { tmpMp4.delete() }
                         lastErrLog = "ffmpeg 转封装已取消"
@@ -1742,6 +1794,12 @@ object HlsDownloader {
                         return false
                     }
                 }
+            } catch (_: InterruptedException) {
+                runCatching { proc.destroyForcibly() }
+                runCatching { tmpMp4.delete() }
+                Thread.currentThread().interrupt()
+                lastErrLog = "ffmpeg 转封装已取消"
+                return false
             } finally {
                 runCatching { reader.join(500) }
             }
@@ -1764,6 +1822,10 @@ object HlsDownloader {
                     val tail = lastErrLog.trim().lines().lastOrNull().orEmpty().take(120)
                     onLog("ffmpeg 无损转封装未成功（$tail），尝试系统封装…")
                 }
+                runCatching { tmpMp4.delete() }
+                return false
+            }
+            if (isCancelled() || Thread.currentThread().isInterrupted) {
                 runCatching { tmpMp4.delete() }
                 return false
             }
@@ -2367,14 +2429,27 @@ object HlsDownloader {
         rangeEnd: Long? = null,
         maxBytes: Int = -1
     ): FetchBytesResult {
+        val maxAttempts = 3
         var last = FetchBytesResult(error = "未执行")
-        repeat(3) { attempt ->
+        for (attempt in 0 until maxAttempts) {
             currentCoroutineContext().ensureActive()
-            last = fetchBytes(url, referer, cookie, rangeStart, rangeEnd, maxBytes)
+            last = fetchBytes(
+                url = url,
+                referer = referer,
+                cookie = cookie,
+                rangeStart = rangeStart,
+                rangeEnd = rangeEnd,
+                maxBytes = maxBytes,
+                useFreshHttp1 = attempt > 0
+            )
             val b = last.bytes
             if (b != null && b.isNotEmpty()) return last
             if (last.fatal) return last
-            if (attempt < 2) delay(400L * (attempt + 1))
+            val code = last.code
+            val nonRetryable = (code in 300..399) ||
+                (code in 400..499 && code != 408 && code != 429)
+            if (nonRetryable || attempt >= maxAttempts - 1) return last
+            delay(400L * (attempt + 1))
         }
         return last
     }
@@ -2385,17 +2460,25 @@ object HlsDownloader {
         cookie: String?,
         rangeStart: Long = -1L,
         rangeEnd: Long? = null,
-        maxBytes: Int = -1
+        maxBytes: Int = -1,
+        useFreshHttp1: Boolean = false
     ): FetchBytesResult {
         currentCoroutineContext().ensureActive()
+        val tempPool = if (useFreshHttp1) NetClient.newHttp1Pool(maxIdle = 2, keepAliveSec = 15L) else null
         return try {
             val reqBuilder = NetClient.browserRequest(url, referer = referer, cookie = cookie, accept = "*/*")
+            if (useFreshHttp1) reqBuilder.header("Connection", "close")
             val sentRange = rangeStart >= 0L
             if (sentRange) {
                 val headerVal = if (rangeEnd != null) "bytes=$rangeStart-$rangeEnd" else "bytes=$rangeStart-"
                 reqBuilder.header("Range", headerVal)
             }
-            NetClient.useCancellable(reqBuilder.build(), NetClient.withTimeouts(10_000L, 20_000L)) { resp ->
+            val client = if (tempPool != null) {
+                NetClient.withHttp1Pool(tempPool, connectMs = 12_000L, readMs = 20_000L)
+            } else {
+                NetClient.withTimeouts(10_000L, 20_000L)
+            }
+            NetClient.useCancellable(reqBuilder.build(), client) { resp ->
                     if (!resp.isSuccessful) {
                         return FetchBytesResult(code = resp.code)
                     }
@@ -2460,6 +2543,8 @@ object HlsDownloader {
         } catch (t: Throwable) {
             currentCoroutineContext().ensureActive()
             FetchBytesResult(error = "${t.javaClass.simpleName}: ${t.message ?: ""}".take(90))
+        } finally {
+            if (tempPool != null) NetClient.evictPoolAsync(tempPool)
         }
     }
 

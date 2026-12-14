@@ -139,7 +139,8 @@ class MainActivity : AppCompatActivity() {
             MotionFx.launchFromView(this, b.tvCookie, Intent(this, CookieActivity::class.java))
         }
         b.tvQueueClearDone.setOnClickListener {
-            DownloadService.queue.removeFinished()
+            val removed = DownloadService.queue.removeFinished()
+            DownloadService.cleanupRemovedFailedTasks(this, removed)
         }
 
         MotionFx.attachPressScale(b.btnDownload, 0.96f)
@@ -625,66 +626,41 @@ class MainActivity : AppCompatActivity() {
 
     private fun retryQueueEntry(entry: DownloadQueue.Entry) {
         val task = entry.task
-        val safeUrl = upgradeHttpToHttps(task.url)
+        val upgradedUrl = upgradeHttpToHttps(task.url)
+        val safeUrl = LinkParser.normalize(upgradedUrl).ifBlank { upgradedUrl }
         val useCookies = task.useCookies || LinkParser.kindOf(safeUrl) == LinkParser.Kind.X
         val hint = task.hint ?: safeUrl
         val directUrl = task.directUrl?.takeIf { it.isNotBlank() }?.let { upgradeHttpToHttps(it) }
-        if (directUrl != null) {
-            val dupKey = LinkParser.dedupKey(safeUrl) to directUrl
-            val alreadyActive = DownloadService.queue.snapshot().any { e ->
-                (e.state == DownloadQueue.State.QUEUED ||
-                    e.state == DownloadQueue.State.RUNNING ||
-                    e.state == DownloadQueue.State.PAUSED) &&
-                    (LinkParser.dedupKey(e.task.url) to e.task.directUrl) == dupKey
-            }
-            if (alreadyActive) {
-                DownloadService.queue.removeTerminal(entry.id)
-                toast("该任务已在下载队列中")
-                return
-            }
-            val newTask = DownloadService.queue.enqueue(
-                url = safeUrl,
-                referer = task.referer,
-                useCookies = useCookies,
-                hint = hint,
-                directUrl = directUrl,
-                vaultId = task.vaultId
-            )
-            val wakeIntent = Intent(this, DownloadService::class.java).apply {
-                action = DownloadService.ACTION_START_BATCH
-            }
-            val started = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(wakeIntent)
-                } else {
-                    startService(wakeIntent)
-                }
-            }
-            if (started.isFailure) {
-                // 启动前台服务受限时回滚新入队项并保留原失败条目，避免重试条目凭空丢失
-                DownloadService.queue.cancel(newTask.id)
-                DownloadService.queue.clearCancelled(newTask.id)
-                val err = started.exceptionOrNull()
-                appendLog("无法唤醒下载服务（系统后台限制）：${err?.javaClass?.simpleName ?: "未知错误"}")
-                toast("系统限制启动后台下载服务，请保持应用在前台后重试")
-                return
-            }
-            DownloadService.queue.removeTerminal(entry.id)
-        } else {
-            val started = DownloadService.start(
-                context = this,
-                url = safeUrl,
-                referer = task.referer,
-                useCookies = useCookies,
-                hint = hint,
-                vaultId = task.vaultId
-            )
-            if (!started) {
-                toast("系统限制启动后台下载服务，请保持应用在前台后重试")
-                return
-            }
-            DownloadService.queue.removeTerminal(entry.id)
+
+        val dupKey = LinkParser.dedupKey(safeUrl) to directUrl
+        val alreadyActive = DownloadService.queue.snapshot().any { e ->
+            (e.state == DownloadQueue.State.QUEUED ||
+                e.state == DownloadQueue.State.RUNNING ||
+                e.state == DownloadQueue.State.PAUSED) &&
+                (LinkParser.dedupKey(e.task.url) to e.task.directUrl) == dupKey
         }
+        if (alreadyActive) {
+            DownloadService.queue.removeTerminal(entry.id)
+            toast("该任务已在下载队列中")
+            return
+        }
+
+        // 走受 pendingStartCount 保护的同步入队 + 单条唤醒，消除异步入队与服务退场/清盘竞态
+        val started = DownloadService.enqueueAndStartSingle(
+            context = this,
+            url = safeUrl,
+            referer = task.referer,
+            useCookies = useCookies,
+            hint = hint,
+            directUrl = directUrl,
+            vaultId = task.vaultId,
+            hlsCacheDirName = task.hlsCacheDirName
+        )
+        if (!started) {
+            toast("系统限制启动后台下载服务，请保持应用在前台后重试")
+            return
+        }
+        DownloadService.queue.removeTerminal(entry.id)
         appendLog("已重新加入队列：${entry.title}")
         toast("已重新加入队列")
     }
@@ -885,7 +861,7 @@ class MainActivity : AppCompatActivity() {
                         else -> d.ifBlank { "下载中" }
                     }
                 }
-                DownloadQueue.State.PAUSED -> "已暂停（断点保留）"
+                DownloadQueue.State.PAUSED -> e.detail.takeIf { it.isNotBlank() && it != "已暂停" } ?: "已暂停（断点保留）"
                 DownloadQueue.State.DONE -> "已完成 · 点击打开"
                 DownloadQueue.State.FAILED -> "失败：${e.error ?: ""}（点此看详情）"
             }
