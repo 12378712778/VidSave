@@ -24,16 +24,16 @@ class LinkParserTest {
     @Test
     fun firstUrl_stripsChinesePunctuation() {
         assertEquals(
-            "https://media.example.net/v/abcdefgh12",
-            LinkParser.firstUrl("链接在这里：https://media.example.net/v/abcdefgh12。赶紧的")
+            "https://example.com/v/abcdefgh12",
+            LinkParser.firstUrl("链接在这里：https://example.com/v/abcdefgh12。赶紧的")
         )
         assertEquals(
-            "https://media.example.net/v/abcdefgh12",
-            LinkParser.firstUrl("（https://media.example.net/v/abcdefgh12）")
+            "https://example.com/v/abcdefgh12",
+            LinkParser.firstUrl("（https://example.com/v/abcdefgh12）")
         )
         assertEquals(
-            "https://media.example.net/v/abcdefgh12",
-            LinkParser.firstUrl("【https://media.example.net/v/abcdefgh12】")
+            "https://example.com/v/abcdefgh12",
+            LinkParser.firstUrl("【https://example.com/v/abcdefgh12】")
         )
     }
 
@@ -84,7 +84,7 @@ class LinkParserTest {
         assertEquals(LinkParser.Kind.TELEGRAM, LinkParser.kindOf("https://telegram.me/durov"))
         assertEquals(LinkParser.Kind.STREAM, LinkParser.kindOf("https://cdn.a.com/v/x.mp4"))
         assertEquals(LinkParser.Kind.STREAM, LinkParser.kindOf("https://cdn.a.com/v/x.M3U8?token=1"))
-        assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://media.example.net/v/abcdefgh12"))
+        assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://example.com/v/abcdefgh12"))
         // 不能把「看起来像」的域名认成 X
         assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://notx.com/a"))
         assertEquals(LinkParser.Kind.WEB, LinkParser.kindOf("https://x.com.evil.cn/a"))
@@ -126,18 +126,18 @@ class LinkParserTest {
     // ---------------------------------------------------------------- 视频编号提取（4.5.1）
 
     @Test
-    fun linkParser_extractsVideoCode() {
+    fun linkParser_extractsVideoCodeFromPathAndTitle() {
         assertEquals(
             "clip-1001",
             LinkParser.extractVideoCode("https://media.example.net/v/clip-1001")
         )
         assertEquals(
             "abc-1234",
-            LinkParser.extractVideoCode("ABC-1234 高清中文")
+            LinkParser.extractVideoCode("ABC-1234 高清演示")
         )
         assertEquals(
             "media-2026",
-            LinkParser.extractVideoCode("https://example.com/watch/media-2026?from=share")
+            LinkParser.extractVideoCode("https://example.com/watch/media-2026?hd=1")
         )
     }
 

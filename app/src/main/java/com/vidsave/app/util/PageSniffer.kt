@@ -228,7 +228,7 @@ object PageSniffer {
                 }
             }
 
-            // 给出足够诊断信息，但不把页面原始内容倒进日志
+            // 给出足够诊断信息，但不把敏感页面内容倒进日志
             val allUrls = HTTP_URL_RE.findAll(text).count()
             val flags = buildList {
                 if (text.contains("__NEXT_DATA__")) add("NEXT")

@@ -156,4 +156,69 @@ class HistoryOptimisticStatusTest {
         assertTrue(progressMap.containsKey(kActive))
         assertEquals(73, progressMap[kActive])
     }
+
+    @Test
+    fun mergeInFlightStatus_matchesByPageUrlFallbackWhenItemUrlIsDirectLink() {
+        val directWithPage = item(
+            url = "https://cdn.example.com/hls/stream_9001.m3u8?token=abc",
+            status = HistoryStore.STATUS_FAILED,
+            pageUrl = "https://x.com/bob/status/9001/",
+            title = "direct-9001"
+        )
+        val unmatchedDirect = item(
+            url = "https://cdn.example.com/hls/stream_9002.m3u8?token=def",
+            status = HistoryStore.STATUS_NEW,
+            pageUrl = "https://x.com/bob/status/9002/",
+            title = "direct-9002"
+        )
+
+        val inFlightUrls = setOf(
+            // 与 directWithPage.url 完全不同，但 dedupKey 命中 directWithPage.pageUrl
+            "https://x.com/bob/status/9001?s=20&t=track9001"
+        )
+
+        val merged = HistoryActivity.mergeInFlightStatus(
+            items = listOf(directWithPage, unmatchedDirect),
+            inFlightUrls = inFlightUrls
+        )
+
+        assertEquals(2, merged.size)
+        assertEquals(HistoryStore.STATUS_DOWNLOADING, merged[0].status)
+        assertEquals(HistoryStore.STATUS_NEW, merged[1].status)
+    }
+
+    @Test
+    fun markOptimisticDownloading_matchesByPageUrlFallbackAndClearsOldProgress() {
+        val directWithPage = item(
+            url = "https://cdn.example.com/media/clip_8001.mp4?expires=170000",
+            status = HistoryStore.STATUS_FAILED,
+            pageUrl = "https://video.example.com/post/8001?utm_source=share&id=88",
+            title = "direct-8001"
+        )
+        val otherDownloading = item(
+            url = "https://cdn.example.com/media/clip_8002.mp4",
+            status = HistoryStore.STATUS_DOWNLOADING,
+            pageUrl = "https://video.example.com/post/8002?id=89",
+            title = "direct-8002"
+        )
+
+        val directKey = LinkParser.dedupKey(directWithPage.url)
+        val otherKey = LinkParser.dedupKey(otherDownloading.url)
+        val progressMap = hashMapOf(
+            directKey to 55,
+            otherKey to 31
+        )
+
+        val updated = HistoryActivity.markOptimisticDownloading(
+            items = listOf(directWithPage, otherDownloading),
+            targetUrls = listOf("https://video.example.com/post/8001/?id=88&spm=feed"),
+            progressMap = progressMap
+        )
+
+        assertEquals(HistoryStore.STATUS_DOWNLOADING, updated[0].status)
+        assertEquals(HistoryStore.STATUS_DOWNLOADING, updated[1].status)
+        assertFalse("按 pageUrl 命中的条目旧进度缓存应被清除", progressMap.containsKey(directKey))
+        assertNull(progressMap[directKey])
+        assertEquals(31, progressMap[otherKey])
+    }
 }

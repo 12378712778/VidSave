@@ -95,7 +95,8 @@ class HistoryActivity : AppCompatActivity() {
             if (items.isEmpty()) return items
             return items.map { item ->
                 val itemKey = LinkParser.dedupKey(item.url)
-                if (itemKey in targetKeys) {
+                val pageHit = item.pageUrl.isNotBlank() && LinkParser.dedupKey(item.pageUrl) in targetKeys
+                if (itemKey in targetKeys || pageHit) {
                     progressMap?.remove(itemKey)
                     if (item.status == HistoryStore.STATUS_DOWNLOADING) {
                         item
@@ -397,7 +398,7 @@ class HistoryActivity : AppCompatActivity() {
                 .setTitle("重试全部失败任务？")
                 .setMessage("将把 ${failedItems.size} 条失败记录重新加入下载队列。")
                 .setPositiveButton("全部重试") { _, _ ->
-                    DownloadService.startBatch(
+                    val started = DownloadService.startBatch(
                         this,
                         failedItems.map { item ->
                             DownloadService.BatchItem(
@@ -408,8 +409,12 @@ class HistoryActivity : AppCompatActivity() {
                             )
                         }
                     )
-                    applyOptimisticDownloading(failedItems.map { it.url })
-                    toast("已将 ${failedItems.size} 条任务重新加入队列")
+                    if (started) {
+                        applyOptimisticDownloading(failedItems.map { it.url })
+                        toast("已将 ${failedItems.size} 条任务重新加入队列")
+                    } else {
+                        toast("启动下载服务失败，请稍后重试")
+                    }
                 }
                 .setNegativeButton("取消", null)
         )
@@ -601,7 +606,10 @@ class HistoryActivity : AppCompatActivity() {
                 if (data[i] != updated[i]) {
                     data[i] = updated[i]
                     changedIndices.add(i)
-                } else if (LinkParser.dedupKey(data[i].url) in targetKeys) {
+                } else if (
+                    LinkParser.dedupKey(data[i].url) in targetKeys ||
+                    (data[i].pageUrl.isNotBlank() && LinkParser.dedupKey(data[i].pageUrl) in targetKeys)
+                ) {
                     changedIndices.add(i)
                 }
             }

@@ -104,7 +104,7 @@ class HlsDownloaderTest {
         val progressLines = ArrayList<String>()
         val file = HlsDownloader.download(
             playlistUrl = server.url("/master.m3u8").toString(),
-            referer = "https://media.example.net/",
+            referer = "https://example.com/",
             cookie = null,
             outDir = outDir,
             baseName = "test_video",
@@ -162,7 +162,7 @@ class HlsDownloaderTest {
         val logs = ArrayList<String>()
         val file = HlsDownloader.download(
             playlistUrl = server.url("/api/hls/vid1").toString(),
-            referer = "https://media.example.net/v/vid1",
+            referer = "https://example.com/v/vid1",
             cookie = null,
             outDir = outDir,
             baseName = "png_disguised",
@@ -244,7 +244,7 @@ class HlsDownloaderTest {
         val logs = ArrayList<String>()
         val file = HlsDownloader.download(
             playlistUrl = server.url("/index.m3u8").toString(),
-            referer = "https://media.example.net/",
+            referer = "https://example.com/",
             cookie = null,
             outDir = outDir,
             baseName = "fail_video",

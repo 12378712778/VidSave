@@ -6,8 +6,8 @@ VidSave L2：真实 Chromium（Playwright）+ 双端口跨域 Mock HLS 服务器
 硬要求（AGENTS.md / 计划 4.1）：
   * 本脚本**直接从 Kotlin 源码**里抽 `pullJs` / `GATE_JS` / `HOOK_JS` / `SCAN_JS` / `probeJs`，
     不另写一份「长得像」的 JS。源码改了，这里跑的立刻就是新代码。
-  * 双端口：端口 A 是页面站（确认门 / 播放器 / 同源接口），端口 B 是 CDN
-    （没有页面 Origin 直接 401 —— 复刻带 Origin 校验 CDN 返回 `not authorized` 的真实行为）。
+  * 双端口：端口 A 是页面站（遮罩确认页 / 播放器 / 同源接口），端口 B 是 CDN
+    （没有页面 Origin 直接 401 —— 复刻严格校验 Origin 的真实 CDN 行为）。
   * 分片母本是用 `av` 现编的真实 MPEG-TS，AES-128-CBC 用 `cryptography` 真加密。
 
 跑法：python tools/test_js_e2e.py
@@ -601,14 +601,14 @@ def scenario_4d(page, cdn, scripts):
 
 
 def scenario_5(page, cdn, scripts):
-    """GATE_JS 点掉确认门 + HOOK_JS 抓到无后缀播放列表 + probeJs + SCAN_JS。"""
-    print("\n[场景 5] 确认门 / fetch 钩子 / 页面内探测 / DOM 扫描")
+    """GATE_JS 点掉遮罩弹窗 + HOOK_JS 抓到无后缀播放列表 + probeJs + SCAN_JS。"""
+    print("\n[场景 5] 遮罩弹窗 / fetch 钩子 / 页面内探测 / DOM 扫描")
     # 模拟 onPageStarted 的最早期注入
     page.add_init_script(scripts["hook"])
     page.goto(cdn.page_origin + "/page/5", wait_until="load")
 
     gate_result = page.evaluate(scripts["gate"])
-    check(str(gate_result).startswith("clicked:"), "场景5 GATE_JS 点中了确认门", str(gate_result))
+    check(str(gate_result).startswith("clicked:"), "场景5 GATE_JS 点中了遮罩确认按钮", str(gate_result))
     page.wait_for_function("() => window.__gatePassed === true", timeout=10_000)
     check(True, "场景5 点完门之后页面的回调真的跑了（遮罩消失）")
 
@@ -1235,7 +1235,7 @@ def aae(key, iv, data):
 
 
 class Pages(BaseMock):
-    """页面站：确认门页面 + 同源接口。"""
+    """页面站：遮罩确认页 + 同源接口。"""
 
     def __init__(self):
         super().__init__("pages")

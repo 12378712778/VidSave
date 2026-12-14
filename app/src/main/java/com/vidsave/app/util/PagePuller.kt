@@ -41,8 +41,8 @@ import kotlin.coroutines.resume
  * 页面内取分片：外部下载器（yt-dlp / HttpURLConnection）拿不到分片时，
  * 让页面自己用它的身份把每个分片 fetch 回来，再通过 JS 桥交给本机落盘。
  *
- * 为什么这条路可能通：部分 SPA 站点的 CDN 对外部请求回 401，但响应头写着
- * `access-control-allow-origin: <页面源>` —— 它认的是「来自页面的请求」。
+ * 为什么这条路可能通：部分站点的 CDN 对外部请求回 401，但响应头写着
+ * `access-control-allow-origin: <origin>` —— 它认的是「来自页面的请求」。
  * 页面里 fetch 会带上浏览器自己附加的 Cookie / Origin / Sec-Fetch-*，一个都不漏。
  *
  * 分片采用有界并发拉取 + 严格按序号顺序落盘，兼顾速度、内存占用与序号连续性校验。
@@ -136,7 +136,7 @@ object PagePuller {
         return now - lastInjectAttemptAt > retryIntervalMs
     }
 
-    /** 跨 TLD 镜像家族白名单（默认空，仅保留同主域校验） */
+    /** 明确白名单镜像家族：默认留空，仅允许同主域重定向，禁止任意 SLD 同名域放行 */
     private val ALLOWED_MIRROR_FAMILIES: List<Set<String>> = emptyList()
 
     internal fun isAllowedMirrorRedirect(currentHost: String?, targetHost: String?): Boolean {
@@ -1231,7 +1231,7 @@ object PagePuller {
                             val curHost = curUri?.host?.lowercase(Locale.ROOT)
                             val curScheme = curUri?.scheme?.lowercase(Locale.ROOT)
                             val reqHost = runCatching { URI(reqUrl.orEmpty()).host?.lowercase(Locale.ROOT) }.getOrNull()
-                            // 仅放行同主域重定向，严禁向任意第三方域重绑通信桥与注入 NONCE
+                            // 仅放行同主域或明确白名单镜像家族跨 TLD 重定向，严禁向任意第三方域重绑通信桥与注入 NONCE
                             val isMirrorRedirect = isAllowedMirrorRedirect(curHost, reqHost)
                             if (isRedirect && isMirrorRedirect && !reqUrl.isNullOrBlank() &&
                                 !WebViewExtractor.shouldBlockNavigation(

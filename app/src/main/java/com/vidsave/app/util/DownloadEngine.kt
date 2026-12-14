@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 单任务下载流水线：直连快通道 → yt-dlp → 嗅探兜底。
+ * 单任务下载流水线：直连快通道 → yt-dlp / rou 专用通道 → 嗅探兜底。
  *
  * 从原 `DownloadService.runOne` 整体搬出，Service 只保留生命周期与调度，
  * 方便单测和后续替换执行层。
@@ -68,6 +68,7 @@ class DownloadEngine(
         private const val MIN_VALID_VIDEO_SECONDS = 0.5
         private val DL_LINE_RE = Regex("""^\[download]\s*(.+)""")
         private val SANITIZE_RE = Regex("""[\\/:*?"<>|\n\r\t]""")
+        private val ERR_CODE_RE = Regex("\\berr_[a-z0-9_]{3,}\\b")
 
         private data class PausedCleanupMeta(
             val outDir: File?,
@@ -114,7 +115,8 @@ class DownloadEngine(
             "502 bad gateway",
             "503 service",
             "504 gateway",
-            "cloudflare"
+            "| cloudflare",
+            "cloudflare challenge"
         )
 
         private val GENERIC_PATH_SEGMENTS = hashSetOf(
@@ -135,11 +137,12 @@ class DownloadEngine(
                 .replace('‘', '\'')
                 .lowercase(Locale.ROOT)
             if (normalized.isEmpty()) return true
-            if (normalized.startsWith("http://") ||
+            if (normalized == "cloudflare" ||
+                normalized.startsWith("http://") ||
                 normalized.startsWith("https://") ||
-                normalized.startsWith("err_") ||
                 normalized.startsWith("data:") ||
-                normalized.startsWith("about:blank")
+                normalized.startsWith("about:blank") ||
+                ERR_CODE_RE.containsMatchIn(normalized)
             ) {
                 return true
             }

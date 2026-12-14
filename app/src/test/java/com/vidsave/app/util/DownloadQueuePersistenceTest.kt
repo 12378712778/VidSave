@@ -59,7 +59,7 @@ class DownloadQueuePersistenceTest {
 
             // 2. FAILED 带断点任务（vaultId + hlsCacheDirName）
             val tFailedBreakpoint = queue.enqueue(
-                url = "https://cdn.example.org/v/failed-bp",
+                url = "https://example.com/v/failed-bp",
                 hint = "失败带断点任务"
             )
             assertEquals(tFailedBreakpoint.id, queue.takeNext()?.id)
@@ -100,7 +100,7 @@ class DownloadQueuePersistenceTest {
             assertEquals("vault_paused_01", restoredPaused.task.vaultId)
             assertEquals(".hls_cache_1122334455667788", restoredPaused.task.hlsCacheDirName)
 
-            val restoredFailedBp = byUrl["https://cdn.example.org/v/failed-bp"]
+            val restoredFailedBp = byUrl["https://example.com/v/failed-bp"]
             assertNotNull(restoredFailedBp)
             assertEquals(DownloadQueue.State.FAILED, restoredFailedBp!!.state)
             assertEquals("vault_failed_02", restoredFailedBp.task.vaultId)

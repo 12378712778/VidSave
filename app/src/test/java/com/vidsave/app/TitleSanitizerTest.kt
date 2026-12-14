@@ -36,8 +36,10 @@ class TitleSanitizerTest {
             "This site can't be reached",
             "  THIS SITE CAN’T BE REACHED  ",
             "ERR_CONNECTION_TIMED_OUT",
+            "ERR_CONNECTION_REFUSED",
             "err_name_not_resolved",
             "  ERR_SSL_PROTOCOL_ERROR  ",
+            "Site error: ERR_NAME_NOT_RESOLVED",
             "about:blank",
             "  ABOUT:BLANK  ",
             "data:text/html,<h1>Error</h1>",
@@ -70,6 +72,7 @@ class TitleSanitizerTest {
             "504 Gateway",
             "504 Gateway Time-out",
             "Cloudflare",
+            "Cloudflare Challenge",
             "  cloudflare challenge  "
         )
         for (title in cases) {
@@ -98,10 +101,11 @@ class TitleSanitizerTest {
             "404号房间的秘密",
             "503路公交车夜行实拍",
             "How to fix error in Kotlin",
-            "My ERR_TEST tutorial",
+            "Cloudflare tutorial",
+            "How Cloudflare Workers work",
             "data analysis 101",
             "普通中文视频标题 - 1080P",
-            "测试标题 - Demo"
+            "测试标题 - Example"
         )
         for (title in cases) {
             assertFalse("不应误杀正常标题：$title", DownloadEngine.isInvalidPageTitle(title))

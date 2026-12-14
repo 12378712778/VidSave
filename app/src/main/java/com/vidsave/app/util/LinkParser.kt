@@ -502,7 +502,7 @@ object LinkParser {
         }
     }
 
-    /** 从链接路径或标题中提取通用媒体编号（如 clip-2026-001），用作兜底文件名 */
+    /** 从链接路径或标题中提取干净媒体编号（如 clip-2026-001），用作兜底文件名 */
     fun extractVideoCode(text: String?): String? {
         if (text.isNullOrBlank()) return null
         return VIDEO_CODE_RE.find(text)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)

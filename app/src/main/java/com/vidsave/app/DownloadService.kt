@@ -316,12 +316,11 @@ class DownloadService : Service(), DownloadEngine.Host {
          * 直接在进程内批量入队到 [queue]（对当前处于 QUEUED/RUNNING 的相同 (url, directUrl) 去重跳过），
          * 再仅发一条轻量唤醒 Intent，彻底消除长 URL 塞进 Intent extras 触发 Binder 1MB 超限风险。
          */
-        fun startBatch(context: Context, items: List<BatchItem>) {
-            if (items.isEmpty()) return
+        fun startBatch(context: Context, items: List<BatchItem>): Boolean {
+            if (items.isEmpty()) return false
             if (items.size == 1) {
                 val it = items[0]
-                start(context, it.url, it.referer, it.useCookies, it.hint)
-                return
+                return start(context, it.url, it.referer, it.useCookies, it.hint)
             }
             // 先挂起在途启动保护计数，防止退场中的旧实例 onDestroy() 在入队后把新 QUEUED 误翻为 PAUSED
             pendingStartCount.incrementAndGet()
@@ -357,7 +356,7 @@ class DownloadService : Service(), DownloadEngine.Host {
                 }
                 val addedEntries = queue.enqueueBatch(toEnqueue)
                 val added = addedEntries.size
-                if (added == 0 && resumedIds.isEmpty() && !queue.hasWork()) return
+                if (added == 0 && resumedIds.isEmpty() && !queue.hasWork()) return false
                 val i = Intent(context, DownloadService::class.java).apply {
                     action = ACTION_START_BATCH
                     putExtra(EXTRA_TRACKED_START, true)
@@ -371,12 +370,14 @@ class DownloadService : Service(), DownloadEngine.Host {
                 }
                 if (startForegroundServiceCompat(context, i)) {
                     handedOff = true
+                    return true
                 } else {
                     addedEntries.forEach { queue.pause(it.id) }
                     resumedIds.forEach { queue.pause(it) }
                     val msg = "系统限制后台启动下载服务，请回到应用重试"
                     recordLog(msg)
                     events.tryEmit(Event.Log(msg))
+                    return false
                 }
             } finally {
                 if (!handedOff) {
@@ -654,6 +655,13 @@ class DownloadService : Service(), DownloadEngine.Host {
                         if (firstStart) "准备批量下载（$countForNotif 个）…" else "并发下载中（队列 ${queue.queuedCount()}）"
                     )
                     if (!fgOk) return START_NOT_STICKY
+                    val queuedTasks = buildList {
+                        batchIds?.forEach { id -> queue.entryOf(id)?.task?.let { add(it) } }
+                        resumedIds?.forEach { id -> queue.entryOf(id)?.task?.let { add(it) } }
+                    }
+                    if (queuedTasks.isNotEmpty()) {
+                        markHistoryDownloadingSync(queuedTasks)
+                    }
                     if (resumedCount > 0) {
                         emit(Event.Log("已恢复 $resumedCount 个暂停任务"))
                     }
@@ -662,27 +670,6 @@ class DownloadService : Service(), DownloadEngine.Host {
                     }
                     if (added > 0) {
                         emit(Event.Log("已批量入队 $added 个任务（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
-                    }
-                    val queuedTasks = buildList {
-                        batchIds?.forEach { id -> queue.entryOf(id)?.task?.let { add(it) } }
-                        resumedIds?.forEach { id -> queue.entryOf(id)?.task?.let { add(it) } }
-                    }
-                    if (queuedTasks.isNotEmpty()) {
-                        scope.launch(Dispatchers.IO) {
-                            queuedTasks.forEach { task ->
-                                val st = queue.stateOf(task.id)
-                                if (st == DownloadQueue.State.QUEUED || st == DownloadQueue.State.RUNNING) {
-                                    runCatching {
-                                        HistoryStore.markStatusIfExists(
-                                            context = applicationContext,
-                                            url = task.url,
-                                            status = HistoryStore.STATUS_DOWNLOADING,
-                                            pageUrl = task.referer
-                                        )
-                                    }
-                                }
-                            }
-                        }
                     }
                     launchWorkersIfNeeded()
                     if (activeWorkers.get() == 0 && !queue.hasWork()) {
@@ -717,10 +704,18 @@ class DownloadService : Service(), DownloadEngine.Host {
                         return START_NOT_STICKY
                     }
 
+                    val referer = intent.getStringExtra(EXTRA_REFERER)
                     val paused = findPausedTaskByUrl(url)
                     if (paused != null && queue.resume(paused.id)) {
                         runner.clearCancelled(DownloadEngine.procIdOf(paused.id))
                         if (!startForegroundCompat("继续下载…")) return START_NOT_STICKY
+                        val pausedTaskForHistory = if (paused.task.referer.isNullOrBlank() && !referer.isNullOrBlank()) {
+                            paused.task.copy(referer = referer)
+                        } else {
+                            paused.task
+                        }
+                        markHistoryDownloadingSync(listOf(pausedTaskForHistory))
+                        emit(Event.Queued(queue.queuedCount()))
                         emit(Event.Log("该链接已有暂停任务，已直接继续下载"))
                         launchWorkersIfNeeded()
                         if (activeWorkers.get() == 0 && !queue.hasWork()) {
@@ -731,7 +726,6 @@ class DownloadService : Service(), DownloadEngine.Host {
                         return START_NOT_STICKY
                     }
 
-                    val referer = intent.getStringExtra(EXTRA_REFERER)
                     val enqueuedTask = queue.enqueue(
                         url = url,
                         referer = referer,
@@ -745,23 +739,10 @@ class DownloadService : Service(), DownloadEngine.Host {
                         if (firstStart) "准备中…" else "并发下载中（队列 ${queue.queuedCount()}）"
                     )
                     if (!fgOk) return START_NOT_STICKY
+                    markHistoryDownloadingSync(listOf(enqueuedTask))
                     emit(Event.Queued(queue.queuedCount()))
                     if (!firstStart) {
                         emit(Event.Log("已入队（待处理 ${queue.queuedCount()} 个，最多 ${queue.maxConcurrent} 路并发）"))
-                    }
-                    val enqueuedTaskId = enqueuedTask.id
-                    scope.launch(Dispatchers.IO) {
-                        val st = queue.stateOf(enqueuedTaskId)
-                        if (st == DownloadQueue.State.QUEUED || st == DownloadQueue.State.RUNNING) {
-                            runCatching {
-                                HistoryStore.markStatusIfExists(
-                                    context = applicationContext,
-                                    url = url,
-                                    status = HistoryStore.STATUS_DOWNLOADING,
-                                    pageUrl = referer
-                                )
-                            }
-                        }
                     }
                     launchWorkersIfNeeded()
                     if (activeWorkers.get() == 0 && !queue.hasWork()) {
@@ -779,6 +760,27 @@ class DownloadService : Service(), DownloadEngine.Host {
                     finishIfIdleOrKeepForeground(startId)
                 }
                 return START_NOT_STICKY
+            }
+        }
+    }
+
+    /**
+     * 在 launchWorkersIfNeeded() 启动工作协程之前同步更新 HistoryStore 内存快照为 STATUS_DOWNLOADING
+     * （HistoryStore.writeLocked 仅在锁内更新内存并交由单线程 ioExecutor 异步落盘，无主线程磁盘写阻塞），
+     * 严格保证 STATUS_DOWNLOADING 先于 worker 结束写入的 STATUS_DONE / STATUS_FAILED，消除异步竞态倒灌。
+     */
+    private fun markHistoryDownloadingSync(tasks: List<DownloadQueue.Task>) {
+        tasks.forEach { task ->
+            val st = queue.stateOf(task.id)
+            if (st == DownloadQueue.State.QUEUED || st == DownloadQueue.State.RUNNING) {
+                runCatching {
+                    HistoryStore.markStatusIfExists(
+                        context = applicationContext,
+                        url = task.url,
+                        status = HistoryStore.STATUS_DOWNLOADING,
+                        pageUrl = task.referer
+                    )
+                }
             }
         }
     }

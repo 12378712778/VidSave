@@ -242,10 +242,10 @@ class PageSnifferTest {
             )
         )
 
-        // 合法公网同主域子域主帧重定向放行（media.example.net -> cdn.example.net）
+        // 合法同站子域主帧重定向放行（media.example.net -> www.media.example.net）
         assertFalse(
             WebViewExtractor.shouldBlockNavigation(
-                targetUrl = "https://cdn.example.net/v/clip-1001",
+                targetUrl = "https://www.media.example.net/v/clip-1001",
                 pageHost = "media.example.net",
                 isForMainFrame = true,
                 isRedirect = true
@@ -356,7 +356,7 @@ class PageSnifferTest {
         assertTrue(
             "HTTPS 页面即使主帧 redirect 也必须拦截降级到 HTTP",
             WebViewExtractor.shouldBlockNavigation(
-                targetUrl = "http://cdn.example.net/v/clip-1001",
+                targetUrl = "http://www.media.example.net/v/clip-1001",
                 pageHost = "media.example.net",
                 isForMainFrame = true,
                 isRedirect = true,
@@ -364,9 +364,9 @@ class PageSnifferTest {
             )
         )
         assertFalse(
-            "HTTPS 页面重定向到同协议 HTTPS 同主域应放行",
+            "HTTPS 页面重定向到同协议 HTTPS 公网镜像应放行",
             WebViewExtractor.shouldBlockNavigation(
-                targetUrl = "https://cdn.example.net/v/clip-1001",
+                targetUrl = "https://www.media.example.net/v/clip-1001",
                 pageHost = "media.example.net",
                 isForMainFrame = true,
                 isRedirect = true,

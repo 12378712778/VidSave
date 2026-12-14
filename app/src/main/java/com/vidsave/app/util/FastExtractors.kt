@@ -153,7 +153,7 @@ object FastExtractors {
     /**
      * X / Twitter 推文直连快通道：
      * 1. 先走第一方 `cdn.syndication.twimg.com`（复用 [VideoJson.extract]），公开推文 150~300ms 命中；
-     * 2. 若未命中（如受限/受保护推文）且已提供 [xAuth]，尝试带认证头的 X 接口；
+     * 2. 若未命中（如受限内容/受保护推文）且已提供 [xAuth]，尝试带认证头的 X 接口；
      * 3. 仍未命中或多视频推文返回 null，交回 yt-dlp + cookies.txt。
      */
     suspend fun extractXPostCancellable(
@@ -191,7 +191,7 @@ object FastExtractors {
             if (res.isNotEmpty()) return res
         }
 
-        // 公开通道未命中且有登录态：先走动态 GraphQL TweetResultByRestId（age-restricted / 受限内容）
+        // 公开通道未命中且有登录态：先走动态 GraphQL TweetResultByRestId（受限内容）
         if (xAuth != null && (baseUrlOverride == null || graphqlBaseUrlOverride != null)) {
             val qid = graphqlQueryId?.takeIf { it.isNotBlank() } ?: Prefs.DEFAULT_X_GRAPHQL_QUERY_ID
             val gqlBase = (graphqlBaseUrlOverride ?: X_GRAPHQL_BASE).trimEnd('/')
