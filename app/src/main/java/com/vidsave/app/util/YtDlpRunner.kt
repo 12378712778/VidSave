@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -312,7 +313,7 @@ class YtDlpRunner(private val context: Context) {
     ): YoutubeDLRequest {
         require(isPublicHttpUrl(found.url)) { "Only public http/https URLs are allowed" }
         val ffmpegUsable = withTimeoutOrNull(3_000L) {
-            withContext(Dispatchers.IO) { FfmpegCheck.status(context).usable }
+            runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context).usable }
         } ?: false
         return YoutubeDLRequest(found.url.trim()).apply {
             addOption("-o", File(outDir, "$base.%(ext)s").absolutePath)
@@ -326,7 +327,7 @@ class YtDlpRunner(private val context: Context) {
             if (ffmpegUsable) {
                 addOption("--merge-output-format", "mp4")
             } else {
-                addOption("--hls-prefer-native")
+                addOption("--downloader", "m3u8:native")
             }
             applyCommonOptions(this, withFragments = true)
             addOption("--user-agent", NetClient.MOBILE_UA)
@@ -337,7 +338,6 @@ class YtDlpRunner(private val context: Context) {
     }
 
     private fun applyCommonOptions(req: YoutubeDLRequest, withFragments: Boolean) {
-        req.addOption("--proto", "http,https")
         req.addOption("--no-mtime")
         req.addOption("--no-playlist")
         req.addOption("--no-warnings")
@@ -451,7 +451,7 @@ class YtDlpRunner(private val context: Context) {
 
         stage("探测 ffmpeg")
         val ffmpeg = withTimeoutOrNull(12_000) {
-            withContext(Dispatchers.IO) { FfmpegCheck.status(context) }
+            runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
         } ?: FfmpegCheck.Status(false, FfmpegCheck.pageSize(), "探测超时（12s）")
         currentCoroutineContext().ensureActive()
         if (!ffmpeg.usable) {

@@ -617,4 +617,26 @@ class PagePullerBridgeTest {
         assertFalse(PagePuller.isAllowedMirrorRedirect("example-media.evil.org", "media.example.com"))
         assertFalse(PagePuller.isAllowedMirrorRedirect("rou.com", "video.example.com"))
     }
+
+    @Test
+    fun bridge_emitsDownloadPrefixedProgressWithSizeAndSpeed() {
+        val out = tmpFile()
+        val progressLines = mutableListOf<String>()
+        val bridge = PagePuller.Bridge(out, {}, { _, line -> progressLines += line })
+
+        val info = JSONObject().apply {
+            put("count", 2)
+            put("diag", diag(2, 8.0))
+        }
+        bridge.start(info.toString(), "")
+        bridge.seg(0, b64(payload(1, 4096)), 0, 200, "")
+        bridge.seg(1, b64(payload(2, 4096)), 1, 200, "")
+        bridge.done(2, "")
+
+        assertTrue("应发出至少一条进度行", progressLines.isNotEmpty())
+        val lastLine = progressLines.last()
+        assertTrue("进度行必须带 [download] 前缀以便卡片显示详情，实际=$lastLine", lastLine.startsWith("[download] 分片 "))
+        assertTrue("进度行必须包含实时速率，实际=$lastLine", lastLine.contains("/s"))
+        out.delete()
+    }
 }

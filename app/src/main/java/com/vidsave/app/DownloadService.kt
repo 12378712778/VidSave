@@ -73,6 +73,7 @@ class DownloadService : Service(), DownloadEngine.Host {
         private const val EXTRA_REFERER = "extra_referer"
         private const val EXTRA_COOKIES = "extra_cookies"
         private const val EXTRA_TITLE = "extra_title"
+        private const val EXTRA_VAULT_ID = "extra_vault_id"
         private const val EXTRA_TASK_ID = "extra_task_id"
         private const val EXTRA_BATCH_ADDED = "extra_batch_added"
         private const val EXTRA_BATCH_IDS = "extra_batch_ids"
@@ -144,7 +145,8 @@ class DownloadService : Service(), DownloadEngine.Host {
             url: String,
             referer: String? = null,
             useCookies: Boolean = false,
-            hint: String? = null
+            hint: String? = null,
+            vaultId: String? = null
         ): Boolean {
             val i = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_START
@@ -153,6 +155,7 @@ class DownloadService : Service(), DownloadEngine.Host {
                 putExtra(EXTRA_REFERER, referer)
                 putExtra(EXTRA_COOKIES, useCookies)
                 putExtra(EXTRA_TITLE, hint)
+                if (!vaultId.isNullOrBlank()) putExtra(EXTRA_VAULT_ID, vaultId)
             }
             pendingStartCount.incrementAndGet()
             val ok = startForegroundServiceCompat(context, i)
@@ -562,7 +565,8 @@ class DownloadService : Service(), DownloadEngine.Host {
                         url = url,
                         referer = intent.getStringExtra(EXTRA_REFERER),
                         useCookies = intent.getBooleanExtra(EXTRA_COOKIES, false),
-                        hint = intent.getStringExtra(EXTRA_TITLE)
+                        hint = intent.getStringExtra(EXTRA_TITLE),
+                        vaultId = intent.getStringExtra(EXTRA_VAULT_ID)?.takeIf { it.isNotBlank() }
                     )
 
                     val firstStart = activeWorkers.get() == 0 && queue.runningCount() == 0

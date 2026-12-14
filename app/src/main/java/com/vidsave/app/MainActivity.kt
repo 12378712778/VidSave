@@ -647,7 +647,8 @@ class MainActivity : AppCompatActivity() {
                 referer = task.referer,
                 useCookies = useCookies,
                 hint = hint,
-                directUrl = directUrl
+                directUrl = directUrl,
+                vaultId = task.vaultId
             )
             val wakeIntent = Intent(this, DownloadService::class.java).apply {
                 action = DownloadService.ACTION_START_BATCH
@@ -675,7 +676,8 @@ class MainActivity : AppCompatActivity() {
                 url = safeUrl,
                 referer = task.referer,
                 useCookies = useCookies,
-                hint = hint
+                hint = hint,
+                vaultId = task.vaultId
             )
             if (!started) {
                 toast("系统限制启动后台下载服务，请保持应用在前台后重试")

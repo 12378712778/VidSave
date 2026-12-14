@@ -116,7 +116,6 @@ class NetClientTest {
                     .setBody("delayed")
             )
             val callStarted = CountDownLatch(1)
-            // 取消动作由 OkHttp 调度线程池异步派发，canceled 事件可能晚于 cancelAndJoin 返回，用闩锁等待而非立即读标志
             val callCanceled = CountDownLatch(1)
             val caughtCancel = AtomicBoolean(false)
 

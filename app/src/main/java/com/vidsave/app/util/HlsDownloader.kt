@@ -338,6 +338,7 @@ object HlsDownloader {
     )
 
     private fun formatNetError(code: Int, error: String?): String = when {
+        code in 200..299 && !error.isNullOrBlank() -> "HTTP $code: $error"
         code > 0 -> "HTTP $code"
         !error.isNullOrBlank() -> error
         else -> "未知网络错误"
@@ -460,13 +461,24 @@ object HlsDownloader {
         } == true
     }
 
-    /** 是否已保留有效断点分片（调用方据此决定不回落 yt-dlp 从 0 重下） */
-    fun hasSavedProgress(outDir: File, baseName: String, sourceKey: String? = null): Boolean {
+    /** 是否已保留有效断点分片（调用方据此决定不回落 yt-dlp / PagePuller 从 0 重下） */
+    fun hasSavedProgress(
+        outDir: File,
+        baseName: String,
+        sourceKey: String? = null,
+        playlistUrl: String? = null
+    ): Boolean {
         if (hasNonEmptySegments(cacheDirFor(outDir, baseName, sourceKey))) return true
         if (sourceKey.isNullOrBlank()) {
             val mapped = lastEffectiveKeyByBase[baseMapKey(outDir, baseName)]
             if (!mapped.isNullOrBlank() && hasNonEmptySegments(cacheDirFor(outDir, baseName, mapped))) {
                 return true
+            }
+            if (!playlistUrl.isNullOrBlank()) {
+                val normalized = normalizeCacheKey(playlistUrl, baseName)
+                if (hasNonEmptySegments(cacheDirFor(outDir, baseName, normalized))) {
+                    return true
+                }
             }
         }
         return false
@@ -2230,11 +2242,30 @@ object HlsDownloader {
         onLog: (String) -> Unit,
         depth: Int
     ): Pair<String, String>? {
-        val res = fetchTextWithFinalUrl(url, referer, cookie)
+        val maxAttempts = 4
+        var res = FetchTextResult(error = "未执行")
+        for (attempt in 0 until maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            res = fetchTextWithFinalUrl(url, referer, cookie, useFreshHttp1 = attempt > 0)
+            if (res.body != null) break
+            // 确定性客户端错误或体积异常直接终止，不再无意义重试
+            val code = res.code
+            val nonRetryable = (code in 300..399) ||
+                (code in 400..499 && code != 408 && code != 429) ||
+                (code in 200..299 && res.error != null)
+            if (nonRetryable || attempt >= maxAttempts - 1) break
+            val backoffMs = when (attempt) {
+                0 -> 500L
+                1 -> 1_200L
+                else -> 2_500L
+            }
+            onLog("直连 HLS 拉播放列表瞬时失败（${res.briefError()}），切换 HTTP/1.1 独立连接第 ${attempt + 2} 次重试…")
+            delay(backoffMs)
+        }
         val rawBody = res.body
         val finalUrl = res.finalUrl ?: url
         if (rawBody == null) {
-            onLog("直连 HLS 拉播放列表失败（${res.briefError()}），准备切换备用通道…")
+            onLog("直连 HLS 拉播放列表失败（${res.briefError()}）")
             return null
         }
         val clean = cleanM3u(rawBody)
@@ -2261,12 +2292,21 @@ object HlsDownloader {
     private suspend fun fetchTextWithFinalUrl(
         url: String,
         referer: String?,
-        cookie: String?
+        cookie: String?,
+        useFreshHttp1: Boolean = false
     ): FetchTextResult {
         currentCoroutineContext().ensureActive()
+        val tempPool = if (useFreshHttp1) NetClient.newHttp1Pool(maxIdle = 2, keepAliveSec = 15L) else null
         return try {
-            val req = NetClient.browserRequest(url, referer = referer, cookie = cookie, accept = "*/*").build()
-            NetClient.useCancellable(req, NetClient.withTimeouts(10_000L, 15_000L)) { resp ->
+            val reqBuilder = NetClient.browserRequest(url, referer = referer, cookie = cookie, accept = "*/*")
+            if (useFreshHttp1) reqBuilder.header("Connection", "close")
+            val req = reqBuilder.build()
+            val client = if (tempPool != null) {
+                NetClient.withHttp1Pool(tempPool, connectMs = 12_000L, readMs = 20_000L)
+            } else {
+                NetClient.withTimeouts(10_000L, 15_000L)
+            }
+            NetClient.useCancellable(req, client) { resp ->
                 if (!resp.isSuccessful) {
                     return FetchTextResult(code = resp.code)
                 }
@@ -2302,6 +2342,8 @@ object HlsDownloader {
         } catch (t: Throwable) {
             currentCoroutineContext().ensureActive()
             FetchTextResult(error = "${t.javaClass.simpleName}: ${t.message ?: ""}".take(90))
+        } finally {
+            if (tempPool != null) NetClient.evictPoolAsync(tempPool)
         }
     }
 

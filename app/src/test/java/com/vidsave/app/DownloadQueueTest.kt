@@ -545,4 +545,17 @@ class DownloadQueueTest {
             runCatching { tmpDir.deleteRecursively() }
         }
     }
+
+    @Test
+    fun enqueue_preservesExplicitVaultIdForRetryResume() {
+        val q = DownloadQueue(maxConcurrent = 1)
+        val task = q.enqueue(
+            url = "https://media.example.org/cn/fc2-ppv-4413473",
+            hint = "fc2-ppv-4413473",
+            vaultId = "vault_keep_001"
+        )
+        assertEquals("vault_keep_001", task.vaultId)
+        val snapshot = q.snapshot().single()
+        assertEquals("vault_keep_001", snapshot.task.vaultId)
+    }
 }

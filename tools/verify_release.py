@@ -32,8 +32,8 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.5"
-DEFAULT_VERSION_CODE = 97
+DEFAULT_VERSION_NAME = "4.6.6"
+DEFAULT_VERSION_CODE = 98
 ALLOWED_ABI = {"arm64-v8a"}
 EXPECTED_CERT_SHA256 = "9b3f1acaf3a1b0b9e5ad3cc220743facf8d77cc5cd3ccf6b794fdf9fa04060a0"
 
@@ -55,6 +55,7 @@ PROBES = [
     "私密索引解密失败",               # 4.5.5/4.5.6：私密空间索引防损防覆盖（VaultStore）
     "VidSave:DownloadWakeLock",      # 4.5.6：前台下载局部唤醒锁（DownloadService）
     "速率持续衰减，已轮换 HTTP/1.1 连接池",  # 4.6.5：HLS 会话级 HTTP/1.1 连接池衰减轮换（HlsDownloader）
+    "切换 HTTP/1.1 独立连接",              # 4.6.6：HLS 播放列表弱网重试与 HTTP/1.1 兜底（HlsDownloader）
 ]
 
 # 当提供 R8 mapping.txt 时，额外核验核心业务类已编译进混淆后的 DEX

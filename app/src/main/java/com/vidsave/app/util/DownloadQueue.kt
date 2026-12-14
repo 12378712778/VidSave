@@ -134,9 +134,10 @@ class DownloadQueue(
         referer: String? = null,
         useCookies: Boolean = false,
         hint: String? = null,
-        directUrl: String? = null
+        directUrl: String? = null,
+        vaultId: String? = null
     ): Task = synchronized(lock) {
-        val task = Task(nextId++, url, referer, useCookies, hint, directUrl)
+        val task = Task(nextId++, url, referer, useCookies, hint, directUrl, vaultId = vaultId)
         entries[task.id] = Entry(task, State.QUEUED)
         cancelledIds.remove(task.id)
         updates.tryEmit(snapshotLocked())

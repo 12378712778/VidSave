@@ -136,7 +136,7 @@ class DownloadEngine(
         // 开关一开，yt-dlp 就直接往私密目录里写，中间不经过任何公开位置。
         // 这样不存在「搬进私密空间失败 → 退回相册」这件事。
         // 暂停后继续必须复用同一个 vaultId，否则 .part 前缀对不上，会从零重下。
-        val vaultId = queue.entryOf(task.id)?.task?.vaultId ?: if (Prefs.saveToVault(context)) {
+        val vaultId = queue.entryOf(task.id)?.task?.vaultId ?: task.vaultId ?: if (Prefs.saveToVault(context)) {
             VaultStore.newId().also { queue.setVaultId(task.id, it) }
         } else {
             null
@@ -209,7 +209,7 @@ class DownloadEngine(
                 if (progress >= 0f) {
                     val now = System.currentTimeMillis()
                     val prev = lastEmit.get()
-                    if (now - prev > 300 && lastEmit.compareAndSet(prev, now)) {
+                    if ((now - prev > 300 || progress >= 100f) && lastEmit.compareAndSet(prev, now)) {
                         queue.markProgress(task.id, progress, detail)
                         host.progress(url, progress, eta, detail)
                         host.updateNotification(progress, task.hint, detail)
@@ -461,14 +461,15 @@ class DownloadEngine(
         true
     }
 
-    /** 收集队列中仍处于 RUNNING / QUEUED / PAUSED 状态的 vaultId，避免误删断点残片 */
+    /** 收集队列中仍处于 RUNNING / QUEUED / PAUSED / FAILED 状态的 vaultId，避免误删待重试断点残片 */
     private fun activeVaultIds(currentVaultId: String? = null): Set<String> {
         val ids = HashSet<String>()
         if (!currentVaultId.isNullOrBlank()) ids.add(currentVaultId)
         queue.snapshot().forEach { entry ->
             if (entry.state == DownloadQueue.State.RUNNING ||
                 entry.state == DownloadQueue.State.QUEUED ||
-                entry.state == DownloadQueue.State.PAUSED
+                entry.state == DownloadQueue.State.PAUSED ||
+                entry.state == DownloadQueue.State.FAILED
             ) {
                 entry.task.vaultId?.takeIf { it.isNotBlank() }?.let { ids.add(it) }
             }
@@ -829,7 +830,13 @@ class DownloadEngine(
             ?: LinkParser.extractVideoCode(pageUrl)
             ?: urlIdOf(pageUrl)
         val base = if (vaultId != null) "$vaultId.${sanitizeName(rawTitle)}" else sanitizeName(rawTitle)
-        if (HlsDownloader.hasSavedProgress(outDir, base)) return null
+        val effectiveBase = activeHlsBase.get()?.takeIf { it.isNotBlank() } ?: base
+        if (HlsDownloader.hasSavedProgress(outDir, effectiveBase, playlistUrl = found.url) ||
+            (effectiveBase != base && HlsDownloader.hasSavedProgress(outDir, base, playlistUrl = found.url))
+        ) {
+            host.log("已保留直连 HLS 断点分片，跳过页内拉流（避免从 0 重下），网络恢复后重试可续传")
+            return null
+        }
         activeHlsBase.set(base)
         onStage("页内浏览器拉流兜底")
         host.log("外部直连未拿到分片，切换页内 PagePuller 拉流…")
@@ -983,7 +990,10 @@ class DownloadEngine(
         }
         return when {
             hlsFile != null -> hlsFile
-            HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey) -> null
+            HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey, playlistUrl = playlistUrl) -> {
+                host.log("已保留直连 HLS 断点分片，跳过备用通道（避免从 0 重下），网络恢复后重试可续传")
+                null
+            }
             else -> {
                 val target = if (playlistUrl == found.url) found else found.copy(url = playlistUrl)
                 runner.downloadHls(

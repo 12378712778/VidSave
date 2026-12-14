@@ -1,5 +1,6 @@
 package com.vidsave.app.util
 
+import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
@@ -60,7 +61,7 @@ object PagePuller {
     private const val MAX_BYTES = DEFAULT_MAX_BYTES
     private const val DISK_RESERVE_BYTES = 200L * 1024 * 1024
     private const val MIN_DYNAMIC_MAX_BYTES = 64L * 1024 * 1024
-    private const val IDLE_TIMEOUT_MS = 90_000L
+    private const val IDLE_TIMEOUT_MS = 150_000L
     private const val PAGE_TIMEOUT_MS = 30_000L
     private const val PROGRESS_EVERY_MS = 500L
     private const val INJECT_RETRY_INTERVAL_MS = 8_000L
@@ -276,6 +277,7 @@ object PagePuller {
         private val seqIvBuf = ByteArray(16)
         private var keyMethod = "NONE"
         private var nextSeq: Int? = null
+        private var startedAtMs = 0L
         private var lastProgressAt = 0L
 
         private fun isNonceValid(nonce: String?): Boolean {
@@ -314,7 +316,9 @@ object PagePuller {
                     if (out.exists()) out.delete()
                     fos = FileOutputStream(out, true)
                     started = true
-                    lastAt = SystemClock.elapsedRealtime()
+                    val nowMono = SystemClock.elapsedRealtime()
+                    startedAtMs = nowMono
+                    lastAt = nowMono
 
                     onLog(
                         "播放列表共 $count 个分片" +
@@ -440,11 +444,17 @@ object PagePuller {
                     // 只打头 3 个：既够定性，又不至于把日志刷爆
                     if (segs <= 3) onLog("分片 #$index 状态码 $status｜${raw.size} 字节")
 
-                    val now = System.currentTimeMillis()
-                    if (now - lastProgressAt > PROGRESS_EVERY_MS) {
+                    val now = SystemClock.elapsedRealtime()
+                    val isFinalVod = !isSlidingWindow && count > 0 && index + 1 >= count
+                    if (lastProgressAt == 0L || now - lastProgressAt > PROGRESS_EVERY_MS || isFinalVod) {
                         lastProgressAt = now
-                        val pct = if (count > 0) (index + 1) * 100f / count else -1f
-                        onProgress(pct, "分片 ${index + 1}/$count")
+                        val total = if (count > 0) maxOf(count, index + 1) else 0
+                        val pct = if (total > 0) ((index + 1) * 100f / total).coerceIn(0f, 100f) else -1f
+                        val elapsedMs = if (startedAtMs > 0L) (now - startedAtMs).coerceAtLeast(1000L) else 1000L
+                        val speedBytesPerSec = (written * 1000L / elapsedMs).coerceAtLeast(0L)
+                        val countLabel = if (total > 0) "${index + 1}/$total" else "${index + 1}"
+                        val detail = "[download] 分片 $countLabel · ${FormatUtil.humanSize(written)} · ${FormatUtil.humanSize(speedBytesPerSec)}/s"
+                        onProgress(pct, detail)
                     }
                 } catch (t: Throwable) {
                     failInternal("分片 $index 处理失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
@@ -781,6 +791,9 @@ object PagePuller {
                 }
 
                 webView = wv
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching { wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+                }
                 wv.settings.allowFileAccess = false
                 wv.settings.allowContentAccess = false
                 if (host != null) WindowSniffer.mount(host, wv)
@@ -1130,34 +1143,82 @@ object PagePuller {
     var idx = s.indexOf('#EXTM3U');
     return (idx > 0 && idx <= 4096) ? s.substring(idx) : trimmed;
   }
+  var SEG_TIMEOUT_MS = 25000;
+  var TEXT_TIMEOUT_MS = 20000;
+  var credsByOrigin = {};
+  function originOf(safeUrl){ try { return new URL(safeUrl).origin || ''; } catch(_) { return ''; } }
   function wait(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
-  function fetchFlex(u){
-    var safeUrl;
-    try { safeUrl = assertSafeUrl(u); } catch(e) { return Promise.reject(e); }
-    return fetch(safeUrl, {credentials:'include'}).catch(function(){
-      // CDN 返回 Access-Control-Allow-Origin: * 时，credentials:'include' 会直接抛 Failed to fetch
-      return fetch(safeUrl, {credentials:'omit'});
+  function fetchTimed(safeUrl, creds, timeoutMs){
+    var opts = {credentials: creds};
+    if (typeof AbortController !== 'function' || !timeoutMs) {
+      return fetch(safeUrl, opts);
+    }
+    var ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    var timer = setTimeout(function(){ try { ctrl.abort(); } catch(_) {} }, timeoutMs);
+    function clear(){ clearTimeout(timer); }
+    return fetch(safeUrl, opts).then(function(r){
+      return {resp: r, clear: clear};
+    }, function(e){
+      clear();
+      throw e;
     });
   }
+  function fetchFlex(u, timeoutMs){
+    var safeUrl;
+    try { safeUrl = assertSafeUrl(u); } catch(e) { return Promise.reject(e); }
+    var origin = originOf(safeUrl);
+    var cached = origin ? credsByOrigin[origin] : null;
+    var first = cached || 'include';
+    return fetchTimed(safeUrl, first, timeoutMs).then(function(wrap){
+      var r = wrap && wrap.resp ? wrap.resp : wrap;
+      if (origin && !cached && r && r.ok) credsByOrigin[origin] = first;
+      return wrap;
+    }, function(err){
+      // 按 origin 隔离缓存；仅非超时中止且目标源未锁定为 omit 时回退 omit，且仅在 r.ok 时写入缓存，杜绝 401/弱网污染
+      var isAbort = err && (err.name === 'AbortError' || String(err.message || '').toLowerCase().indexOf('abort') >= 0);
+      if (first === 'include' && !isAbort) {
+        return fetchTimed(safeUrl, 'omit', timeoutMs).then(function(wrap){
+          var r = wrap && wrap.resp ? wrap.resp : wrap;
+          if (origin && r && r.ok) credsByOrigin[origin] = 'omit';
+          return wrap;
+        });
+      }
+      throw err;
+    });
+  }
+  function unwrapResp(wrap, readFn){
+    var r = wrap && wrap.resp ? wrap.resp : wrap;
+    var clear = wrap && wrap.clear ? wrap.clear : function(){};
+    if (!r.ok) {
+      if (r.body && typeof r.body.cancel === 'function') { try { r.body.cancel(); } catch(_) {} }
+      clear();
+      throw new Error('HTTP ' + r.status);
+    }
+    return readFn(r).then(function(v){ clear(); return v; }, function(e){ clear(); throw e; });
+  }
   function getText(u){
-    return fetchFlex(u).then(function(r){
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.text().then(function(t){ return {text: t, st: r.status, finalUrl: r.url || u}; });
+    return fetchFlex(u, TEXT_TIMEOUT_MS).then(function(wrap){
+      return unwrapResp(wrap, function(r){
+        return r.text().then(function(t){ return {text: t, st: r.status, finalUrl: r.url || u}; });
+      });
     });
   }
   function getBytes(u){
-    return fetchFlex(u).then(function(r){
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.arrayBuffer().then(function(ab){ return {ab: ab, st: r.status}; });
+    return fetchFlex(u, SEG_TIMEOUT_MS).then(function(wrap){
+      return unwrapResp(wrap, function(r){
+        return r.arrayBuffer().then(function(ab){ return {ab: ab, st: r.status}; });
+      });
     });
   }
-  function tryBytes(u, tries){
+  function tryBytes(u, tries, attempt){
+    var cur = attempt || 1;
     return getBytes(u).catch(function(e){
       if (tries <= 1) {
         var msg = (e && e.message) ? e.message : String(e);
         throw new Error(msg + ' (' + String(u).slice(-48) + ')');
       }
-      return wait(400).then(function(){ return tryBytes(u, tries - 1); });
+      return wait(400 * cur).then(function(){ return tryBytes(u, tries - 1, cur + 1); });
     });
   }
   // 刚加载完时 Cloudflare 验证可能还没过，401 是暂时的
@@ -1354,7 +1415,7 @@ object PagePuller {
           (function(slot){
             var s = list[slot];
             inFlight++;
-            tryBytes(s.uri, 2).then(function(g){
+            tryBytes(s.uri, 4).then(function(g){
               inFlight--;
               if (failed) return;
               ready[slot] = g;
@@ -1404,6 +1465,7 @@ object PagePuller {
           fresh.sort(function(x, y){ return x.seq - y.seq; });
           var addDur = 0;
           for (j = 0; j < fresh.length; j++) addDur += fresh[j].dur;
+          vsTotal(fetched + fresh.length);
           return takeSegs(fresh).then(function(){
             lastSeq = fresh[fresh.length - 1].seq;
             durSoFar += addDur;
@@ -1429,7 +1491,7 @@ object PagePuller {
     var tasks = [ensureKeysLoaded(p.segs)];
     if (p.init) {
       tasks.push(
-        getBytes(abs(p.init, p.base)).then(function(g){
+        tryBytes(abs(p.init, p.base), 2).then(function(g){
           info.init = b64(new Uint8Array(g.ab));
         })
       );

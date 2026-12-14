@@ -758,8 +758,6 @@ class HlsDownloaderTest {
 
         val stallStartMs = nowMs
         var firstStallRotateMs: Long? = null
-        // 15s 预热（MIN_DETECT_ELAPSED_MS）之后才开始累计停滞时长，再叠加 15s 持续零速率，
-        // 因此从会话起点算需要约 30s 才会轮换；这里给到 35s 窗口以覆盖预热 + 停滞判定。
         for (sec in 1..35) {
             nowMs += 1_000L
             val sample = tracker.sample(bytes, activeWorkers = 4)
@@ -830,6 +828,82 @@ class HlsDownloaderTest {
         assertTrue(
             "重试请求必须携带 Connection: close，实际=${segConnectionHeaders[1]}",
             segConnectionHeaders[1].equals("close", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun hasSavedProgress_detectsDiskCacheByPlaylistUrlAfterColdStart() {
+        val coldOutDir = File.createTempFile("vs_hls_cold_", "").apply { delete(); mkdirs() }
+        try {
+            val playlistUrl = "https://c.stream-cdn-example.com/d0af4747-ef20-4971-b2c3-7a5eb94fd2da/playlist.m3u8?token=abc"
+            val baseName = "v999.fc2-ppv-4413473"
+            val key = HlsDownloader.normalizeCacheKey(playlistUrl, baseName)
+            val cacheDir = HlsDownloader.cacheDirFor(coldOutDir, baseName, key)
+            cacheDir.mkdirs()
+            File(cacheDir, "000000.seg").writeBytes(ByteArray(1024) { 0x47 })
+
+            assertFalse(
+                "未传 playlistUrl 且内存无映射时按 baseName 查不到独立哈希目录",
+                HlsDownloader.hasSavedProgress(coldOutDir, baseName)
+            )
+            assertTrue(
+                "传入 playlistUrl 后冷启动也必须直接命中硬盘断点目录",
+                HlsDownloader.hasSavedProgress(coldOutDir, baseName, playlistUrl = playlistUrl)
+            )
+        } finally {
+            runCatching { coldOutDir.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun download_retriesPlaylistFetchOnTransient503AndRecovers() = runBlocking {
+        val segData = ByteArray(188 * 4) { idx -> if (idx % 188 == 0) 0x47 else ((idx * 7) and 0xFF).toByte() }
+        val playlistHits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.endsWith("/playlist.m3u8") -> {
+                        if (playlistHits.incrementAndGet() == 1) {
+                            MockResponse().setResponseCode(503).setBody("transient")
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """
+                                #EXTM3U
+                                #EXT-X-VERSION:3
+                                #EXT-X-TARGETDURATION:4
+                                #EXTINF:4.0,
+                                seg0.ts
+                                #EXT-X-ENDLIST
+                                """.trimIndent()
+                            )
+                        }
+                    }
+                    path.endsWith("/seg0.ts") -> {
+                        MockResponse().setResponseCode(200).setBody(Buffer().write(segData))
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val file = HlsDownloader.download(
+            playlistUrl = server.url("/playlist.m3u8").toString(),
+            referer = null,
+            cookie = null,
+            outDir = outDir,
+            baseName = "playlist_retry_ok",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> }
+        )
+
+        assertNotNull("播放列表首次 503 后重试必须恢复下载：${logs.joinToString()}", file)
+        assertEquals("播放列表应命中 2 次（首试 503 + HTTP/1.1 重试 200）", 2, playlistHits.get())
+        assertArrayEquals(segData, file!!.readBytes())
+        assertTrue(
+            "重试日志应提示切换 HTTP/1.1 独立连接",
+            logs.any { it.contains("切换 HTTP/1.1 独立连接") }
         )
     }
 }
