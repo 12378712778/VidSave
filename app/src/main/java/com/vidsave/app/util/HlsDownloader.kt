@@ -56,6 +56,24 @@ object HlsDownloader {
     /** 派生 URL 触发 SSRF / 非公网 / HTTPS->HTTP 降级拦截时抛出，阻止上层盲目回退 yt-dlp */
     class SecurityBlockedException(message: String) : java.io.IOException(message)
 
+    enum class FailKind { NONE, AUTH_FORBIDDEN, NETWORK_TRANSIENT, DISK_FULL, SECURITY_BLOCKED }
+
+    data class FailInfo(
+        val kind: FailKind = FailKind.NONE,
+        val httpCode: Int = 0,
+        val cacheDir: File? = null
+    )
+
+    internal data class ManifestMeta(
+        val variant: String,
+        val count: Int,
+        val firstSeg: String,
+        val lastSeg: String,
+        val hasKey: Boolean,
+        val mapUrl: String,
+        val byteRange: String
+    )
+
     private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 
     /**
@@ -193,7 +211,105 @@ object HlsDownloader {
     }
 
     private const val LARGE_SEG_THRESHOLD_BYTES = 2L * 1024 * 1024
-    private const val MIN_ADAPTIVE_CONCURRENCY = 3
+    private const val MIN_ADAPTIVE_CONCURRENCY = 1
+    private const val WORKER_STAGGER_DELAY_MS = 180L
+    private const val MAX_FORBIDDEN_RETRIES = 4
+
+    /** 会话级 403/429 全局冷却阶梯（默认 3s -> 8s -> 15s；单测可覆写以加速验证） */
+    @Volatile
+    internal var rateLimitCooldownStepsMs: LongArray = longArrayOf(3_000L, 8_000L, 15_000L)
+
+    /**
+     * 会话级 403/429 限流恢复协调器：
+     * - 全局冷却屏障（rateLimitUntilMonoMs，严格基于 System.nanoTime()，兼容纯 JVM 单测）；
+     * - 连续 403 计数与 HTTP/2 共享连接池切换标志；
+     * - 降到 1 路串行或处于 403 恢复期时，通过 serialGate 串行化探测请求防止多 worker 惊群。
+     */
+    private class SessionRateLimiter(
+        private val dynamicLimit: AtomicInteger,
+        private val onLog: (String) -> Unit
+    ) {
+        val rateLimitUntilMonoMs = AtomicLong(0L)
+        val consecutiveForbidden = AtomicInteger(0)
+        val useHttp2Fallback = AtomicBoolean(false)
+        val preferTrimmedReferer = AtomicBoolean(false)
+        val preferDropOrigin = AtomicBoolean(false)
+        private val cooldownStep = AtomicInteger(0)
+        private val serialGate = Mutex()
+
+        suspend fun awaitCooldown(isAborted: () -> Boolean = { false }) {
+            while (!isAborted()) {
+                currentCoroutineContext().ensureActive()
+                val remain = rateLimitUntilMonoMs.get() - monoMs()
+                if (remain <= 0L) break
+                delay(minOf(remain, 250L))
+            }
+        }
+
+        suspend fun <T> withSerialGateIfNeeded(block: suspend () -> T): T {
+            return if (dynamicLimit.get() <= MIN_ADAPTIVE_CONCURRENCY || consecutiveForbidden.get() > 0) {
+                serialGate.withLock { block() }
+            } else {
+                block()
+            }
+        }
+
+        fun onSuccess() {
+            consecutiveForbidden.set(0)
+            cooldownStep.set(0)
+        }
+
+        fun onRateLimited429(): Long = advanceCooldown()
+
+        fun onForbidden(isRetryAttempt: Boolean): Long {
+            dropConcurrencyFor403()
+            val now = monoMs()
+            val prevUntil = rateLimitUntilMonoMs.get()
+            val isNewWave = now >= prevUntil
+            if (isRetryAttempt) {
+                val count = consecutiveForbidden.incrementAndGet()
+                if (count >= 1 && useHttp2Fallback.compareAndSet(false, true)) {
+                    onLog("连续遇 HTTP 403，切回 HTTP/2 共享连接池探测恢复…")
+                }
+            }
+            return if (isRetryAttempt || isNewWave) {
+                advanceCooldown()
+            } else {
+                (prevUntil - now).coerceAtLeast(0L)
+            }
+        }
+
+        fun isCircuitOpen(segForbiddenRetries: Int): Boolean {
+            return dynamicLimit.get() <= MIN_ADAPTIVE_CONCURRENCY &&
+                (segForbiddenRetries >= MAX_FORBIDDEN_RETRIES || consecutiveForbidden.get() >= MAX_FORBIDDEN_RETRIES)
+        }
+
+        private fun dropConcurrencyFor403() {
+            while (true) {
+                val cur = dynamicLimit.get()
+                val next = when {
+                    cur > 2 -> 2
+                    cur > MIN_ADAPTIVE_CONCURRENCY -> MIN_ADAPTIVE_CONCURRENCY
+                    else -> cur
+                }
+                if (next == cur) break
+                if (dynamicLimit.compareAndSet(cur, next)) break
+            }
+        }
+
+        private fun advanceCooldown(): Long {
+            val steps = rateLimitCooldownStepsMs
+            val idx = cooldownStep.getAndIncrement().coerceIn(0, (steps.size - 1).coerceAtLeast(0))
+            val waitMs = if (steps.isNotEmpty()) steps[idx].coerceAtLeast(0L) else 0L
+            val targetUntil = monoMs() + waitMs
+            while (true) {
+                val cur = rateLimitUntilMonoMs.get()
+                if (cur >= targetUntil) break
+                if (rateLimitUntilMonoMs.compareAndSet(cur, targetUntil)) break
+            }
+            return waitMs
+        }
+    }
     private const val LARGE_SEG_CONCURRENCY = 6
     private const val LARGE_SEG_MAX_CONCURRENCY = 10
     private const val SMALL_SEG_CONCURRENCY = 10
@@ -548,6 +664,71 @@ object HlsDownloader {
         }
     }
 
+    /** 读取断点缓存目录下的 manifest.meta 元数据（兼容历史 3 行与 5 行格式） */
+    internal fun readManifestMeta(cacheDir: File): ManifestMeta? {
+        val metaFile = File(cacheDir, "manifest.meta")
+        if (!metaFile.isFile) return null
+        val text = runCatching { metaFile.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+        val kv = HashMap<String, String>(8)
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val k = line.substring(0, eq).trim().lowercase(Locale.ROOT)
+            val v = line.substring(eq + 1).trim()
+            kv[k] = v
+        }
+        val count = kv["count"]?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+        return ManifestMeta(
+            variant = kv["variant"].orEmpty(),
+            count = count,
+            firstSeg = kv["first"].orEmpty(),
+            lastSeg = kv["last"].orEmpty(),
+            hasKey = kv["haskey"]?.equals("true", ignoreCase = true) ?: false,
+            mapUrl = kv["mapurl"].orEmpty(),
+            byteRange = kv["byterange"] ?: "none"
+        )
+    }
+
+    /** 统计断点缓存目录中 [0, total) 内已完成且非空的 %06d.seg 索引集合（忽略 .seg.tmp 与 0 字节文件） */
+    internal fun listCompletedSegIndices(cacheDir: File, total: Int): Set<Int> {
+        if (total <= 0 || !cacheDir.isDirectory) return emptySet()
+        val result = HashSet<Int>(minOf(total, 1024))
+        for (i in 0 until total) {
+            val f = File(cacheDir, String.format(Locale.US, "%06d.seg", i))
+            if (f.isFile && f.length() > 0L) {
+                result.add(i)
+            }
+        }
+        return result
+    }
+
+    private suspend fun <T> withCacheDirLock(cacheDir: File, block: suspend () -> T): T {
+        val cacheLockKey = cacheDir.absolutePath
+        val cacheLockEntry = synchronized(cacheDirLocks) {
+            if (cacheDirLocks.size > 64) {
+                val it = cacheDirLocks.entries.iterator()
+                while (it.hasNext()) {
+                    val entry = it.next()
+                    if (entry.key != cacheLockKey && entry.value.activeRefs <= 0 && !entry.value.mutex.isLocked) {
+                        it.remove()
+                    }
+                }
+            }
+            cacheDirLocks.getOrPut(cacheLockKey) { DirLockEntry() }.also { it.activeRefs++ }
+        }
+        return try {
+            cacheLockEntry.mutex.withLock {
+                block()
+            }
+        } finally {
+            synchronized(cacheDirLocks) {
+                cacheLockEntry.activeRefs = (cacheLockEntry.activeRefs - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
     suspend fun download(
         playlistUrl: String,
         referer: String?,
@@ -559,15 +740,32 @@ object HlsDownloader {
         qualityPref: String = Prefs.QUALITY_BEST,
         sourceKey: String? = null,
         context: Context? = null,
-        faststart: Boolean = true
+        faststart: Boolean = true,
+        onFailInfo: ((FailInfo) -> Unit)? = null
     ): File? = withContext(Dispatchers.IO) {
+        val failReported = AtomicBoolean(false)
+        fun reportFail(kind: FailKind, httpCode: Int = 0, dir: File? = null) {
+            if (kind != FailKind.NONE && failReported.compareAndSet(false, true)) {
+                onFailInfo?.invoke(FailInfo(kind = kind, httpCode = httpCode, cacheDir = dir))
+            }
+        }
+        fun reportHttpFail(code: Int, dir: File? = null) {
+            val kind = if (code == 401 || code == 403) FailKind.AUTH_FORBIDDEN else FailKind.NETWORK_TRANSIENT
+            reportFail(kind, httpCode = code.coerceAtLeast(0), dir = dir)
+        }
+        try {
         if (!isAllowedDerivedUrl(playlistUrl, playlistUrl)) {
             val msg = "直连 HLS 播放列表地址非法或非公网地址，已拒绝下载"
             onLog(msg)
             throw SecurityBlockedException(msg)
         }
-        val (firstUrl, cleanFirst) = fetchPlaylistText(playlistUrl, referer, cookie, onLog, 0)
-            ?: return@withContext null
+        val firstRes = fetchPlaylistText(playlistUrl, referer, cookie, onLog, 0)
+        val firstUrl = firstRes.finalUrl
+        val cleanFirst = firstRes.body
+        if (firstUrl == null || cleanFirst == null) {
+            reportHttpFail(firstRes.code)
+            return@withContext null
+        }
         if (!isAllowedDerivedUrl(playlistUrl, firstUrl)) {
             val msg = "直连 HLS 播放列表重定向地址非法或触发协议降级，已拒绝跟进"
             onLog(msg)
@@ -598,8 +796,13 @@ object HlsDownloader {
             }
             onLog("直连 HLS 按${prefLabel}选流（${resHint}BANDWIDTH=${chosen.bandwidth}）")
             val variantCookie = cookieForDerivedUrl(activeOriginUrl, chosen.uri, activeCookie)
-            val (subUrl, cleanSub) = fetchPlaylistText(chosen.uri, referer, variantCookie, onLog, 0)
-                ?: return@withContext null
+            val subRes = fetchPlaylistText(chosen.uri, referer, variantCookie, onLog, 0)
+            val subUrl = subRes.finalUrl
+            val cleanSub = subRes.body
+            if (subUrl == null || cleanSub == null) {
+                reportHttpFail(subRes.code)
+                return@withContext null
+            }
             if (!isAllowedDerivedUrl(chosen.uri, subUrl) || !isAllowedDerivedUrl(activeOriginUrl, subUrl)) {
                 val msg = "直连 HLS 子播放列表重定向地址非法或触发协议降级，已拒绝跟进"
                 onLog(msg)
@@ -657,6 +860,7 @@ object HlsDownloader {
             val keyBytes = keyRes.bytes
             if (keyBytes == null || keyBytes.size != 16) {
                 onLog("直连 HLS 拉取密钥失败（${keyRes.briefError()}），切换备用通道…")
+                reportHttpFail(keyRes.code)
                 return@withContext null
             }
             keyCache[k.uri] = SecretKeySpec(keyBytes, "AES")
@@ -706,6 +910,7 @@ object HlsDownloader {
             val rawInitBytes = initRes.bytes
             if (rawInitBytes == null) {
                 onLog("直连 HLS 拉取初始化段失败（${initRes.briefError()}），切换备用通道…")
+                reportHttpFail(initRes.code)
                 return@withContext null
             }
             val initBytes = if (spec.key != null && spec.key.method != "NONE") {
@@ -749,22 +954,7 @@ object HlsDownloader {
         val total = segs.size
         val effectiveKey = sourceKey?.takeIf { it.isNotBlank() } ?: normalizeCacheKey(playlistUrl, baseName)
         val cacheDir = cacheDirFor(outDir, baseName, effectiveKey)
-        val cacheLockKey = cacheDir.absolutePath
-        val cacheLockEntry = synchronized(cacheDirLocks) {
-            if (cacheDirLocks.size > 64) {
-                val it = cacheDirLocks.entries.iterator()
-                while (it.hasNext()) {
-                    val entry = it.next()
-                    if (entry.key != cacheLockKey && entry.value.activeRefs <= 0 && !entry.value.mutex.isLocked) {
-                        it.remove()
-                    }
-                }
-            }
-            cacheDirLocks.getOrPut(cacheLockKey) { DirLockEntry() }.also { it.activeRefs++ }
-        }
-
-        try {
-        cacheLockEntry.mutex.withLock {
+        withCacheDirLock(cacheDir) {
             lastEffectiveKeyByBase[baseMapKey(outDir, baseName)] = effectiveKey
             val metaFile = File(cacheDir, "manifest.meta")
             val firstSeg = segs.first()
@@ -786,12 +976,14 @@ object HlsDownloader {
                     .joinToString("") { "%02x".format(it) }
             }
             val normalizedVariant = normalizeCacheKey(activeOriginUrl, "")
+            val hasAnyKey = distinctKeys.isNotEmpty()
+            val firstMapUrl = distinctInits.firstOrNull()?.uri?.substringBefore('?').orEmpty()
             val legacyMeta = buildString {
                 append("count=").append(total).append('\n')
                 append("first=").append(firstSeg.uri.substringBefore('?')).append('\n')
                 append("last=").append(lastSeg.uri.substringBefore('?'))
             }
-            val expectedMeta = buildString {
+            val prevV2Meta = buildString {
                 append("count=").append(total).append('\n')
                 append("first=").append(firstSeg.uri.substringBefore('?'))
                     .append('@').append(firstSeg.byteRangeOffset).append(':').append(firstSeg.byteRangeLength).append('\n')
@@ -800,12 +992,18 @@ object HlsDownloader {
                 append("variant=").append(normalizedVariant).append('\n')
                 append("byterange=").append(byteRangeDigest)
             }
+            val expectedMeta = buildString {
+                append(prevV2Meta).append('\n')
+                append("haskey=").append(hasAnyKey).append('\n')
+                append("mapurl=").append(firstMapUrl)
+            }
             val savedMeta = if (cacheDir.isDirectory) {
                 runCatching { metaFile.readText(Charsets.UTF_8).trim() }.getOrNull()
             } else {
                 null
             }
             val metaMatches = savedMeta == expectedMeta ||
+                savedMeta == prevV2Meta ||
                 (!hasAnyByteRange && !normalizedVariant.contains('?') && savedMeta == legacyMeta)
             if (cacheDir.isDirectory && !metaMatches) {
                 runCatching { cacheDir.deleteRecursively() }
@@ -813,6 +1011,9 @@ object HlsDownloader {
             outDir.mkdirs()
             cacheDir.mkdirs()
             runCatching { metaFile.writeText(expectedMeta, Charsets.UTF_8) }
+            if (singleInitBytes != null && singleInitBytes.isNotEmpty()) {
+                runCatching { File(cacheDir, "init.mp4").writeBytes(singleInitBytes) }
+            }
 
             fun segFile(idx: Int): File = File(cacheDir, String.format(Locale.US, "%06d.seg", idx))
 
@@ -829,14 +1030,15 @@ object HlsDownloader {
                 }
             }
 
-            // 动态自适应并发（3~16 路实时升降，大分片上限 10 路）：顺畅时自动拉满带宽，遇到限流/断流自动降档保稳
+            // 动态自适应并发（1~16 路实时升降，大分片上限 10 路）：断点续传保守 2 路冷启动，顺畅后再平滑爬升
             val avgKnownSegSize = if (reusedCount > 0) reusedBytes / reusedCount else -1L
             val isLargeSeg = avgKnownSegSize >= LARGE_SEG_THRESHOLD_BYTES
-            val initialConcurrency = when {
+            val baseInitialConcurrency = when {
                 isLargeSeg -> LARGE_SEG_CONCURRENCY
                 avgKnownSegSize in 1L until LARGE_SEG_THRESHOLD_BYTES -> SMALL_SEG_CONCURRENCY
                 else -> 6
             }
+            val initialConcurrency = if (reusedCount > 0) minOf(baseInitialConcurrency, 2) else baseInitialConcurrency
             val maxConcurrencyCap = if (isLargeSeg) LARGE_SEG_MAX_CONCURRENCY else MAX_ADAPTIVE_CONCURRENCY
             val dynamicLimit = AtomicInteger(initialConcurrency)
             val activeWorkers = AtomicInteger(0)
@@ -867,9 +1069,13 @@ object HlsDownloader {
             var lastEmittedBytes = reusedBytes
             val activePool = AtomicReference(NetClient.newHttp1Pool())
             val activeClient = AtomicReference(NetClient.withHttp1Pool(activePool.get(), 12_000L, 45_000L))
+            val http2Client = NetClient.withTimeouts(12_000L, 45_000L)
+            val rateLimiter = SessionRateLimiter(dynamicLimit = dynamicLimit, onLog = onLog)
             val rotateLock = Any()
             val strippedLogged = AtomicBoolean(false)
             val firstFailReason = AtomicReference<String?>(null)
+            val firstFailKind = AtomicReference<FailKind>(FailKind.NONE)
+            val firstFailHttpCode = AtomicInteger(0)
             val aborted = AtomicBoolean(false)
 
             fun rotateSessionPool() {
@@ -981,10 +1187,15 @@ object HlsDownloader {
                             }
                         }
                         try {
-                            (0 until workerCount).map {
+                            (0 until workerCount).map { workerIdx ->
                                 async {
+                                    if (workerIdx > 0) {
+                                        delay(workerIdx * WORKER_STAGGER_DELAY_MS)
+                                    }
                                     while (!aborted.get()) {
                                         currentCoroutineContext().ensureActive()
+                                        rateLimiter.awaitCooldown { aborted.get() }
+                                        if (aborted.get()) return@async false
                                         // 动态门控：当前活跃数超过动态上限时短暂让步
                                         var acquired = false
                                         while (!aborted.get()) {
@@ -1028,13 +1239,27 @@ object HlsDownloader {
                                                     emitProgress(false)
                                                 },
                                                 onThrottle = { onSegThrottle() },
-                                                clientProvider = { activeClient.get() }
+                                                clientProvider = {
+                                                    if (rateLimiter.useHttp2Fallback.get()) http2Client else activeClient.get()
+                                                },
+                                                rateLimiter = rateLimiter,
+                                                isAborted = { aborted.get() }
                                             )
                                             if (!res.ok) {
-                                                firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")
+                                                if (firstFailReason.compareAndSet(null, "分片#${seg.seq} ${res.briefError()}")) {
+                                                    val kind = when {
+                                                        res.code == 401 || res.code == 403 -> FailKind.AUTH_FORBIDDEN
+                                                        DirectDownloader.isNoSpaceMessage(res.error) ||
+                                                            res.error?.contains("磁盘空间不足") == true -> FailKind.DISK_FULL
+                                                        else -> FailKind.NETWORK_TRANSIENT
+                                                    }
+                                                    firstFailKind.set(kind)
+                                                    firstFailHttpCode.set(res.code.coerceAtLeast(0))
+                                                }
                                                 aborted.set(true)
                                                 return@async false
                                             }
+                                            rateLimiter.onSuccess()
                                             onSegSuccess(res.bytesWritten)
                                             if (res.strippedDiff > 0 && strippedLogged.compareAndSet(false, true)) {
                                                 onLog("检测到伪装图片头，已自动对齐 TS 包（剥离 ${res.strippedDiff} 字节）")
@@ -1066,21 +1291,24 @@ object HlsDownloader {
             if (aborted.get() || savedNow < total) {
                 val why = firstFailReason.get()?.let { "（$it）" } ?: ""
                 val hasAnyData = hasSavedProgress(outDir, baseName, effectiveKey)
-                if (savedNow == 0 && !hasAnyData) {
+                val preservedDir = if (savedNow == 0 && !hasAnyData) {
                     runCatching { cacheDir.deleteRecursively() }
                     lastEffectiveKeyByBase.remove(baseMapKey(outDir, baseName))
                     onLog("直连 HLS 分片拉取中断$why，切换备用通道…")
+                    null
                 } else {
                     onLog(
                         "直连 HLS 中断$why，已保留 $savedNow/$total 个分片（${FormatUtil.humanSize(totalDownloadedBytes.get())}），" +
                             "网络恢复后点重试将从断点续传"
                     )
+                    cacheDir
                 }
-                return@withLock null
+                val kind = firstFailKind.get().takeIf { it != FailKind.NONE } ?: FailKind.NETWORK_TRANSIENT
+                reportFail(kind, httpCode = firstFailHttpCode.get(), dir = preservedDir)
+                return@withCacheDirLock null
             }
 
-            // 全部 100% 分片就绪：按 EXT-X-MAP 分组
-            val mp4File = File(outDir, "$baseName.mp4")
+            // 全部 100% 分片就绪：按 EXT-X-MAP 分组后统一调用共享封装入口
             val initGroups = ArrayList<InitGroup>()
             run {
                 var curSpec: InitMapSpec? = null
@@ -1099,351 +1327,450 @@ object HlsDownloader {
                 }
             }
             val multiInitLayout = initGroups.size > 1 || initMapCache.size > 1
-            val mediaFiles: List<File> = if (multiInitLayout) {
-                val initFiles = HashMap<InitMapSpec, File>(initMapCache.size)
-                var initIdx = 0
-                for ((spec, bytes) in initMapCache) {
-                    val initFile = File(cacheDir, "init_${initIdx++}.mp4")
-                    initFile.writeBytes(bytes)
-                    initFiles[spec] = initFile
-                }
-                val interleaved = ArrayList<File>(total + initGroups.size)
-                for (g in initGroups) {
-                    g.spec?.let { spec -> initFiles[spec]?.let { interleaved.add(it) } }
-                    interleaved.addAll(g.files)
-                }
-                interleaved
+            finalizeCachedSegmentsLocked(
+                context = context,
+                outDir = outDir,
+                baseName = baseName,
+                cacheDir = cacheDir,
+                totalSegs = total,
+                isFmp4 = singleInitBytes != null || multiInitLayout,
+                hasInitMap = singleInitBytes != null || multiInitLayout,
+                singleInitBytes = singleInitBytes,
+                initGroups = initGroups,
+                initMapCache = initMapCache,
+                multiInitLayout = multiInitLayout,
+                faststart = faststart,
+                onLog = onLog,
+                onProgress = { pct, msg -> onProgress(pct, -1L, msg) },
+                onFailInfo = { info -> reportFail(info.kind, info.httpCode, info.cacheDir) }
+            )
+        }
+        } catch (e: SecurityBlockedException) {
+            reportFail(FailKind.SECURITY_BLOCKED)
+            throw e
+        }
+    }
+
+    /**
+     * 共享缓存分片统一封装入口（供 DownloadEngine / PagePuller 在补齐缓存分片后直接复用）：
+     * 内部获取 [cacheDirLocks] 目录互斥锁，完成分片合并、无损封装、音轨健康校验与成功后清理 [cacheDir]。
+     */
+    internal suspend fun finalizeCachedSegments(
+        context: Context?,
+        outDir: File,
+        baseName: String,
+        cacheDir: File,
+        totalSegs: Int,
+        isFmp4: Boolean = false,
+        hasInitMap: Boolean = false,
+        onLog: (String) -> Unit,
+        onProgress: (Float, String) -> Unit,
+        faststart: Boolean = true,
+        initBytes: ByteArray? = null,
+        onFailInfo: ((FailInfo) -> Unit)? = null
+    ): File? = withContext(Dispatchers.IO) {
+        withCacheDirLock(cacheDir) {
+            val resolvedInitBytes = initBytes ?: if (hasInitMap) {
+                listOf(File(cacheDir, "init.mp4"), File(cacheDir, "init_0.mp4"))
+                    .firstOrNull { it.isFile && it.length() > 0L }
+                    ?.let { runCatching { it.readBytes() }.getOrNull() }
             } else {
-                (0 until total).map { segFile(it) }
+                null
             }
+            finalizeCachedSegmentsLocked(
+                context = context,
+                outDir = outDir,
+                baseName = baseName,
+                cacheDir = cacheDir,
+                totalSegs = totalSegs,
+                isFmp4 = isFmp4 || resolvedInitBytes != null,
+                hasInitMap = hasInitMap || resolvedInitBytes != null,
+                singleInitBytes = resolvedInitBytes,
+                initGroups = emptyList(),
+                initMapCache = emptyMap(),
+                multiInitLayout = false,
+                faststart = faststart,
+                onLog = onLog,
+                onProgress = onProgress,
+                onFailInfo = onFailInfo
+            )
+        }
+    }
 
-            val muxCtx = currentCoroutineContext()
-            val tsFile = File(outDir, "$baseName.hls_tmp.ts")
-            var tsReady = false
+    private suspend fun finalizeCachedSegmentsLocked(
+        context: Context?,
+        outDir: File,
+        baseName: String,
+        cacheDir: File,
+        totalSegs: Int,
+        isFmp4: Boolean,
+        hasInitMap: Boolean,
+        singleInitBytes: ByteArray?,
+        initGroups: List<InitGroup>,
+        initMapCache: Map<InitMapSpec, ByteArray>,
+        multiInitLayout: Boolean,
+        faststart: Boolean,
+        onLog: (String) -> Unit,
+        onProgress: (Float, String) -> Unit,
+        onFailInfo: ((FailInfo) -> Unit)?
+    ): File? {
+        if (totalSegs <= 0 || !cacheDir.isDirectory) return null
+        fun segFile(idx: Int): File = File(cacheDir, String.format(Locale.US, "%06d.seg", idx))
+        fun reportDiskFull() {
+            onFailInfo?.invoke(FailInfo(kind = FailKind.DISK_FULL, httpCode = 0, cacheDir = cacheDir))
+        }
 
-            val totalSegBytes = mediaFiles.sumOf { if (it.isFile) it.length() else 0L } +
-                (if (!multiInitLayout) singleInitBytes?.size?.toLong() ?: 0L else 0L)
-            val availableBytes = availableBytesOf(outDir)
-            val enoughForFfmpegFaststart = availableBytes >= totalSegBytes * 2L + 64L * 1024L * 1024L
-            val enoughForFfmpeg = availableBytes >= totalSegBytes + 64L * 1024L * 1024L
-            val enoughForTsRelay = availableBytes >= totalSegBytes * 2L + 64L * 1024L * 1024L
-
-            var cachedSourceHasAudio: Boolean? = null
-            fun sourceHasAudio(fallbackTs: File? = null): Boolean {
-                cachedSourceHasAudio?.let { if (it || fallbackTs == null) return it }
-                fun inspectWithInit(initBytes: ByteArray?, seg: File): Boolean =
-                    seg.isFile && seg.length() > 0L && runCatching {
-                        val ds = SegmentedMediaDataSource(initBytes, listOf(seg))
-                        try {
-                            Mp4Mux.inspect(ds).hasAudio
-                        } finally {
-                            runCatching { ds.close() }
-                        }
-                    }.getOrDefault(false)
-
-                var found = when {
-                    multiInitLayout -> {
-                        val groupIndices = if (initGroups.isEmpty()) {
-                            emptyList()
-                        } else {
-                            listOf(0, initGroups.size / 2, initGroups.lastIndex).distinct()
-                        }
-                        groupIndices.any { gIdx ->
-                            val g = initGroups[gIdx]
-                            val firstSeg = g.files.firstOrNull() ?: return@any false
-                            inspectWithInit(g.spec?.let { initMapCache[it] }, firstSeg)
-                        }
-                    }
-                    singleInitBytes != null -> {
-                        val sampleIndices = if (mediaFiles.isEmpty()) {
-                            emptyList()
-                        } else {
-                            listOf(0, mediaFiles.size / 2, mediaFiles.lastIndex).distinct()
-                        }
-                        sampleIndices.any { idx -> inspectWithInit(singleInitBytes, mediaFiles[idx]) }
-                    }
-                    else -> {
-                        val sampleIndices = if (mediaFiles.isEmpty()) {
-                            emptyList()
-                        } else {
-                            listOf(0, mediaFiles.size / 2, mediaFiles.lastIndex).distinct()
-                        }
-                        sampleIndices.any { idx ->
-                            val f = mediaFiles[idx]
-                            f.isFile && f.length() > 0L && runCatching { Mp4Mux.inspect(f).hasAudio }.getOrDefault(false)
-                        }
-                    }
-                }
-                if (!found && fallbackTs != null && fallbackTs.isFile && fallbackTs.length() > 0L) {
-                    found = runCatching { Mp4Mux.inspect(fallbackTs).hasAudio }.getOrDefault(false)
-                }
-                cachedSourceHasAudio = found
-                return found
+        val mp4File = File(outDir, "$baseName.mp4")
+        val mediaFiles: List<File> = if (multiInitLayout) {
+            val initFiles = HashMap<InitMapSpec, File>(initMapCache.size)
+            var initIdx = 0
+            for ((spec, bytes) in initMapCache) {
+                val initFile = File(cacheDir, "init_${initIdx++}.mp4")
+                initFile.writeBytes(bytes)
+                initFiles[spec] = initFile
             }
-
-            fun isMp4TracksHealthy(mp4: File, fallbackTs: File? = null): Pair<Boolean, Mp4Mux.MediaInfo> {
-                val info = Mp4Mux.inspect(mp4)
-                val healthy = info.hasVideo && (!sourceHasAudio(fallbackTs) || info.hasAudio)
-                return healthy to info
+            val interleaved = ArrayList<File>(totalSegs + initGroups.size)
+            for (g in initGroups) {
+                g.spec?.let { spec -> initFiles[spec]?.let { interleaved.add(it) } }
+                interleaved.addAll(g.files)
             }
+            interleaved
+        } else {
+            (0 until totalSegs).map { segFile(it) }
+        }
+        if (mediaFiles.any { !it.isFile || it.length() <= 0L }) {
+            onLog("缓存分片不完整，保留断点目录跳过封装")
+            return null
+        }
 
-            fun finishSuccess(file: File, logMsg: String? = null): File {
-                runCatching { cacheDir.deleteRecursively() }
-                lastEffectiveKeyByBase.remove(baseMapKey(outDir, baseName))
-                if (logMsg != null) onLog(logMsg)
-                return file
-            }
+        val muxCtx = currentCoroutineContext()
+        val tsFile = File(outDir, "$baseName.hls_tmp.ts")
+        var tsReady = false
 
-            // 1. 优先使用内置 ffmpeg concat demuxer 无损直封（零 .ts 中转，省 2x 磁盘，绕开系统 MediaMuxer 写坏 TS->MP4 AAC 音轨的问题）
-            val ffmpegUsable = if (context != null && !multiInitLayout && singleInitBytes == null) {
-                withTimeoutOrNull(12_000L) {
-                    runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
-                }?.usable == true
-            } else {
-                false
-            }
-            if (ffmpegUsable && context != null) {
-                if (!enoughForFfmpeg) {
-                    onLog("磁盘剩余空间不足以 ffmpeg 转封装，改走零中转直封…")
-                } else {
-                    onLog("正在无损封装 MP4…")
-                    onProgress(99.5f, -1L, "正在无损封装 MP4…")
-                    runCatching { mp4File.delete() }
-                    val concatListFile = File(outDir, "$baseName.hls_concat.txt")
-                    fun escapeConcatPath(path: String): String = path.replace("'", "'\\''")
-                    var concatReady = false
+        val totalSegBytes = mediaFiles.sumOf { if (it.isFile) it.length() else 0L } +
+            (if (!multiInitLayout) singleInitBytes?.size?.toLong() ?: 0L else 0L)
+        val availableBytes = availableBytesOf(outDir)
+        val enoughForFfmpegFaststart = availableBytes >= totalSegBytes * 2L + 64L * 1024L * 1024L
+        val enoughForFfmpeg = availableBytes >= totalSegBytes + 64L * 1024L * 1024L
+        val enoughForTsRelay = availableBytes >= totalSegBytes * 2L + 64L * 1024L * 1024L
+
+        var cachedSourceHasAudio: Boolean? = null
+        fun sourceHasAudio(fallbackTs: File? = null): Boolean {
+            cachedSourceHasAudio?.let { if (it || fallbackTs == null) return it }
+            fun inspectWithInit(initData: ByteArray?, seg: File): Boolean =
+                seg.isFile && seg.length() > 0L && runCatching {
+                    val ds = SegmentedMediaDataSource(initData, listOf(seg))
                     try {
-                        runCatching { concatListFile.delete() }
-                        concatListFile.bufferedWriter(Charsets.UTF_8).use { writer ->
-                            for (i in mediaFiles.indices) {
-                                currentCoroutineContext().ensureActive()
-                                val f = mediaFiles[i]
-                                if (!f.isFile || f.length() <= 0L) {
-                                    throw IllegalStateException("分片 #$i 缺失")
-                                }
-                                writer.append("file '").append(escapeConcatPath(f.absolutePath)).append("'\n")
-                            }
-                        }
-                        concatReady = concatListFile.isFile && concatListFile.length() > 0L
-
-                        if (concatReady) {
-                            onProgress(99.8f, -1L, "正在无损封装 MP4…")
-                            val useFaststart = faststart && enoughForFfmpegFaststart
-                            if (faststart && !enoughForFfmpegFaststart) {
-                                onLog("磁盘剩余空间较紧，ffmpeg 跳过 faststart 以节省峰值空间…")
-                            }
-                            val ffRes = try {
-                                remuxWithFfmpeg(
-                                    context = context,
-                                    inFile = concatListFile,
-                                    outFile = mp4File,
-                                    isConcatList = true,
-                                    faststart = useFaststart
-                                ) { !muxCtx.isActive }
-                            } catch (e: CancellationException) {
-                                runCatching { mp4File.delete() }
-                                throw e
-                            }
-                            if (ffRes.ok && mp4File.isFile && mp4File.length() > 0L) {
-                                val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File)
-                                if (tracksHealthy) {
-                                    return@withLock finishSuccess(
-                                        mp4File,
-                                        "直连 HLS 下完并由 ffmpeg 无损封装 mp4（${FormatUtil.humanSize(mp4File.length())}）"
-                                    )
-                                }
-                                onLog("ffmpeg 输出 MP4 轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}），回退系统封装…")
-                            } else {
-                                if (DirectDownloader.isNoSpaceMessage(ffRes.message)) {
-                                    runCatching { mp4File.delete() }
-                                    onLog("磁盘空间不足")
-                                    return@withLock null
-                                }
-                                onLog("ffmpeg 无损封装失败（${ffRes.message.ifBlank { "输出为空" }.take(120)}），回退系统封装…")
-                            }
-                            runCatching { mp4File.delete() }
-                        }
-                    } catch (t: Throwable) {
-                        runCatching { mp4File.delete() }
-                        if (t is CancellationException) throw t
-                        if (DirectDownloader.isNoSpaceError(t)) {
-                            onLog("磁盘空间不足")
-                            return@withLock null
-                        }
-                        if (t is IllegalStateException && t.message?.contains("缺失") == true) {
-                            onLog("ffmpeg 生成分片清单异常（已保留断点分片）：${t.message}")
-                            return@withLock null
-                        }
-                        onLog("ffmpeg 生成分片清单异常（${t.message ?: t.javaClass.simpleName}），回退系统封装…")
+                        Mp4Mux.inspect(ds).hasAudio
                     } finally {
-                        runCatching { concatListFile.delete() }
+                        runCatching { ds.close() }
+                    }
+                }.getOrDefault(false)
+
+            var found = when {
+                multiInitLayout -> {
+                    val groupIndices = if (initGroups.isEmpty()) {
+                        emptyList()
+                    } else {
+                        listOf(0, initGroups.size / 2, initGroups.lastIndex).distinct()
+                    }
+                    groupIndices.any { gIdx ->
+                        val g = initGroups[gIdx]
+                        val firstSeg = g.files.firstOrNull() ?: return@any false
+                        inspectWithInit(g.spec?.let { initMapCache[it] }, firstSeg)
+                    }
+                }
+                singleInitBytes != null -> {
+                    val sampleIndices = if (mediaFiles.isEmpty()) {
+                        emptyList()
+                    } else {
+                        listOf(0, mediaFiles.size / 2, mediaFiles.lastIndex).distinct()
+                    }
+                    sampleIndices.any { idx -> inspectWithInit(singleInitBytes, mediaFiles[idx]) }
+                }
+                else -> {
+                    val sampleIndices = if (mediaFiles.isEmpty()) {
+                        emptyList()
+                    } else {
+                        listOf(0, mediaFiles.size / 2, mediaFiles.lastIndex).distinct()
+                    }
+                    sampleIndices.any { idx ->
+                        val f = mediaFiles[idx]
+                        f.isFile && f.length() > 0L && runCatching { Mp4Mux.inspect(f).hasAudio }.getOrDefault(false)
                     }
                 }
             }
+            if (!found && fallbackTs != null && fallbackTs.isFile && fallbackTs.length() > 0L) {
+                found = runCatching { Mp4Mux.inspect(fallbackTs).hasAudio }.getOrDefault(false)
+            }
+            cachedSourceHasAudio = found
+            return found
+        }
 
-            // 2. ffmpeg 不可用或失败时，回落到系统 MediaExtractor + MediaMuxer
-            if (!tsReady) {
-                val directMuxRes = try {
-                    if (multiInitLayout) {
-                        // 多 EXT-X-MAP / TS+fMP4 混排：按各自 initMap 分段独立封装 .mp4 再合流，避免多 moov 硬拼喂给单个 MediaExtractor
-                        remuxMultiInitGroups(initGroups, initMapCache, cacheDir, mp4File) { !muxCtx.isActive }
-                    } else {
-                        val ds = SegmentedMediaDataSource(singleInitBytes, mediaFiles)
-                        try {
-                            Mp4Mux.remuxToMp4(ds, mp4File) { !muxCtx.isActive }
-                        } finally {
-                            runCatching { ds.close() }
+        fun isMp4TracksHealthy(mp4: File, fallbackTs: File? = null): Pair<Boolean, Mp4Mux.MediaInfo> {
+            val info = Mp4Mux.inspect(mp4)
+            val healthy = info.hasVideo && (!sourceHasAudio(fallbackTs) || info.hasAudio)
+            return healthy to info
+        }
+
+        fun finishSuccess(file: File, logMsg: String? = null): File {
+            runCatching { cacheDir.deleteRecursively() }
+            lastEffectiveKeyByBase.remove(baseMapKey(outDir, baseName))
+            if (logMsg != null) onLog(logMsg)
+            return file
+        }
+
+        // 1. 优先使用内置 ffmpeg concat demuxer 无损直封（零 .ts 中转，省 2x 磁盘，绕开系统 MediaMuxer 写坏 TS->MP4 AAC 音轨的问题）
+        val ffmpegUsable = if (context != null && !multiInitLayout && singleInitBytes == null && !isFmp4 && !hasInitMap) {
+            withTimeoutOrNull(12_000L) {
+                runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
+            }?.usable == true
+        } else {
+            false
+        }
+        if (ffmpegUsable && context != null) {
+            if (!enoughForFfmpeg) {
+                onLog("磁盘剩余空间不足以 ffmpeg 转封装，改走零中转直封…")
+            } else {
+                onLog("正在无损封装 MP4…")
+                onProgress(99.5f, "正在无损封装 MP4…")
+                runCatching { mp4File.delete() }
+                val concatListFile = File(outDir, "$baseName.hls_concat.txt")
+                fun escapeConcatPath(path: String): String = path.replace("'", "'\\''")
+                var concatReady = false
+                try {
+                    runCatching { concatListFile.delete() }
+                    concatListFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        for (i in mediaFiles.indices) {
+                            currentCoroutineContext().ensureActive()
+                            val f = mediaFiles[i]
+                            if (!f.isFile || f.length() <= 0L) {
+                                throw IllegalStateException("分片 #$i 缺失")
+                            }
+                            writer.append("file '").append(escapeConcatPath(f.absolutePath)).append("'\n")
                         }
                     }
-                } catch (e: CancellationException) {
-                    runCatching { mp4File.delete() }
-                    throw e
-                } catch (t: Throwable) {
-                    if (DirectDownloader.isNoSpaceError(t)) {
+                    concatReady = concatListFile.isFile && concatListFile.length() > 0L
+
+                    if (concatReady) {
+                        onProgress(99.8f, "正在无损封装 MP4…")
+                        val useFaststart = faststart && enoughForFfmpegFaststart
+                        if (faststart && !enoughForFfmpegFaststart) {
+                            onLog("磁盘剩余空间较紧，ffmpeg 跳过 faststart 以节省峰值空间…")
+                        }
+                        val ffRes = try {
+                            remuxWithFfmpeg(
+                                context = context,
+                                inFile = concatListFile,
+                                outFile = mp4File,
+                                isConcatList = true,
+                                faststart = useFaststart
+                            ) { !muxCtx.isActive }
+                        } catch (e: CancellationException) {
+                            runCatching { mp4File.delete() }
+                            throw e
+                        }
+                        if (ffRes.ok && mp4File.isFile && mp4File.length() > 0L) {
+                            val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File)
+                            if (tracksHealthy) {
+                                return finishSuccess(
+                                    mp4File,
+                                    "直连 HLS 下完并由 ffmpeg 无损封装 mp4（${FormatUtil.humanSize(mp4File.length())}）"
+                                )
+                            }
+                            onLog("ffmpeg 输出 MP4 轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}），回退系统封装…")
+                        } else {
+                            if (DirectDownloader.isNoSpaceMessage(ffRes.message)) {
+                                runCatching { mp4File.delete() }
+                                onLog("磁盘空间不足")
+                                reportDiskFull()
+                                return null
+                            }
+                            onLog("ffmpeg 无损封装失败（${ffRes.message.ifBlank { "输出为空" }.take(120)}），回退系统封装…")
+                        }
                         runCatching { mp4File.delete() }
-                        onLog("磁盘空间不足")
-                        return@withLock null
                     }
-                    Mp4Mux.Result(false, "${t.javaClass.simpleName}: ${t.message ?: ""}")
-                }
-
-                var directFailReason = directMuxRes.message
-                if (directMuxRes.ok && mp4File.isFile && mp4File.length() > 0L) {
-                    val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File)
-                    if (tracksHealthy) {
-                        return@withLock finishSuccess(
-                            mp4File,
-                            "直连 HLS 下完并零中转直封 mp4（${FormatUtil.humanSize(mp4File.length())}）"
-                        )
-                    }
-                    directFailReason = "轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}）"
-                }
-                runCatching { mp4File.delete() }
-                if (DirectDownloader.isNoSpaceMessage(directMuxRes.message)) {
-                    onLog("磁盘空间不足")
-                    return@withLock null
-                }
-                if (multiInitLayout) {
-                    onLog("直连 HLS 多 EXT-X-MAP 分段合流失败（${directFailReason.ifBlank { "输出为空" }.take(120)}），切换备用通道…")
-                    return@withLock null
-                }
-                if (!enoughForTsRelay) {
-                    onLog("直连 HLS 零中转直封 mp4 失败（${directFailReason.ifBlank { "输出为空" }.take(120)}），且磁盘空间不足以中转 .ts")
-                    return@withLock null
-                }
-                onLog("直连 HLS 零中转直封 mp4 失败（${directFailReason.ifBlank { "输出为空" }.take(120)}），改走 .ts 合并兜底…")
-
-                runCatching { tsFile.delete() }
-                try {
-                    mergeMediaFilesToTs(tsFile, singleInitBytes, multiInitLayout, mediaFiles)
-                    tsReady = tsFile.isFile && tsFile.length() > 0L
                 } catch (t: Throwable) {
-                    runCatching { tsFile.delete() }
+                    runCatching { mp4File.delete() }
                     if (t is CancellationException) throw t
                     if (DirectDownloader.isNoSpaceError(t)) {
                         onLog("磁盘空间不足")
-                        return@withLock null
+                        reportDiskFull()
+                        return null
                     }
-                    onLog("直连 HLS 合并分片异常（已保留断点分片）：${t.message ?: t.javaClass.simpleName}")
-                    return@withLock null
-                }
-            }
-
-            if (!tsReady || !tsFile.isFile || tsFile.length() == 0L) {
-                runCatching { tsFile.delete() }
-                return@withLock null
-            }
-
-            // 3a. 单 EXT-X-MAP fMP4 落入 Path 3 后，若 ffmpeg 可用，先尝试单文件无损转封装
-            if (singleInitBytes != null && context != null) {
-                val canFfmpegSingle = withTimeoutOrNull(12_000L) {
-                    runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
-                }?.usable == true
-                if (canFfmpegSingle) {
-                    val availNow = availableBytesOf(outDir)
-                    val useFaststart = faststart && availNow >= totalSegBytes * 2L + 64L * 1024L * 1024L
-                    val ffRes = try {
-                        remuxWithFfmpeg(
-                            context = context,
-                            inFile = tsFile,
-                            outFile = mp4File,
-                            isConcatList = false,
-                            faststart = useFaststart
-                        ) { !muxCtx.isActive }
-                    } catch (e: CancellationException) {
-                        runCatching { tsFile.delete() }
-                        runCatching { mp4File.delete() }
-                        throw e
+                    if (t is IllegalStateException && t.message?.contains("缺失") == true) {
+                        onLog("ffmpeg 生成分片清单异常（已保留断点分片）：${t.message}")
+                        return null
                     }
-                    if (ffRes.ok && mp4File.isFile && mp4File.length() > 0L) {
-                        val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File, fallbackTs = tsFile)
-                        if (tracksHealthy) {
-                            runCatching { tsFile.delete() }
-                            return@withLock finishSuccess(
-                                mp4File,
-                                "直连 HLS 下完并由 ffmpeg 无损封装 mp4（${FormatUtil.humanSize(mp4File.length())}）"
-                            )
-                        }
-                        onLog("ffmpeg 转封装 fMP4 轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}），回退系统封装…")
-                    } else {
-                        if (DirectDownloader.isNoSpaceMessage(ffRes.message)) {
-                            runCatching { tsFile.delete() }
-                            runCatching { mp4File.delete() }
-                            onLog("磁盘空间不足")
-                            return@withLock null
-                        }
-                        onLog("ffmpeg 转封装 fMP4 失败（${ffRes.message.ifBlank { "输出为空" }.take(120)}），回退系统封装…")
-                    }
-                    runCatching { mp4File.delete() }
-                }
-            }
-
-            val remux = try {
-                Mp4Mux.remuxToMp4(tsFile, mp4File) { !muxCtx.isActive }
-            } catch (e: CancellationException) {
-                runCatching { tsFile.delete() }
-                runCatching { mp4File.delete() }
-                throw e
-            }
-            var remuxHealthy = false
-            var remuxFailReason = remux.message
-            if (remux.ok && mp4File.isFile && mp4File.length() > 0L) {
-                val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File, fallbackTs = tsFile)
-                if (tracksHealthy) {
-                    remuxHealthy = true
-                } else {
-                    remuxFailReason = "轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}）"
-                }
-            }
-            if (remuxHealthy) {
-                runCatching { tsFile.delete() }
-                finishSuccess(mp4File, "直连 HLS 下完并封装成 mp4（${FormatUtil.humanSize(mp4File.length())}）")
-            } else {
-                runCatching { mp4File.delete() }
-                val fallbackExt = if (singleInitBytes != null) "mp4" else "ts"
-                if (fallbackExt == "mp4") {
-                    val rawInfo = Mp4Mux.inspect(tsFile)
-                    val rawPlayable = (rawInfo.hasVideo || rawInfo.hasAudio) && rawInfo.hasVideo
-                    if (!rawPlayable) {
-                        runCatching { tsFile.delete() }
-                        onLog("直连 HLS 封装 mp4 失败且原始 fMP4 验真未通过（video=${rawInfo.hasVideo}, audio=${rawInfo.hasAudio}），已清理残片并切换备用通道…")
-                        return@withLock null
-                    }
-                }
-                onLog("直连 HLS 封装 mp4 失败（${remuxFailReason.ifBlank { "输出为空" }.take(120)}），保留原始 .$fallbackExt 文件")
-                val directOut = File(outDir, "$baseName.$fallbackExt")
-                val finalOut = if (tsFile.renameTo(directOut)) directOut else tsFile
-                if (finalOut.isFile && finalOut.length() > 0L) {
-                    finishSuccess(finalOut)
-                } else {
-                    runCatching { tsFile.delete() }
-                    null
+                    onLog("ffmpeg 生成分片清单异常（${t.message ?: t.javaClass.simpleName}），回退系统封装…")
+                } finally {
+                    runCatching { concatListFile.delete() }
                 }
             }
         }
-        } finally {
-            synchronized(cacheDirLocks) {
-                cacheLockEntry.activeRefs = (cacheLockEntry.activeRefs - 1).coerceAtLeast(0)
+
+        // 2. ffmpeg 不可用或失败时，回落到系统 MediaExtractor + MediaMuxer
+        if (!tsReady) {
+            val directMuxRes = try {
+                if (multiInitLayout) {
+                    // 多 EXT-X-MAP / TS+fMP4 混排：按各自 initMap 分段独立封装 .mp4 再合流，避免多 moov 硬拼喂给单个 MediaExtractor
+                    remuxMultiInitGroups(initGroups, initMapCache, cacheDir, mp4File) { !muxCtx.isActive }
+                } else {
+                    val ds = SegmentedMediaDataSource(singleInitBytes, mediaFiles)
+                    try {
+                        Mp4Mux.remuxToMp4(ds, mp4File) { !muxCtx.isActive }
+                    } finally {
+                        runCatching { ds.close() }
+                    }
+                }
+            } catch (e: CancellationException) {
+                runCatching { mp4File.delete() }
+                throw e
+            } catch (t: Throwable) {
+                if (DirectDownloader.isNoSpaceError(t)) {
+                    runCatching { mp4File.delete() }
+                    onLog("磁盘空间不足")
+                    reportDiskFull()
+                    return null
+                }
+                Mp4Mux.Result(false, "${t.javaClass.simpleName}: ${t.message ?: ""}")
+            }
+
+            var directFailReason = directMuxRes.message
+            if (directMuxRes.ok && mp4File.isFile && mp4File.length() > 0L) {
+                val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File)
+                if (tracksHealthy) {
+                    return finishSuccess(
+                        mp4File,
+                        "直连 HLS 下完并零中转直封 mp4（${FormatUtil.humanSize(mp4File.length())}）"
+                    )
+                }
+                directFailReason = "轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}）"
+            }
+            runCatching { mp4File.delete() }
+            if (DirectDownloader.isNoSpaceMessage(directMuxRes.message)) {
+                onLog("磁盘空间不足")
+                reportDiskFull()
+                return null
+            }
+            if (multiInitLayout) {
+                onLog("直连 HLS 多 EXT-X-MAP 分段合流失败（${directFailReason.ifBlank { "输出为空" }.take(120)}），切换备用通道…")
+                return null
+            }
+            if (!enoughForTsRelay) {
+                onLog("直连 HLS 零中转直封 mp4 失败（${directFailReason.ifBlank { "输出为空" }.take(120)}），且磁盘空间不足以中转 .ts")
+                reportDiskFull()
+                return null
+            }
+            onLog("直连 HLS 零中转直封 mp4 失败（${directFailReason.ifBlank { "输出为空" }.take(120)}），改走 .ts 合并兜底…")
+
+            runCatching { tsFile.delete() }
+            try {
+                mergeMediaFilesToTs(tsFile, singleInitBytes, multiInitLayout, mediaFiles)
+                tsReady = tsFile.isFile && tsFile.length() > 0L
+            } catch (t: Throwable) {
+                runCatching { tsFile.delete() }
+                if (t is CancellationException) throw t
+                if (DirectDownloader.isNoSpaceError(t)) {
+                    onLog("磁盘空间不足")
+                    reportDiskFull()
+                    return null
+                }
+                onLog("直连 HLS 合并分片异常（已保留断点分片）：${t.message ?: t.javaClass.simpleName}")
+                return null
+            }
+        }
+
+        if (!tsReady || !tsFile.isFile || tsFile.length() == 0L) {
+            runCatching { tsFile.delete() }
+            return null
+        }
+
+        // 3a. 单 EXT-X-MAP / fMP4 落入 Path 3 后，若 ffmpeg 可用，先尝试单文件无损转封装
+        if ((singleInitBytes != null || isFmp4) && context != null) {
+            val canFfmpegSingle = withTimeoutOrNull(12_000L) {
+                runInterruptible(Dispatchers.IO) { FfmpegCheck.status(context) }
+            }?.usable == true
+            if (canFfmpegSingle) {
+                val availNow = availableBytesOf(outDir)
+                val useFaststart = faststart && availNow >= totalSegBytes * 2L + 64L * 1024L * 1024L
+                val ffRes = try {
+                    remuxWithFfmpeg(
+                        context = context,
+                        inFile = tsFile,
+                        outFile = mp4File,
+                        isConcatList = false,
+                        faststart = useFaststart
+                    ) { !muxCtx.isActive }
+                } catch (e: CancellationException) {
+                    runCatching { tsFile.delete() }
+                    runCatching { mp4File.delete() }
+                    throw e
+                }
+                if (ffRes.ok && mp4File.isFile && mp4File.length() > 0L) {
+                    val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File, fallbackTs = tsFile)
+                    if (tracksHealthy) {
+                        runCatching { tsFile.delete() }
+                        return finishSuccess(
+                            mp4File,
+                            "直连 HLS 下完并由 ffmpeg 无损封装 mp4（${FormatUtil.humanSize(mp4File.length())}）"
+                        )
+                    }
+                    onLog("ffmpeg 转封装 fMP4 轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}），回退系统封装…")
+                } else {
+                    if (DirectDownloader.isNoSpaceMessage(ffRes.message)) {
+                        runCatching { tsFile.delete() }
+                        runCatching { mp4File.delete() }
+                        onLog("磁盘空间不足")
+                        reportDiskFull()
+                        return null
+                    }
+                    onLog("ffmpeg 转封装 fMP4 失败（${ffRes.message.ifBlank { "输出为空" }.take(120)}），回退系统封装…")
+                }
+                runCatching { mp4File.delete() }
+            }
+        }
+
+        val remux = try {
+            Mp4Mux.remuxToMp4(tsFile, mp4File) { !muxCtx.isActive }
+        } catch (e: CancellationException) {
+            runCatching { tsFile.delete() }
+            runCatching { mp4File.delete() }
+            throw e
+        }
+        var remuxHealthy = false
+        var remuxFailReason = remux.message
+        if (remux.ok && mp4File.isFile && mp4File.length() > 0L) {
+            val (tracksHealthy, mp4Info) = isMp4TracksHealthy(mp4File, fallbackTs = tsFile)
+            if (tracksHealthy) {
+                remuxHealthy = true
+            } else {
+                remuxFailReason = "轨道校验未通过（video=${mp4Info.hasVideo}, audio=${mp4Info.hasAudio}）"
+            }
+        }
+        return if (remuxHealthy) {
+            runCatching { tsFile.delete() }
+            finishSuccess(mp4File, "直连 HLS 下完并封装成 mp4（${FormatUtil.humanSize(mp4File.length())}）")
+        } else {
+            runCatching { mp4File.delete() }
+            val fallbackExt = if (singleInitBytes != null || isFmp4) "mp4" else "ts"
+            if (fallbackExt == "mp4") {
+                val rawInfo = Mp4Mux.inspect(tsFile)
+                val rawPlayable = (rawInfo.hasVideo || rawInfo.hasAudio) && rawInfo.hasVideo
+                if (!rawPlayable) {
+                    runCatching { tsFile.delete() }
+                    onLog("直连 HLS 封装 mp4 失败且原始 fMP4 验真未通过（video=${rawInfo.hasVideo}, audio=${rawInfo.hasAudio}），已清理残片并切换备用通道…")
+                    return null
+                }
+            }
+            onLog("直连 HLS 封装 mp4 失败（${remuxFailReason.ifBlank { "输出为空" }.take(120)}），保留原始 .$fallbackExt 文件")
+            val directOut = File(outDir, "$baseName.$fallbackExt")
+            val finalOut = if (tsFile.renameTo(directOut)) directOut else tsFile
+            if (finalOut.isFile && finalOut.length() > 0L) {
+                finishSuccess(finalOut)
+            } else {
+                runCatching { tsFile.delete() }
+                null
             }
         }
     }
@@ -1854,31 +2181,109 @@ object HlsDownloader {
         stripFakeTs: Boolean,
         onChunkBytes: (Long) -> Unit,
         onThrottle: () -> Unit = {},
-        clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(12_000L, 45_000L) }
+        clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(12_000L, 45_000L) },
+        rateLimiter: SessionRateLimiter? = null,
+        isAborted: () -> Boolean = { false }
     ): StreamSegResult {
         var last = StreamSegResult(ok = false, error = "未执行")
         var consecutiveFails = 0
         var totalAttempts = 0
         val maxTotalAttempts = 40
         var needFreshConn = false
+        var inForbiddenProbe = false
+        var forbiddenRetries = 0
+
+        val trimmedReferer = referer?.takeIf { it.isNotBlank() }?.let {
+            val origin = FormatUtil.originOf(it).trimEnd('/')
+            if (origin.isNotBlank()) "$origin/" else it
+        }
 
         while (totalAttempts < maxTotalAttempts) {
             currentCoroutineContext().ensureActive()
+            if (isAborted()) break
+            rateLimiter?.awaitCooldown(isAborted)
+            if (isAborted()) break
             totalAttempts++
-            last = downloadSegToFileOnce(
-                seg = seg,
-                target = target,
-                referer = referer,
-                cookie = cookie,
-                keyCache = keyCache,
-                stripFakeTs = stripFakeTs,
-                onChunkBytes = onChunkBytes,
-                forceNewConn = needFreshConn,
-                clientProvider = clientProvider
-            )
-            if (last.ok) return last
-            // 401/403/404/410 权限过期或服务端忽略 Range（返回 200）等致命错误，直接终止并回落
-            if (last.fatal || last.code in listOf(401, 403, 404, 410)) break
+
+            val useTrimmedRef = (inForbiddenProbe && forbiddenRetries >= 2) ||
+                (rateLimiter?.preferTrimmedReferer?.get() == true)
+            val includeOrigin = !((inForbiddenProbe && forbiddenRetries >= 3) ||
+                (rateLimiter?.preferDropOrigin?.get() == true))
+            val effectiveReferer = if (useTrimmedRef) trimmedReferer else referer
+
+            last = if (rateLimiter != null) {
+                rateLimiter.withSerialGateIfNeeded {
+                    if (isAborted()) {
+                        StreamSegResult(ok = false, error = "已中止")
+                    } else {
+                        downloadSegToFileOnce(
+                        seg = seg,
+                        target = target,
+                        referer = effectiveReferer,
+                        cookie = cookie,
+                        keyCache = keyCache,
+                        stripFakeTs = stripFakeTs,
+                        onChunkBytes = onChunkBytes,
+                        forceNewConn = needFreshConn,
+                        includeOrigin = includeOrigin,
+                        clientProvider = clientProvider
+                    )
+                    }
+                }
+            } else {
+                downloadSegToFileOnce(
+                    seg = seg,
+                    target = target,
+                    referer = effectiveReferer,
+                    cookie = cookie,
+                    keyCache = keyCache,
+                    stripFakeTs = stripFakeTs,
+                    onChunkBytes = onChunkBytes,
+                    forceNewConn = needFreshConn,
+                    includeOrigin = includeOrigin,
+                    clientProvider = clientProvider
+                )
+            }
+            if (last.ok) {
+                if (useTrimmedRef) rateLimiter?.preferTrimmedReferer?.set(true)
+                if (!includeOrigin) rateLimiter?.preferDropOrigin?.set(true)
+                return last
+            }
+            // 401/404/410 权限失效/资源不存在或不可恢复 fatal 直接终止；403 交由会话级限流恢复机阶梯探测
+            if (last.fatal || last.code in listOf(401, 404, 410)) break
+
+            if (last.code == 403) {
+                val tmpFile = File(target.parentFile, "${target.name}.tmp")
+                if (tmpFile.isFile) {
+                    runCatching { tmpFile.delete() }
+                }
+                if (inForbiddenProbe) {
+                    forbiddenRetries++
+                } else {
+                    inForbiddenProbe = true
+                }
+                rateLimiter?.onForbidden(isRetryAttempt = forbiddenRetries > 0)
+                if (rateLimiter == null || rateLimiter.isCircuitOpen(forbiddenRetries)) {
+                    break
+                }
+                needFreshConn = true
+                rateLimiter.awaitCooldown(isAborted)
+                continue
+            }
+
+            if (last.code == 429) {
+                onThrottle()
+                rateLimiter?.onRateLimited429()
+                needFreshConn = true
+                if (consecutiveFails >= RETRY_DELAYS_MS.size) break
+                consecutiveFails++
+                if (rateLimiter != null) {
+                    rateLimiter.awaitCooldown(isAborted)
+                } else {
+                    delay(RETRY_DELAYS_MS[minOf(consecutiveFails - 1, RETRY_DELAYS_MS.lastIndex)])
+                }
+                continue
+            }
 
             if (last.partialRangeContinue && last.bytesDelta > 0L) {
                 // CDN 分块限流返回部分 206：不计入失败，保留健康 keep-alive 连接继续接力拉取剩余字节
@@ -1914,6 +2319,7 @@ object HlsDownloader {
         stripFakeTs: Boolean,
         onChunkBytes: (Long) -> Unit,
         forceNewConn: Boolean = false,
+        includeOrigin: Boolean = true,
         clientProvider: () -> OkHttpClient = { NetClient.withHttp1Timeouts(12_000L, 45_000L) }
     ): StreamSegResult {
         currentCoroutineContext().ensureActive()
@@ -1926,7 +2332,13 @@ object HlsDownloader {
         var strippedDiff = 0
 
         return try {
-            val reqBuilder = NetClient.browserRequest(seg.uri, referer = referer, cookie = cookie, accept = "*/*")
+            val reqBuilder = NetClient.browserRequest(
+                seg.uri,
+                referer = referer,
+                cookie = cookie,
+                accept = "*/*",
+                includeOrigin = includeOrigin
+            )
             var sentRangeStart = -1L
             var sentRangeEnd: Long? = null
             if (seg.byteRangeLength > 0L && seg.byteRangeOffset >= 0L) {
@@ -2303,7 +2715,7 @@ object HlsDownloader {
         cookie: String?,
         onLog: (String) -> Unit,
         depth: Int
-    ): Pair<String, String>? {
+    ): FetchTextResult {
         val maxAttempts = 4
         var res = FetchTextResult(error = "未执行")
         for (attempt in 0 until maxAttempts) {
@@ -2328,11 +2740,11 @@ object HlsDownloader {
         val finalUrl = res.finalUrl ?: url
         if (rawBody == null) {
             onLog("直连 HLS 拉播放列表失败（${res.briefError()}）")
-            return null
+            return FetchTextResult(finalUrl = null, body = null, code = res.code, error = res.error)
         }
         val clean = cleanM3u(rawBody)
         if (clean.startsWith("#EXTM3U")) {
-            return finalUrl to clean
+            return FetchTextResult(finalUrl = finalUrl, body = clean, code = res.code)
         }
         if (depth < MAX_JSON_DEPTH && clean.startsWith("{")) {
             val inner = extractJsonM3u8(clean)
@@ -2348,7 +2760,7 @@ object HlsDownloader {
             }
         }
         onLog("直连 HLS 拿到的不是 #EXTM3U（开头：${clean.take(40).replace('\n', ' ')}），准备切换备用通道…")
-        return null
+        return FetchTextResult(finalUrl = null, body = null, code = res.code, error = "非 #EXTM3U")
     }
 
     private suspend fun fetchTextWithFinalUrl(

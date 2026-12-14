@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import re
 import sys
@@ -128,12 +129,22 @@ def read_js_max_unacked_msg_bytes() -> int:
     return default_val
 
 
-def fill_pull(js: str, urls: list[str], nonce: str = TEST_NONCE) -> str:
-    """把源码里的 Kotlin 插值占位 `[$arr]`、`"$nonce"` 与 `$JS_MAX_UNACKED_MSG_BYTES` 换成真实值。"""
+def fill_pull(
+    js: str,
+    urls: list[str],
+    nonce: str = TEST_NONCE,
+    resume_cache: dict | None = None,
+    quality_pref: str | None = None,
+) -> str:
+    """把源码里的 Kotlin 插值占位 `[$arr]`、`"$nonce"`、`$resumeJson`、`$qualityJs` 与 `$JS_MAX_UNACKED_MSG_BYTES` 换成真实值。"""
     out = fill_list(js, urls)
     if '"$nonce"' not in out:
         raise RuntimeError('pullJs 里没有找到 Kotlin 插值占位 "$nonce"')
     out = out.replace('"$nonce"', js_quote(nonce))
+    resume_val = json.dumps(resume_cache, ensure_ascii=False) if resume_cache is not None else "null"
+    quality_val = js_quote(quality_pref) if quality_pref else "null"
+    out = out.replace("${resumeJson}", resume_val).replace("$resumeJson", resume_val)
+    out = out.replace("${qualityJs}", quality_val).replace("$qualityJs", quality_val)
     max_unacked = str(read_js_max_unacked_msg_bytes())
     out = out.replace("${JS_MAX_UNACKED_MSG_BYTES}", max_unacked)
     out = out.replace("$JS_MAX_UNACKED_MSG_BYTES", max_unacked)
@@ -274,7 +285,8 @@ BRIDGE_JS = r"""
   var state = {
     starts: [], segs: [], logs: [], errors: null, nonceRejects: [],
     doneCount: null, chunks: [], expect: null, count: 0, startInfo: null,
-    gatePassed: false, postMessages: 0, acksSent: 0
+    gatePassed: false, postMessages: 0, acksSent: 0,
+    cacheResets: [], resumeMode: false
   };
   window.__vs = state;
   function checkNonce(method, nonce){
@@ -301,6 +313,10 @@ BRIDGE_JS = r"""
       var nonce = obj.nonce;
       if (op === 'start') {
         window.VS.start(obj.info, nonce);
+      } else if (op === 'cacheReset') {
+        window.VS.cacheReset(obj.reason, nonce);
+      } else if (op === 'key') {
+        window.VS.key(obj.key, nonce);
       } else if (op === 'log') {
         window.VS.log(obj.msg, nonce);
       } else if (op === 'total') {
@@ -326,8 +342,18 @@ BRIDGE_JS = r"""
       state.starts.push(o);
       state.startInfo = o;
       state.count = o.count || 0;
-      state.expect = 0;
+      state.resumeMode = !!o.resumeMode;
+      state.expect = state.resumeMode ? null : 0;
       if (o.init) state.chunks.push(b64ToBytes(o.init));
+    },
+    cacheReset: function(reason, nonce){
+      if (!checkNonce('cacheReset', nonce)) return;
+      state.cacheResets.push(String(reason || ''));
+      state.resumeMode = false;
+      state.expect = 0;
+    },
+    key: function(k, nonce){
+      if (!checkNonce('key', nonce)) return;
     },
     seg: function(index, b64, seq, status, nonce){
       if (!checkNonce('seg', nonce)) return;
@@ -726,6 +752,56 @@ def scenario_8(page, cdn, ts: bytes, scripts):
           f"max_idx_before_seg0_done={cdn.s8_max_idx_before_seg0_done}")
 
 
+def scenario_9(page, cdn, ts: bytes, scripts):
+    """共享 .hls_cache_* 断点续传：已下载 0/1/2 片（共 6 片），仅拉 seg3/4/5 且原始 seq/index 精确为 3,4,5。"""
+    print("\n[场景 9] 共享 .hls_cache_* 断点续传（跳过 0/1/2 片，仅拉 3/4/5 片）")
+    page.goto(cdn.page_origin + "/page/9", wait_until="load")
+    page.evaluate(BRIDGE_JS)
+
+    playlist_url = f"{cdn.origin}/hls/s9/index.m3u8"
+    resume_cache = {
+        "variant": playlist_url,
+        "count": 6,
+        "firstSeg": f"{cdn.origin}/hls/s9/seg0.ts",
+        "lastSeg": f"{cdn.origin}/hls/s9/seg5.ts",
+        "byteRange": "none",
+        "existing": [0, 1, 2],
+        "hasInitMap": False,
+    }
+    page.evaluate(fill_pull(scripts["pull"], [playlist_url], resume_cache=resume_cache))
+    wait_settled(page, timeout=90_000)
+
+    err = page.evaluate("() => window.__vs.errors")
+    segs = page.evaluate("() => window.__vs.segs")
+    cache_resets = page.evaluate("() => window.__vs.cacheResets")
+    got = bytes_from_state(page)
+    expected_missing = b"".join(cdn.s9_segs[3:])
+
+    check(err is None, "场景9 断点续传无报错收口", str(err))
+    check(len(cache_resets) == 0, "场景9 强校验通过未触发 cacheReset", str(cache_resets))
+    check(
+        cdn.count("/hls/s9/seg0.ts") == 0
+        and cdn.count("/hls/s9/seg1.ts") == 0
+        and cdn.count("/hls/s9/seg2.ts") == 0,
+        "场景9 服务端未收到已缓存分片 seg0/seg1/seg2 的请求（命中计数严格为 0）",
+        f"hits={[cdn.count(f'/hls/s9/seg{i}.ts') for i in range(6)]}",
+    )
+    check(
+        cdn.count("/hls/s9/seg3.ts") == 1
+        and cdn.count("/hls/s9/seg4.ts") == 1
+        and cdn.count("/hls/s9/seg5.ts") == 1,
+        "场景9 服务端仅收到缺失分片 seg3/seg4/seg5 各 1 次请求",
+        f"hits={[cdn.count(f'/hls/s9/seg{i}.ts') for i in range(6)]}",
+    )
+    check([s["seq"] for s in segs] == [3, 4, 5],
+          "场景9 回传的 seq 精确为 [3, 4, 5]", str([s["seq"] for s in segs]))
+    check([s["index"] for s in segs] == [3, 4, 5],
+          "场景9 回传的原始 origIdx 精确为 [3, 4, 5]", str([s["index"] for s in segs]))
+    check(got == expected_missing,
+          "场景9 缺失分片还原字节与母本 seg3..seg5 100% 一致",
+          f"got={len(got)} expect={len(expected_missing)}")
+
+
 # --------------------------------------------------------------------------- 路由
 
 PAGE_HTML = """<!doctype html>
@@ -778,6 +854,7 @@ class Cdn(BaseMock):
         self.s8_seg0_hits = 0
         self.s8_seg0_done = False
         self.s8_max_idx_before_seg0_done = -1
+        self.s9_segs: list[bytes] = []
 
     def key_iv_hex(self) -> str:
         return self.s2_iv.hex()
@@ -1043,6 +1120,24 @@ class Cdn(BaseMock):
             send(handler, 404, "no such seg")
             return
 
+        # ---------- 场景 9：共享 .hls_cache_* 断点续传（6 片，模拟已缓存 0/1/2）
+        if path == "/hls/s9/index.m3u8":
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4", "#EXT-X-MEDIA-SEQUENCE:0"]
+            for i in range(len(self.s9_segs)):
+                lines.append("#EXTINF:3.0,")
+                lines.append(f"seg{i}.ts")
+            lines.append("#EXT-X-ENDLIST")
+            self.serve_media(handler, path, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+            return
+        if path.startswith("/hls/s9/seg") and path.endswith(".ts"):
+            m = re.search(r"seg(\d+)\.ts", path)
+            idx = int(m.group(1)) if m else -1
+            if 0 <= idx < len(self.s9_segs):
+                self.serve_media(handler, path, self.s9_segs[idx])
+            else:
+                send(handler, 404, "no such seg")
+            return
+
         send(handler, 404, "not found")
 
 
@@ -1128,6 +1223,8 @@ def main() -> int:
     cdn.s7_segs = split_ts(ts, 3)
     # 场景 8：16 片（>=15 片并发背压与队头重试）
     cdn.s8_segs = split_ts(ts, 16)
+    # 场景 9：6 片共享缓存断点续传
+    cdn.s9_segs = split_ts(ts, 6)
 
     cdn.page_origin = pages.origin
 
@@ -1207,6 +1304,10 @@ def main() -> int:
 
             page = ctx.new_page()
             scenario_8(page, cdn, ts, scripts)
+            page.close()
+
+            page = ctx.new_page()
+            scenario_9(page, cdn, ts, scripts)
             page.close()
         finally:
             ctx.close()

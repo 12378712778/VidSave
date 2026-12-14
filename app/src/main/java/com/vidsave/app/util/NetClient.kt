@@ -719,7 +719,8 @@ object NetClient {
         url: String,
         referer: String? = null,
         cookie: String? = null,
-        accept: String = "*/*"
+        accept: String = "*/*",
+        includeOrigin: Boolean = true
     ): Request.Builder = Request.Builder()
         .url(url)
         .header("User-Agent", MOBILE_UA)
@@ -731,7 +732,9 @@ object NetClient {
                 val targetOrigin = FormatUtil.originOf(url)
                 val sameOrigin = refOrigin.equals(targetOrigin, ignoreCase = true)
                 header("Referer", referer)
-                header("Origin", refOrigin)
+                if (includeOrigin) {
+                    header("Origin", refOrigin)
+                }
                 header("Sec-Fetch-Site", if (sameOrigin) "same-origin" else "cross-site")
                 header("Sec-Fetch-Mode", "cors")
                 header("Sec-Fetch-Dest", "empty")

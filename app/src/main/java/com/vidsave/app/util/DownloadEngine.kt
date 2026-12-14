@@ -155,6 +155,8 @@ class DownloadEngine(
             }
         }
         val inPagePuller = AtomicBoolean(false)
+        val inPagePullerCacheMode = AtomicBoolean(false)
+        val lastHlsFailInfo = AtomicReference<HlsDownloader.FailInfo?>(null)
         var delivered = false
 
         try {
@@ -272,7 +274,9 @@ class DownloadEngine(
                             hlsOnly = true,
                             fallbackToPagePuller = true,
                             onHlsCacheDir = recordHlsCacheDir,
-                            inPagePuller = inPagePuller
+                            inPagePuller = inPagePuller,
+                            inPagePullerCacheMode = inPagePullerCacheMode,
+                            lastHlsFailInfo = lastHlsFailInfo
                         )
                     }
                     else -> {
@@ -317,7 +321,9 @@ class DownloadEngine(
                     onStage = { t -> stage(t) },
                     onLine = { p, eta, line -> handleLine(p, eta, line) },
                     onHlsCacheDir = recordHlsCacheDir,
-                    inPagePuller = inPagePuller
+                    inPagePuller = inPagePuller,
+                    inPagePullerCacheMode = inPagePullerCacheMode,
+                    lastHlsFailInfo = lastHlsFailInfo
                 )
                 if (sniffed == null) {
                     stage("嗅探兜底未拿到文件，放弃这一条")
@@ -370,7 +376,7 @@ class DownloadEngine(
                 }
                 host.log("已取消，未完成的残片已清理")
             } else {
-                if (inPagePuller.get()) {
+                if (inPagePuller.get() && !inPagePullerCacheMode.get()) {
                     pausedCleanupMeta.remove(task.id)
                     queue.updatePausedDetail(task.id, "已暂停（不支持断点，继续将重拉）", -1f)
                     host.log("已暂停（页内兜底暂不支持断点续传，点「继续」将重新拉取）")
@@ -827,7 +833,9 @@ class DownloadEngine(
         hlsOnly: Boolean = false,
         fallbackToPagePuller: Boolean = false,
         onHlsCacheDir: ((String) -> Unit)? = null,
-        inPagePuller: AtomicBoolean = AtomicBoolean(false)
+        inPagePuller: AtomicBoolean = AtomicBoolean(false),
+        inPagePullerCacheMode: AtomicBoolean = AtomicBoolean(false),
+        lastHlsFailInfo: AtomicReference<HlsDownloader.FailInfo?> = AtomicReference(null)
     ): File? {
         onStage("扒页面源码找流地址")
         host.log("页面里没有现成直链，先扒源码找流地址…")
@@ -872,9 +880,18 @@ class DownloadEngine(
             found
         }
         val cleanHit = enrichCleanTitle(hit, url)
-        val got = downloadSniffed(cleanHit, outDir, vaultId, before, procId, activeHlsBase, onLine, onHlsCacheDir = onHlsCacheDir)
+        val got = downloadSniffed(
+            cleanHit, outDir, vaultId, before, procId, activeHlsBase, onLine,
+            onHlsCacheDir = onHlsCacheDir,
+            onHlsFailInfo = { lastHlsFailInfo.set(it) }
+        )
         if (got != null || !fallbackToPagePuller) return got
-        return pullInPageFallback(url, cleanHit, outDir, vaultId, activeHlsBase, onStage, onLine, inPagePuller)
+        return pullInPageFallback(
+            url, cleanHit, outDir, vaultId, activeHlsBase, onStage, onLine,
+            inPagePuller = inPagePuller,
+            inPagePullerCacheMode = inPagePullerCacheMode,
+            lastHlsFailInfo = lastHlsFailInfo
+        )
     }
 
     /** 优先保留页面标题，否则提取番号/编号（如 fc2-ppv-4413473）作为干净文件名 */
@@ -884,44 +901,81 @@ class DownloadEngine(
         return found.copy(title = code)
     }
 
-    /** 外部 HlsDownloader 携带真实 Referer 仍拿不到首片时，衔接 PagePuller 页内拉流兜底 */
-    private suspend fun pullInPageFallback(
-        pageUrl: String,
-        found: WebViewExtractor.Found,
-        outDir: File,
-        vaultId: String?,
-        activeHlsBase: AtomicReference<String?>,
-        onStage: (String) -> Unit,
-        onLine: (Float, Long, String?) -> Unit,
-        inPagePuller: AtomicBoolean = AtomicBoolean(false)
-    ): File? {
-        val rawTitle = found.title?.takeIf { it.isNotBlank() }
-            ?: LinkParser.extractVideoCode(pageUrl)
-            ?: urlIdOf(pageUrl)
-        val base = if (vaultId != null) "$vaultId.${sanitizeName(rawTitle)}" else sanitizeName(rawTitle)
-        val effectiveBase = activeHlsBase.get()?.takeIf { it.isNotBlank() } ?: base
-        if (HlsDownloader.hasSavedProgress(outDir, effectiveBase, playlistUrl = found.url) ||
-            (effectiveBase != base && HlsDownloader.hasSavedProgress(outDir, base, playlistUrl = found.url))
-        ) {
-            host.log("已保留直连 HLS 断点分片，跳过页内拉流（避免从 0 重下），网络恢复后重试可续传")
-            return null
+    /** 从已存在的 `.hls_cache_*` 构造 PagePuller 共享续传上下文；无有效断点时返回 null */
+    private fun buildPagePullerResumeSpec(cacheDir: File?): PagePuller.ResumeCacheSpec? {
+        if (cacheDir == null || !cacheDir.isDirectory) return null
+        val meta = HlsDownloader.readManifestMeta(cacheDir) ?: return null
+        if (meta.count <= 0) return null
+        val existing = HlsDownloader.listCompletedSegIndices(cacheDir, meta.count)
+        if (existing.isEmpty()) return null
+        var existingBytes = 0L
+        for (idx in existing) {
+            val f = File(cacheDir, "%06d.seg".format(idx))
+            if (f.isFile) existingBytes += f.length().coerceAtLeast(0L)
         }
-        activeHlsBase.set(base)
-        onStage("页内浏览器拉流兜底")
-        host.log("外部直连未拿到分片，切换页内 PagePuller 拉流…")
-        val pullTargetPage = found.referer?.takeIf { NetClient.isPublicHttpUrl(it) } ?: pageUrl
+        return PagePuller.ResumeCacheSpec(
+            cacheDir = cacheDir,
+            variant = meta.variant,
+            count = meta.count,
+            firstSeg = meta.firstSeg,
+            lastSeg = meta.lastSeg,
+            byteRange = meta.byteRange,
+            existingIndices = existing,
+            existingBytes = existingBytes
+        )
+    }
+
+    /** 统一执行 PagePuller（普通单文件模式或共享 `.hls_cache_*` 续传模式）并完成封装与三道关校验 */
+    private suspend fun runPagePullerAndFinalize(
+        pageUrl: String,
+        playlistUrls: List<String>,
+        outDir: File,
+        base: String,
+        vaultId: String?,
+        resumeCache: PagePuller.ResumeCacheSpec?,
+        onLine: (Float, Long, String?) -> Unit,
+        inPagePuller: AtomicBoolean,
+        inPagePullerCacheMode: AtomicBoolean
+    ): File? {
+        val cacheResultRef = AtomicReference<PagePuller.CachePullResult?>(null)
         inPagePuller.set(true)
+        inPagePullerCacheMode.set(resumeCache != null)
         val pulled = webViewMutex.withLock {
             PagePuller.pull(
                 context = context,
-                pageUrl = pullTargetPage,
-                playlistUrls = listOf(found.url),
+                pageUrl = pageUrl,
+                playlistUrls = playlistUrls,
                 out = File(outDir, "$base.ts"),
                 onLog = { host.log(it) },
-                onProgress = { p, line -> onLine(p, -1L, line) }
+                onProgress = { p, line -> onLine(p, -1L, line) },
+                resumeCache = resumeCache,
+                qualityPref = Prefs.qualityPref(context),
+                onCacheFallbackReset = {
+                    inPagePullerCacheMode.set(false)
+                },
+                onCacheComplete = { res ->
+                    cacheResultRef.set(res)
+                }
             )
         }
         inPagePuller.set(false)
+        inPagePullerCacheMode.set(false)
+        val cacheRes = cacheResultRef.get()
+        if (cacheRes != null && !cacheRes.fallbackToSingleFile) {
+            val finalized = HlsDownloader.finalizeCachedSegments(
+                context = context,
+                outDir = outDir,
+                baseName = base,
+                cacheDir = cacheRes.cacheDir,
+                totalSegs = cacheRes.totalSegs,
+                isFmp4 = cacheRes.isFmp4,
+                hasInitMap = cacheRes.hasInitMap,
+                onLog = { host.log(it) },
+                onProgress = { p, line -> onLine(p, -1L, line) },
+                faststart = (vaultId == null)
+            )
+            return validateMedia(finalized)
+        }
         val remuxCtx = currentCoroutineContext()
         return validateMedia(
             runner.maybeRemuxTs(
@@ -931,6 +985,67 @@ class DownloadEngine(
                 log = { host.log(it) },
                 isCancelled = { !remuxCtx.isActive }
             )
+        )
+    }
+
+    /** 外部 HlsDownloader 携带真实 Referer 仍拿不到首片或遇 401/403 鉴权拦截时，衔接 PagePuller 页内拉流/共享缓存续传 */
+    private suspend fun pullInPageFallback(
+        pageUrl: String,
+        found: WebViewExtractor.Found,
+        outDir: File,
+        vaultId: String?,
+        activeHlsBase: AtomicReference<String?>,
+        onStage: (String) -> Unit,
+        onLine: (Float, Long, String?) -> Unit,
+        inPagePuller: AtomicBoolean = AtomicBoolean(false),
+        inPagePullerCacheMode: AtomicBoolean = AtomicBoolean(false),
+        lastHlsFailInfo: AtomicReference<HlsDownloader.FailInfo?> = AtomicReference(null)
+    ): File? {
+        val rawTitle = found.title?.takeIf { it.isNotBlank() }
+            ?: LinkParser.extractVideoCode(pageUrl)
+            ?: urlIdOf(pageUrl)
+        val base = if (vaultId != null) "$vaultId.${sanitizeName(rawTitle)}" else sanitizeName(rawTitle)
+        val effectiveBase = activeHlsBase.get()?.takeIf { it.isNotBlank() } ?: base
+        val hasSaved = HlsDownloader.hasSavedProgress(outDir, effectiveBase, playlistUrl = found.url) ||
+            (effectiveBase != base && HlsDownloader.hasSavedProgress(outDir, base, playlistUrl = found.url))
+        val failInfo = lastHlsFailInfo.get()
+        val resumeSpec = if (hasSaved) {
+            if (failInfo?.kind == HlsDownloader.FailKind.AUTH_FORBIDDEN) {
+                val fallbackDir = HlsDownloader.cacheDirFor(
+                    outDir,
+                    effectiveBase,
+                    HlsDownloader.normalizeCacheKey(found.url, effectiveBase)
+                )
+                buildPagePullerResumeSpec(failInfo.cacheDir ?: fallbackDir)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        if (hasSaved && resumeSpec == null) {
+            host.log("已保留直连 HLS 断点分片，跳过页内拉流（避免从 0 重下），网络恢复后重试可续传")
+            return null
+        }
+        activeHlsBase.set(base)
+        if (resumeSpec != null) {
+            onStage("页内共享缓存续传")
+            host.log("直连 HLS 遭 ${failInfo?.httpCode ?: 403} 拦截，保留已下 ${resumeSpec.existingIndices.size}/${resumeSpec.count} 片，切换页内 PagePuller 共享缓存续传…")
+        } else {
+            onStage("页内浏览器拉流兜底")
+            host.log("外部直连未拿到分片，切换页内 PagePuller 拉流…")
+        }
+        val pullTargetPage = found.referer?.takeIf { NetClient.isPublicHttpUrl(it) } ?: pageUrl
+        return runPagePullerAndFinalize(
+            pageUrl = pullTargetPage,
+            playlistUrls = listOf(found.url),
+            outDir = outDir,
+            base = base,
+            vaultId = vaultId,
+            resumeCache = resumeSpec,
+            onLine = onLine,
+            inPagePuller = inPagePuller,
+            inPagePullerCacheMode = inPagePullerCacheMode
         )
     }
 
@@ -949,7 +1064,8 @@ class DownloadEngine(
         activeHlsBase: AtomicReference<String?>,
         onLine: (Float, Long, String?) -> Unit,
         sourceKey: String? = null,
-        onHlsCacheDir: ((String) -> Unit)? = null
+        onHlsCacheDir: ((String) -> Unit)? = null,
+        onHlsFailInfo: ((HlsDownloader.FailInfo) -> Unit)? = null
     ): File? {
         val rawTitle = found.title?.takeIf { it.isNotBlank() }
             ?: urlIdOf(found.referer ?: found.url)
@@ -986,9 +1102,9 @@ class DownloadEngine(
 
         var redirectedToHls = false
         val got = if (playlist != null) {
-            downloadHlsWithFallback(found, playlist, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir)
+            downloadHlsWithFallback(found, playlist, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir, onHlsFailInfo)
         } else {
-            httpFetch(found, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir) {
+            httpFetch(found, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir, onHlsFailInfo) {
                 redirectedToHls = true
             }
         }
@@ -1011,6 +1127,7 @@ class DownloadEngine(
         vaultId: String? = null,
         sourceKey: String? = null,
         onHlsCacheDir: ((String) -> Unit)? = null,
+        onHlsFailInfo: ((HlsDownloader.FailInfo) -> Unit)? = null,
         onRedirectToHls: (() -> Unit)? = null
     ): File? = when (
         val res = DirectDownloader.download(
@@ -1026,7 +1143,7 @@ class DownloadEngine(
         is DirectDownloader.Result.Success -> res.file
         is DirectDownloader.Result.RedirectToHls -> {
             onRedirectToHls?.invoke()
-            downloadHlsWithFallback(found, found.url, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir)
+            downloadHlsWithFallback(found, found.url, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir, onHlsFailInfo)
         }
         is DirectDownloader.Result.Failed -> null
     }
@@ -1041,11 +1158,13 @@ class DownloadEngine(
         onLine: (Float, Long, String?) -> Unit,
         vaultId: String? = null,
         sourceKey: String? = null,
-        onHlsCacheDir: ((String) -> Unit)? = null
+        onHlsCacheDir: ((String) -> Unit)? = null,
+        onHlsFailInfo: ((HlsDownloader.FailInfo) -> Unit)? = null
     ): File? {
         val effectiveKey = sourceKey?.takeIf { it.isNotBlank() } ?: HlsDownloader.normalizeCacheKey(playlistUrl, base)
         val cacheDirName = HlsDownloader.cacheDirFor(outDir, base, effectiveKey).name
         onHlsCacheDir?.invoke(cacheDirName)
+        val failRef = AtomicReference<HlsDownloader.FailInfo?>(null)
         val hlsFile = try {
             HlsDownloader.download(
                 playlistUrl = playlistUrl,
@@ -1058,9 +1177,19 @@ class DownloadEngine(
                 qualityPref = Prefs.qualityPref(context),
                 sourceKey = sourceKey,
                 context = context,
-                faststart = (vaultId == null)
+                faststart = (vaultId == null),
+                onFailInfo = { info ->
+                    failRef.set(info)
+                    onHlsFailInfo?.invoke(info)
+                }
             )
         } catch (e: HlsDownloader.SecurityBlockedException) {
+            val secInfo = HlsDownloader.FailInfo(
+                kind = HlsDownloader.FailKind.SECURITY_BLOCKED,
+                cacheDir = HlsDownloader.cacheDirFor(outDir, base, effectiveKey)
+            )
+            failRef.set(secInfo)
+            onHlsFailInfo?.invoke(secInfo)
             Log.w(TAG, "HLS download blocked by security policy: ${e.message}")
             host.log("安全拦截：${e.message ?: "HLS 清单或分片指向非公网地址，已终止下载"}")
             return null
@@ -1068,7 +1197,12 @@ class DownloadEngine(
         return when {
             hlsFile != null -> hlsFile
             HlsDownloader.hasSavedProgress(outDir, base, sourceKey = sourceKey, playlistUrl = playlistUrl) -> {
-                host.log("已保留直连 HLS 断点分片，跳过备用通道（避免从 0 重下），网络恢复后重试可续传")
+                val fail = failRef.get()
+                if (fail?.kind == HlsDownloader.FailKind.AUTH_FORBIDDEN) {
+                    host.log("直连 HLS 触发 ${fail.httpCode} 限流/鉴权拦截，保留断点跳过 yt-dlp，交由页内共享缓存续传…")
+                } else {
+                    host.log("已保留直连 HLS 断点分片，跳过备用通道（避免从 0 重下），网络恢复后重试可续传")
+                }
                 null
             }
             else -> {

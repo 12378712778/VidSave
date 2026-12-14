@@ -32,8 +32,8 @@ APK = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "app-relea
 META = os.path.join(ROOT, "app", "build", "outputs", "apk", "release", "output-metadata.json")
 DEFAULT_MAPPING = os.path.join(ROOT, "app", "build", "outputs", "mapping", "release", "mapping.txt")
 
-DEFAULT_VERSION_NAME = "4.6.7"
-DEFAULT_VERSION_CODE = 99
+DEFAULT_VERSION_NAME = "4.6.8"
+DEFAULT_VERSION_CODE = 100
 ALLOWED_ABI = {"arm64-v8a"}
 REQUIRED_NATIVE_LIBS = [
     "lib/arm64-v8a/libc++_shared.so",
@@ -61,6 +61,7 @@ PROBES = [
     "切换 HTTP/1.1 独立连接",              # 4.6.6：HLS 播放列表弱网重试与 HTTP/1.1 兜底（HlsDownloader）
     "m3u8:native",                         # 4.6.7：YtDlpRunner HLS 强制原生拉流防 .jpeg 伪装分片被拒
     "探测被中断",                           # 4.6.7：FfmpegCheck 可中断 ReentrantLock 锁保护
+    "页内共享缓存续传",                     # 4.6.8：PagePuller 共享 .hls_cache_* 打破 403 断点死锁
 ]
 
 # 当提供 R8 mapping.txt 时，额外核验核心业务类已编译进混淆后的 DEX

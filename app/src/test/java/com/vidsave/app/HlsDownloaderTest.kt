@@ -36,10 +36,12 @@ class HlsDownloaderTest {
         server = MockWebServer()
         server.start()
         outDir = Files.createTempDirectory("hls_dl_test_").toFile()
+        HlsDownloader.rateLimitCooldownStepsMs = longArrayOf(20L, 40L, 60L)
     }
 
     @After
     fun tearDown() {
+        HlsDownloader.rateLimitCooldownStepsMs = longArrayOf(3_000L, 8_000L, 15_000L)
         runCatching { server.shutdown() }
         outDir.deleteRecursively()
     }
@@ -1135,5 +1137,217 @@ class HlsDownloaderTest {
         assertNull("EXT-X-MAP 返回 404 应失败回退", res404)
         assertEquals("非 408/429 的 404 必须快速失败不重试", 1, map404Hits.get())
         assertTrue("日志应包含 HTTP 404：${logs404.joinToString()}", logs404.any { it.contains("HTTP 404") })
+    }
+
+    // ---------------------------------------------------------------- 4.6.8: 403 限流自愈、结构化失败与共享缓存元数据
+
+    @Test
+    fun download_recoversFrom403WithRangeTmpAndHeaderDegradation() = runBlocking {
+        fun makeTs(tag: Byte): ByteArray = ByteArray(188 * 2) { idx ->
+            if (idx % 188 == 0) 0x47 else tag
+        }
+        val seg0 = makeTs(0x10)
+        val seg1 = makeTs(0x20)
+        val seg2 = makeTs(0x30)
+        val seg3 = makeTs(0x40)
+        val seg4 = makeTs(0x50)
+
+        data class ReqHeaders(val range: String?, val referer: String?, val origin: String?)
+        val s3Requests = java.util.Collections.synchronizedList(ArrayList<ReqHeaders>())
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/hls/recover403/index.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXTINF:4.0,
+                        s0.ts
+                        #EXTINF:4.0,
+                        s1.ts
+                        #EXTINF:4.0,
+                        s2.ts
+                        #EXTINF:4.0,
+                        s3.ts
+                        #EXTINF:4.0,
+                        s4.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/hls/recover403/s0.ts" -> MockResponse().setBody(Buffer().write(seg0))
+                    "/hls/recover403/s1.ts" -> MockResponse().setBody(Buffer().write(seg1))
+                    "/hls/recover403/s2.ts" -> MockResponse().setBody(Buffer().write(seg2))
+                    "/hls/recover403/s3.ts" -> {
+                        val range = request.getHeader("Range")
+                        val ref = request.getHeader("Referer")
+                        val origin = request.getHeader("Origin")
+                        s3Requests += ReqHeaders(range = range, referer = ref, origin = origin)
+                        // 首次带 Range 或保留 Origin 头均返回 403，直至删 .seg.tmp + 降级去掉 Origin 头后恢复 200
+                        if (range != null || origin != null) {
+                            MockResponse().setResponseCode(403)
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(Buffer().write(seg3))
+                        }
+                    }
+                    "/hls/recover403/s4.ts" -> MockResponse().setBody(Buffer().write(seg4))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val playlistUrl = server.url("/hls/recover403/index.m3u8").toString()
+        val firstSegUrl = server.url("/hls/recover403/s0.ts").toString()
+        val lastSegUrl = server.url("/hls/recover403/s4.ts").toString()
+        val baseName = "recover_403_video"
+        val sourceKey = "stage1_recover_403_key"
+
+        // 预先写入兼容 manifest.meta 与 s3 的半截 .seg.tmp，触发首次 Range 续传遇 403
+        val cacheDir = HlsDownloader.cacheDirFor(outDir, baseName, sourceKey).apply { mkdirs() }
+        File(cacheDir, "manifest.meta").writeText(
+            "count=5\nfirst=$firstSegUrl\nlast=$lastSegUrl",
+            Charsets.UTF_8
+        )
+        File(cacheDir, "000003.seg.tmp").writeBytes(seg3.copyOfRange(0, 188))
+
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        var reportedFail: HlsDownloader.FailInfo? = null
+        val outFile = HlsDownloader.download(
+            playlistUrl = playlistUrl,
+            referer = "https://cdn.example.com/watch/video-123?from=test",
+            cookie = null,
+            outDir = outDir,
+            baseName = baseName,
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> },
+            sourceKey = sourceKey,
+            onFailInfo = { reportedFail = it }
+        )
+
+        assertNotNull("403 限流降级探测后应恢复并完成下载：${logs.joinToString()}", outFile)
+        assertTrue("输出文件应存在", outFile!!.isFile)
+        assertArrayEquals(seg0 + seg1 + seg2 + seg3 + seg4, outFile.readBytes())
+        assertNull("成功下载不应上报失败信息", reportedFail)
+        assertTrue("s3 应经历多轮 403 探测（实际=${s3Requests.size}）", s3Requests.size >= 5)
+        assertNotNull("s3 首次请求应携带 Range 续传头", s3Requests.first().range)
+        assertTrue(
+            "删掉 .seg.tmp 后所有重试请求均不应再携带 Range 头",
+            s3Requests.drop(1).all { it.range == null }
+        )
+        assertTrue(
+            "探测阶梯应包含裁切为 origin/ 的 Referer",
+            s3Requests.any { it.referer == "https://cdn.example.com/" && it.origin != null }
+        )
+        assertEquals("https://cdn.example.com/", s3Requests.last().referer)
+        assertNull("最终成功探测应去掉 Origin 头", s3Requests.last().origin)
+    }
+
+    @Test
+    fun download_abortsOnPersistent403ReportsAuthForbiddenAndPreservesCache() = runBlocking {
+        val seg0 = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x11 }
+        val seg1 = ByteArray(188 * 2) { 0x47 }.apply { this[1] = 0x22 }
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/hls/persist403/index.m3u8" -> MockResponse().setBody(
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXTINF:4.0,
+                        s0.ts
+                        #EXTINF:4.0,
+                        s1.ts
+                        #EXTINF:4.0,
+                        s2.ts
+                        #EXT-X-ENDLIST
+                        """.trimIndent()
+                    )
+                    "/hls/persist403/s0.ts" -> MockResponse().setBody(Buffer().write(seg0))
+                    "/hls/persist403/s1.ts" -> MockResponse().setBody(Buffer().write(seg1))
+                    "/hls/persist403/s2.ts" -> MockResponse().setResponseCode(403)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        var failInfo: HlsDownloader.FailInfo? = null
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val result = HlsDownloader.download(
+            playlistUrl = server.url("/hls/persist403/index.m3u8").toString(),
+            referer = "https://cdn.example.com/v/999",
+            cookie = null,
+            outDir = outDir,
+            baseName = "persist_403_video",
+            onLog = { logs += it },
+            onProgress = { _, _, _ -> },
+            sourceKey = "stage1_persist_403_key",
+            onFailInfo = { failInfo = it }
+        )
+
+        assertNull("持续 403 耗尽重试后应熔断返回 null", result)
+        assertNotNull("熔断后必须回调 onFailInfo", failInfo)
+        assertEquals(HlsDownloader.FailKind.AUTH_FORBIDDEN, failInfo!!.kind)
+        assertEquals(403, failInfo!!.httpCode)
+        val preservedDir = failInfo!!.cacheDir
+        assertNotNull("有已完成分片时 cacheDir 不应为空", preservedDir)
+        assertTrue("断点目录应被保留在磁盘上", preservedDir!!.isDirectory)
+        assertTrue("断点目录名应以 .hls_cache_ 开头", preservedDir.name.startsWith(".hls_cache_"))
+        assertEquals(
+            "已完成分片 0 和 1 必须保留在缓存目录中",
+            setOf(0, 1),
+            HlsDownloader.listCompletedSegIndices(preservedDir, 3)
+        )
+    }
+
+    @Test
+    fun readManifestMeta_andListCompletedSegIndices_parseAndFilterCorrectly() {
+        val cacheDir = File(outDir, ".hls_cache_meta_test").apply { mkdirs() }
+        File(cacheDir, "manifest.meta").writeText(
+            """
+            count=5
+            first=https://cdn.example.com/hls/s0.ts@-1:-1
+            last=https://cdn.example.com/hls/s4.ts@-1:-1
+            variant=https://cdn.example.com/hls/hd/index.m3u8
+            byterange=deadbeef12345678
+            haskey=true
+            mapurl=https://cdn.example.com/hls/init.mp4
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val meta = HlsDownloader.readManifestMeta(cacheDir)
+        assertNotNull("应正确解析完整 manifest.meta", meta)
+        assertEquals("https://cdn.example.com/hls/hd/index.m3u8", meta!!.variant)
+        assertEquals(5, meta.count)
+        assertEquals("https://cdn.example.com/hls/s0.ts@-1:-1", meta.firstSeg)
+        assertEquals("https://cdn.example.com/hls/s4.ts@-1:-1", meta.lastSeg)
+        assertTrue(meta.hasKey)
+        assertEquals("https://cdn.example.com/hls/init.mp4", meta.mapUrl)
+        assertEquals("deadbeef12345678", meta.byteRange)
+
+        // 写入混合分片：有效 .seg、0 字节 .seg、非空 .seg.tmp、越界索引 .seg
+        File(cacheDir, "000000.seg").writeBytes(ByteArray(188) { 0x47 })
+        File(cacheDir, "000001.seg").writeBytes(ByteArray(0))
+        File(cacheDir, "000002.seg.tmp").writeBytes(ByteArray(188) { 0x47 })
+        File(cacheDir, "000003.seg").writeBytes(ByteArray(376) { 0x47 })
+        File(cacheDir, "000005.seg").writeBytes(ByteArray(188) { 0x47 })
+
+        val completed = HlsDownloader.listCompletedSegIndices(cacheDir, 5)
+        assertEquals("仅统计 [0, 5) 内非空 .seg 文件", setOf(0, 3), completed)
+
+        // 验证旧版 3 行 manifest.meta 向后兼容
+        val legacyDir = File(outDir, ".hls_cache_legacy_meta").apply { mkdirs() }
+        File(legacyDir, "manifest.meta").writeText(
+            "count=3\nfirst=https://cdn.example.com/s0.ts\nlast=https://cdn.example.com/s2.ts",
+            Charsets.UTF_8
+        )
+        val legacyMeta = HlsDownloader.readManifestMeta(legacyDir)
+        assertNotNull("应兼容旧版 3 行 manifest.meta", legacyMeta)
+        assertEquals(3, legacyMeta!!.count)
+        assertEquals("", legacyMeta.variant)
+        assertFalse(legacyMeta.hasKey)
+        assertEquals("", legacyMeta.mapUrl)
+        assertEquals("none", legacyMeta.byteRange)
     }
 }

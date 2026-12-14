@@ -708,4 +708,220 @@ class PagePullerBridgeTest {
         bridge.seg(1, b64(payload(92, 1024)), 1, 200, "")
         assertFalse("迟到的 seg 回调不得复活已清理的临时文件", out.exists())
     }
+
+    // ---------------------------------------------------------------- 共享 .hls_cache_* 断点续传
+
+    private fun tmpDir(): File =
+        File.createTempFile("vs_cache_", "").apply {
+            delete()
+            mkdirs()
+        }
+
+    @Test
+    fun bridge_cacheModeWritesMissingSegsOutOfOrderAtomicallyWithAes128AndTracksSessionSpeed() {
+        val out = tmpFile()
+        val cacheDir = tmpDir()
+        try {
+            val seg0 = payload(100, 1024)
+            val seg1 = payload(101, 1024)
+            val metaFile = File(cacheDir, "manifest.meta").apply { writeText("count=5\nbyterange=none") }
+            File(cacheDir, "000000.seg").writeBytes(seg0)
+            File(cacheDir, "000001.seg").writeBytes(seg1)
+
+            // 模拟已复用 476 MB，验证网速计算仅计本次 sessionBytes，不把复用字节算成几百 MB/s
+            val existingBytes = 476L * 1024 * 1024
+            val progressLines = mutableListOf<String>()
+            val bridge = PagePuller.Bridge(
+                out = out,
+                onLog = {},
+                onProgress = { _, line -> progressLines += line },
+                cacheDir = cacheDir,
+                existingIndices = setOf(0, 1),
+                existingBytes = existingBytes
+            )
+
+            val plain2 = payload(102, 4096)
+            val plain3 = payload(103, 3072)
+            val plain4 = payload(104, 2048)
+
+            val info = JSONObject().apply {
+                put("count", 5)
+                put(
+                    "key",
+                    JSONObject().apply {
+                        put("method", "AES-128")
+                        put("b64", b64(keyBytes))
+                        put("iv", JSONObject.NULL)
+                    }
+                )
+                put("diag", diag(5, 20.0))
+            }
+            bridge.start(info.toString(), "")
+
+            // 乱序按 origIdx（2, 4, 3）写入缺失分片，AES-128 按 seq 推 IV 解密
+            bridge.seg(2, b64(encrypt(plain2, seqIv(2))), 2, 200, "")
+            bridge.seg(4, b64(encrypt(plain4, seqIv(4))), 4, 200, "")
+            bridge.seg(3, b64(encrypt(plain3, seqIv(3))), 3, 200, "")
+            bridge.done(5, "")
+
+            assertNull("共享缓存乱序写入不应报错：${bridge.error}", bridge.error)
+            assertTrue(bridge.finished)
+            assertTrue(bridge.isCacheMode)
+            assertFalse("共享缓存模式不应写单文件 out", out.exists())
+
+            assertTrue("000000.seg 应完好保留", seg0.contentEquals(File(cacheDir, "000000.seg").readBytes()))
+            assertTrue("000001.seg 应完好保留", seg1.contentEquals(File(cacheDir, "000001.seg").readBytes()))
+            assertTrue("manifest.meta 应完好保留", metaFile.isFile)
+            assertTrue("000002.seg 解密字节必须 100% 一致", plain2.contentEquals(File(cacheDir, "000002.seg").readBytes()))
+            assertTrue("000003.seg 解密字节必须 100% 一致", plain3.contentEquals(File(cacheDir, "000003.seg").readBytes()))
+            assertTrue("000004.seg 解密字节必须 100% 一致", plain4.contentEquals(File(cacheDir, "000004.seg").readBytes()))
+
+            val leftoverTmp = cacheDir.listFiles()?.filter { it.name.endsWith(".seg.tmp") || it.name == "init.mp4.tmp" }.orEmpty()
+            assertTrue("原子落盘后不得残留 .tmp 文件：$leftoverTmp", leftoverTmp.isEmpty())
+
+            val expectedSessionBytes = (plain2.size + plain3.size + plain4.size).toLong()
+            assertEquals("doneCount 应包含已复用 2 片 + 新写入 3 片", 5, bridge.doneCount)
+            assertEquals("segs 仅计本次新落盘 3 片", 3, bridge.segs)
+            assertEquals("sessionBytes 仅计本次新写入字节", expectedSessionBytes, bridge.sessionBytes)
+            assertEquals("written 应为已复用 + 本次新写入", existingBytes + expectedSessionBytes, bridge.written)
+
+            assertTrue("应发出进度行", progressLines.isNotEmpty())
+            val lastLine = progressLines.last()
+            assertTrue("进度行应包含复用后的总片数 5/5，实际=$lastLine", lastLine.contains("5/5"))
+            val speedPart = lastLine.substringAfterLast("·").trim()
+            assertFalse("网速仅计 sessionBytes（~9KB），绝不能因 476MB 复用字节算出 MB/s：$lastLine", speedPart.contains("MB/s"))
+        } finally {
+            out.delete()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bridge_cacheModeCancelAndDropOnlyDeletesTmpFilesAndPreservesCache() {
+        val out = tmpFile()
+        val cacheDir = tmpDir()
+        try {
+            val seg0 = File(cacheDir, "000000.seg").apply { writeBytes(payload(110, 512)) }
+            val seg1 = File(cacheDir, "000001.seg").apply { writeBytes(payload(111, 512)) }
+            val initFile = File(cacheDir, "init.mp4").apply { writeBytes(ByteArray(128) { 0x22 }) }
+            val metaFile = File(cacheDir, "manifest.meta").apply { writeText("count=4\nbyterange=none") }
+            val segTmp = File(cacheDir, "000002.seg.tmp").apply { writeBytes(ByteArray(64)) }
+            val initTmp = File(cacheDir, "init.mp4.tmp").apply { writeBytes(ByteArray(32)) }
+
+            val bridge = PagePuller.Bridge(
+                out = out,
+                onLog = {},
+                onProgress = { _, _ -> },
+                cacheDir = cacheDir,
+                existingIndices = setOf(0, 1),
+                existingBytes = 1024L
+            )
+            bridge.start(JSONObject().apply { put("count", 4); put("diag", diag(4, 16.0)) }.toString(), "")
+
+            bridge.cancelAndDrop(cancelled = true)
+
+            assertTrue("cancelAndDrop 必须标记 finished", bridge.finished)
+            assertFalse("*.seg.tmp 必须删除", segTmp.exists())
+            assertFalse("init.mp4.tmp 必须删除", initTmp.exists())
+            assertTrue("cacheDir 目录绝不能删除", cacheDir.isDirectory)
+            assertTrue("已完成 000000.seg 绝不能删除", seg0.isFile && seg0.length() == 512L)
+            assertTrue("已完成 000001.seg 绝不能删除", seg1.isFile && seg1.length() == 512L)
+            assertTrue("已完成 init.mp4 绝不能删除", initFile.isFile && initFile.length() == 128L)
+            assertTrue("manifest.meta 绝不能删除", metaFile.isFile)
+
+            // 迟到的 seg 回调不得再写入新分片
+            bridge.seg(2, b64(payload(112, 256)), 2, 200, "")
+            assertFalse("迟到的 seg 回调不得写入 000002.seg", File(cacheDir, "000002.seg").exists())
+        } finally {
+            out.delete()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bridge_cacheResetClearsOldSegsAndFallsBackToSingleFile() {
+        val out = tmpFile()
+        val cacheDir = tmpDir()
+        try {
+            val oldSeg = File(cacheDir, "000000.seg").apply { writeBytes(payload(120, 512)) }
+            val metaFile = File(cacheDir, "manifest.meta").apply { writeText("count=5") }
+            var resetCalled = false
+
+            val bridge = PagePuller.Bridge(
+                out = out,
+                onLog = {},
+                onProgress = { _, _ -> },
+                cacheDir = cacheDir,
+                existingIndices = setOf(0),
+                existingBytes = 512L,
+                onCacheReset = { resetCalled = true }
+            )
+
+            bridge.cacheReset("分片总数不一致", "")
+
+            assertTrue("应触发 onCacheReset 回调", resetCalled)
+            assertTrue("cacheResetTriggered 应为 true", bridge.cacheResetTriggered)
+            assertFalse("回退后应切出缓存模式", bridge.isCacheMode)
+            assertFalse("旧分片应被清理", oldSeg.exists())
+            assertFalse("旧 manifest.meta 应被清理", metaFile.exists())
+
+            val plain = payload(121, 1024)
+            bridge.start(JSONObject().apply { put("count", 1); put("diag", diag(1, 4.0)) }.toString(), "")
+            bridge.seg(0, b64(plain), 0, 200, "")
+            bridge.done(1, "")
+
+            assertNull("回退单文件拉取不应报错：${bridge.error}", bridge.error)
+            assertTrue("回退后应完整写入单文件 out", plain.contentEquals(out.readBytes()))
+        } finally {
+            out.delete()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pullJs_withResumeCacheAndQualityPrefIsStrictEs5() {
+        val cacheDir = tmpDir()
+        try {
+            val spec = PagePuller.ResumeCacheSpec(
+                cacheDir = cacheDir,
+                variant = "https://cdn.example.com/hls/720p/index.m3u8",
+                count = 6,
+                firstSeg = "https://cdn.example.com/hls/720p/seg0.ts",
+                lastSeg = "https://cdn.example.com/hls/720p/seg5.ts",
+                byteRange = "none",
+                existingIndices = setOf(0, 1, 2),
+                existingBytes = 3072L
+            )
+            val pullMethod = PagePuller::class.java.getDeclaredMethod(
+                "pullJs",
+                List::class.java,
+                String::class.java,
+                PagePuller.ResumeCacheSpec::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+            val js = pullMethod.invoke(
+                PagePuller,
+                listOf("https://cdn.example.com/hls/master.m3u8"),
+                "nonce123",
+                spec,
+                "720"
+            ) as String
+
+            assertTrue("应包含 origIdx 原始下标绑定", js.contains("origIdx"))
+            assertTrue("应包含 cacheReset 回退通道", js.contains("cacheReset"))
+            assertTrue("应包含 existing 跳过逻辑", js.contains("existingSet") && js.contains("RESUME.existing"))
+            assertTrue("应包含 qualityPref 与 RESOLUTION 解析选流逻辑", js.contains("QUALITY_PREF") && js.contains("RESOLUTION="))
+            assertTrue("应包含 variant 归一化函数", js.contains("normalizeVariantUrl"))
+            assertTrue("应注入 resumeCache 数据", js.contains("\"count\":6") && js.contains("[0,1,2]"))
+            assertTrue("应注入 qualityPref=\"720\"", js.contains("var QUALITY_PREF = \"720\";"))
+
+            // 严守 ES5 语法检查：禁止 const / let / => / 模板字符串反引号
+            assertFalse("pullJs 严禁出现 ES6 const 声明", Regex("""\bconst\s+""").containsMatchIn(js))
+            assertFalse("pullJs 严禁出现 ES6 let 声明", Regex("""\blet\s+""").containsMatchIn(js))
+            assertFalse("pullJs 严禁出现 ES6 箭头函数 =>", js.contains("=>"))
+            assertFalse("pullJs 严禁出现 ES6 模板字符串反引号", js.contains("`"))
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
 }

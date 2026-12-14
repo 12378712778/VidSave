@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -219,6 +220,27 @@ object PagePuller {
         return minOf(MAX_BYTES, (usable - DISK_RESERVE_BYTES).coerceAtLeast(MIN_DYNAMIC_MAX_BYTES))
     }
 
+    /** 共享 `.hls_cache_*` 断点续传元数据（供 DownloadEngine 传入 PagePuller 复用已完成分片） */
+    data class ResumeCacheSpec(
+        val cacheDir: File,
+        val variant: String,
+        val count: Int,
+        val firstSeg: String,
+        val lastSeg: String,
+        val byteRange: String = "none",
+        val existingIndices: Set<Int> = emptySet(),
+        val existingBytes: Long = 0L
+    )
+
+    /** 共享缓存模式拉流完成结果（通知调用方调用 HlsDownloader.finalizeCachedSegments 或处理单文件回退） */
+    data class CachePullResult(
+        val cacheDir: File,
+        val totalSegs: Int,
+        val isFmp4: Boolean,
+        val hasInitMap: Boolean,
+        val fallbackToSingleFile: Boolean = false
+    )
+
     /**
      * 页面 JS 通过它把分片交给本机。方法跑在 WebView 的 JS 线程或专用消息写盘线程上，
      * 不是主线程，所以直接写文件没问题。
@@ -229,7 +251,11 @@ object PagePuller {
         private val onProgress: (Float, String) -> Unit,
         private val onStateChanged: (() -> Unit)? = null,
         private val expectedNonce: String? = null,
-        private val maxBytes: Long = DEFAULT_MAX_BYTES
+        private val maxBytes: Long = DEFAULT_MAX_BYTES,
+        private val cacheDir: File? = null,
+        existingIndices: Set<Int> = emptySet(),
+        existingBytes: Long = 0L,
+        private val onCacheReset: (() -> Unit)? = null
     ) {
         @Volatile
         var finished = false
@@ -244,15 +270,42 @@ object PagePuller {
         var count = 0
             private set
 
+        /** 总有效字节数（缓存模式下含已复用字节 + 本次新写入字节） */
         @Volatile
-        var written = 0L
+        var written = if (cacheDir != null) existingBytes.coerceAtLeast(0L) else 0L
+            private set
+
+        /** 本次会话新写入的字节数（用于实时网速计算，避免已复用分片拉高瞬时网速） */
+        @Volatile
+        var sessionBytes = 0L
+            private set
+
+        /** 已完成分片总数（缓存模式下含已复用片数 + 本次新完成片数） */
+        @Volatile
+        var doneCount = if (cacheDir != null) existingIndices.size else 0
+            private set
+
+        @Volatile
+        var isCacheMode = cacheDir != null
+            private set
+
+        @Volatile
+        var cacheResetTriggered = false
+            private set
+
+        @Volatile
+        var hasInitMap = false
+            private set
+
+        @Volatile
+        var isFmp4 = false
             private set
 
         @Volatile
         var lastAt = SystemClock.elapsedRealtime()
             private set
 
-        /** 真正落盘的分片数（初始化段不算） */
+        /** 本次会话真正落盘的分片数（初始化段不算） */
         @Volatile
         var segs = 0
             private set
@@ -266,6 +319,8 @@ object PagePuller {
             private set
 
         private val ioLock = Any()
+        private val completedIndices = HashSet<Int>(if (cacheDir != null) existingIndices else emptySet())
+        private var reusedBytes = if (cacheDir != null) existingBytes.coerceAtLeast(0L) else 0L
         private var started = false
         private var hasInitSegment = false
         private var isSlidingWindow = false
@@ -308,37 +363,131 @@ object PagePuller {
                     // 只认真正的字符串。
                     val initRaw = o.opt("init")
                     val initB64 = if (initRaw is String) initRaw else ""
+                    val initFlag = o.optBoolean("hasInitMap", false)
                     val diag = o.optJSONObject("diag")
                     isSlidingWindow = diag != null && !diag.optBoolean("endlist", true)
                     val totalSeconds = diag?.optDouble("duration", 0.0) ?: 0.0
 
-                    out.parentFile?.mkdirs()
-                    if (out.exists()) out.delete()
-                    fos = FileOutputStream(out, true)
-                    started = true
-                    val nowMono = SystemClock.elapsedRealtime()
-                    startedAtMs = nowMono
-                    lastAt = nowMono
+                    if (isCacheMode) {
+                        val dir = cacheDir ?: throw IllegalStateException("缓存目录未初始化")
+                        dir.mkdirs()
+                        started = true
+                        val nowMono = SystemClock.elapsedRealtime()
+                        startedAtMs = nowMono
+                        lastAt = nowMono
 
-                    onLog(
-                        "播放列表共 $count 个分片" +
-                            if (keyMethod == "NONE") "，未加密" else "，加密方式 $keyMethod"
-                    )
-                    logPlaylist(diag)
-                    if (count < SMALL_SEGMENTS || totalSeconds < SHORT_SECONDS) {
                         onLog(
-                            "这个播放列表只有 $count 个分片 / ${fmtSec(totalSeconds)} 秒，" +
-                                "可能是预览或滑动窗口，不一定是完整视频"
+                            "播放列表共 $count 个分片" +
+                                (if (keyMethod == "NONE") "，未加密" else "，加密方式 $keyMethod") +
+                                "（共享缓存模式，已复用 ${completedIndices.size} 片）"
                         )
-                    }
+                        logPlaylist(diag)
+                        if (count < SMALL_SEGMENTS || totalSeconds < SHORT_SECONDS) {
+                            onLog(
+                                "这个播放列表只有 $count 个分片 / ${fmtSec(totalSeconds)} 秒，" +
+                                    "可能是预览或滑动窗口，不一定是完整视频"
+                            )
+                        }
 
-                    if (initB64.isNotBlank()) {
-                        hasInitSegment = true
-                        write(Base64.decode(initB64, Base64.DEFAULT))
+                        if (initB64.isNotBlank()) {
+                            val initBytes = Base64.decode(initB64, Base64.DEFAULT)
+                            writeAtomicallyLocked(
+                                File(dir, "init.mp4.tmp"),
+                                File(dir, "init.mp4"),
+                                initBytes
+                            )
+                            hasInitSegment = true
+                            hasInitMap = true
+                            isFmp4 = true
+                        } else if (initFlag || File(dir, "init.mp4").let { it.isFile && it.length() > 0L }) {
+                            hasInitSegment = true
+                            hasInitMap = true
+                            isFmp4 = true
+                        }
+                    } else {
+                        out.parentFile?.mkdirs()
+                        if (out.exists()) out.delete()
+                        fos = FileOutputStream(out, true)
+                        started = true
+                        val nowMono = SystemClock.elapsedRealtime()
+                        startedAtMs = nowMono
+                        lastAt = nowMono
+
+                        onLog(
+                            "播放列表共 $count 个分片" +
+                                if (keyMethod == "NONE") "，未加密" else "，加密方式 $keyMethod"
+                        )
+                        logPlaylist(diag)
+                        if (count < SMALL_SEGMENTS || totalSeconds < SHORT_SECONDS) {
+                            onLog(
+                                "这个播放列表只有 $count 个分片 / ${fmtSec(totalSeconds)} 秒，" +
+                                    "可能是预览或滑动窗口，不一定是完整视频"
+                            )
+                        }
+
+                        if (initB64.isNotBlank()) {
+                            hasInitSegment = true
+                            hasInitMap = true
+                            isFmp4 = true
+                            write(Base64.decode(initB64, Base64.DEFAULT))
+                        }
                     }
                 } catch (t: Throwable) {
                     failInternal("初始化失败：${t.javaClass.simpleName}: ${t.message ?: ""}")
                 }
+            }
+        }
+
+        /** JS 发现播放列表与 resumeCache 强校验不匹配时回调：清理旧缓存分片并回退单 .ts 从头拉取 */
+        @JavascriptInterface
+        fun cacheReset(reason: String, nonce: String) {
+            if (!isNonceValid(nonce)) return
+            cacheResetInternal(reason)
+        }
+
+        private fun cacheResetInternal(reason: String) {
+            var shouldCallback = false
+            synchronized(ioLock) {
+                if (finished || !isCacheMode) return
+                cacheResetTriggered = true
+                isCacheMode = false
+                closeQuietly()
+                val dir = cacheDir
+                if (dir != null && dir.isDirectory) {
+                    dir.listFiles()?.forEach { f ->
+                        if (f.isFile && (
+                                f.name.endsWith(".seg") ||
+                                    f.name.endsWith(".seg.tmp") ||
+                                    f.name == "init.mp4" ||
+                                    f.name == "init.mp4.tmp" ||
+                                    f.name == "manifest.meta"
+                                )
+                        ) {
+                            runCatching { f.delete() }
+                        }
+                    }
+                }
+                completedIndices.clear()
+                reusedBytes = 0L
+                sessionBytes = 0L
+                written = 0L
+                doneCount = 0
+                segs = 0
+                minSegBytes = Int.MAX_VALUE
+                maxSegBytes = 0
+                nextSeq = null
+                started = false
+                hasInitSegment = false
+                hasInitMap = false
+                isFmp4 = false
+                lastProgressAt = 0L
+                lastAt = SystemClock.elapsedRealtime()
+                val why = reason.ifBlank { "播放列表结构变化" }
+                onLog("断点缓存强校验未通过（$why），已清空旧缓存并回退单文件从头拉取")
+                shouldCallback = true
+            }
+            if (shouldCallback) {
+                runCatching { onCacheReset?.invoke() }
             }
         }
 
@@ -415,6 +564,58 @@ object PagePuller {
             synchronized(ioLock) {
                 if (finished) return
                 try {
+                    val seqLong = seq.toLong()
+                    if (isCacheMode) {
+                        val totalCount = count
+                        if (index < 0 || (totalCount > 0 && index >= totalCount)) {
+                            failInternal("分片下标越界：index=$index total=$totalCount")
+                            return
+                        }
+                        val raw = Base64.decode(b64, Base64.DEFAULT)
+                        val k = key
+                        val decoded = if (k == null || keyMethod == "NONE") {
+                            raw
+                        } else {
+                            val ivBytes = keyIv ?: seqToIv(seqLong)
+                            val encrypted = HlsDownloader.stripOuterImageHeaderIfEncrypted(raw, k, ivBytes)
+                            decrypt(encrypted, seqLong)
+                        }
+                        val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
+                        if (!isFmp4 && looksLikeFmp4(plain)) {
+                            isFmp4 = true
+                        }
+                        val dir = cacheDir ?: throw IllegalStateException("缓存目录未初始化")
+                        if (!dir.exists()) dir.mkdirs()
+                        val segName = String.format(Locale.US, "%06d.seg", index)
+                        writeAtomicallyLocked(
+                            File(dir, "$segName.tmp"),
+                            File(dir, segName),
+                            plain
+                        )
+                        lastAt = SystemClock.elapsedRealtime()
+
+                        segs++
+                        completedIndices.add(index)
+                        doneCount = completedIndices.size
+                        if (raw.size < minSegBytes) minSegBytes = raw.size
+                        if (raw.size > maxSegBytes) maxSegBytes = raw.size
+                        if (segs <= 3) onLog("分片 #$index 状态码 $status｜${raw.size} 字节")
+
+                        val now = SystemClock.elapsedRealtime()
+                        val total = if (count > 0) maxOf(count, doneCount) else doneCount
+                        val isFinalVod = !isSlidingWindow && total > 0 && doneCount >= total
+                        if (lastProgressAt == 0L || now - lastProgressAt > PROGRESS_EVERY_MS || isFinalVod) {
+                            lastProgressAt = now
+                            val pct = if (total > 0) (doneCount * 100f / total).coerceIn(0f, 100f) else -1f
+                            val elapsedMs = if (startedAtMs > 0L) (now - startedAtMs).coerceAtLeast(1000L) else 1000L
+                            val speedBytesPerSec = (sessionBytes * 1000L / elapsedMs).coerceAtLeast(0L)
+                            val countLabel = if (total > 0) "$doneCount/$total" else "$doneCount"
+                            val detail = "[download] 分片 $countLabel · ${FormatUtil.humanSize(written)} · ${FormatUtil.humanSize(speedBytesPerSec)}/s"
+                            onProgress(pct, detail)
+                        }
+                        return
+                    }
+
                     val expect = nextSeq
                     if (expect != null && seq != expect) {
                         if (isSlidingWindow && seq > expect) {
@@ -429,16 +630,20 @@ object PagePuller {
                     val decoded = if (k == null || keyMethod == "NONE") {
                         raw
                     } else {
-                        val ivBytes = keyIv ?: seqToIv(seq)
+                        val ivBytes = keyIv ?: seqToIv(seqLong)
                         val encrypted = HlsDownloader.stripOuterImageHeaderIfEncrypted(raw, k, ivBytes)
-                        decrypt(encrypted, seq)
+                        decrypt(encrypted, seqLong)
                     }
                     val plain = if (hasInitSegment) decoded else HlsDownloader.stripFakeHeaderIfTs(decoded)
+                    if (!isFmp4 && looksLikeFmp4(plain)) {
+                        isFmp4 = true
+                    }
                     write(plain)
                     nextSeq = seq + 1
                     lastAt = SystemClock.elapsedRealtime()
 
                     segs++
+                    doneCount = segs
                     if (raw.size < minSegBytes) minSegBytes = raw.size
                     if (raw.size > maxSegBytes) maxSegBytes = raw.size
                     // 只打头 3 个：既够定性，又不至于把日志刷爆
@@ -451,7 +656,7 @@ object PagePuller {
                         val total = if (count > 0) maxOf(count, index + 1) else 0
                         val pct = if (total > 0) ((index + 1) * 100f / total).coerceIn(0f, 100f) else -1f
                         val elapsedMs = if (startedAtMs > 0L) (now - startedAtMs).coerceAtLeast(1000L) else 1000L
-                        val speedBytesPerSec = (written * 1000L / elapsedMs).coerceAtLeast(0L)
+                        val speedBytesPerSec = (sessionBytes * 1000L / elapsedMs).coerceAtLeast(0L)
                         val countLabel = if (total > 0) "${index + 1}/$total" else "${index + 1}"
                         val detail = "[download] 分片 $countLabel · ${FormatUtil.humanSize(written)} · ${FormatUtil.humanSize(speedBytesPerSec)}/s"
                         onProgress(pct, detail)
@@ -497,8 +702,8 @@ object PagePuller {
         }
 
         /**
-         * 删掉写到一半的临时 .ts。失败 / 超时 / 卡住都要过这里，
-         * 否则私密目录里会留下一堆残片。
+         * 删掉写到一半的临时文件。失败 / 超时 / 卡住都要过这里，
+         * 缓存模式下仅清理 `*.seg.tmp` / `init.mp4.tmp`，严禁删除已完成分片与 `cacheDir`。
          */
         fun dropPartial() {
             synchronized(ioLock) {
@@ -516,6 +721,25 @@ object PagePuller {
 
         private fun dropPartialLocked(cancelled: Boolean = false) {
             closeQuietly()
+            if (isCacheMode) {
+                val dir = cacheDir
+                if (dir != null && dir.isDirectory) {
+                    var cleanedTmp = 0
+                    dir.listFiles()?.forEach { f ->
+                        if (f.isFile && (f.name.endsWith(".seg.tmp") || f.name == "init.mp4.tmp")) {
+                            if (runCatching { f.delete() }.getOrDefault(false)) {
+                                cleanedTmp++
+                            }
+                        }
+                    }
+                    if (cancelled) {
+                        onLog("页内拉流已中断，已保留已完成断点分片（$doneCount 片），清理临时残片 $cleanedTmp 个")
+                    } else if (cleanedTmp > 0) {
+                        onLog("已清理未完成的临时分片 $cleanedTmp 个，已完成断点分片已保留")
+                    }
+                }
+                return
+            }
             val len = out.length()
             if (out.exists()) {
                 runCatching { out.delete() }
@@ -555,14 +779,53 @@ object PagePuller {
             }
         }
 
+        private fun writeAtomicallyLocked(tmp: File, dst: File, data: ByteArray) {
+            if (reusedBytes + sessionBytes + data.size > maxBytes) {
+                throw IllegalStateException("超过体积上限")
+            }
+            var renamed = false
+            try {
+                FileOutputStream(tmp).use { outStream ->
+                    outStream.write(data)
+                    outStream.flush()
+                }
+                renamed = tmp.renameTo(dst)
+                if (!renamed && dst.exists()) {
+                    runCatching { dst.delete() }
+                    renamed = tmp.renameTo(dst)
+                }
+                if (!renamed) {
+                    throw java.io.IOException("原子重命名失败：${tmp.name} -> ${dst.name}")
+                }
+            } finally {
+                if (!renamed) {
+                    runCatching { tmp.delete() }
+                }
+            }
+            sessionBytes += data.size
+            written = reusedBytes + sessionBytes
+        }
+
         private fun write(b: ByteArray) {
             val f = fos ?: throw IllegalStateException("文件还没打开")
             f.write(b)
+            sessionBytes += b.size
             written += b.size
             if (written > maxBytes) throw IllegalStateException("超过体积上限")
         }
 
-        private fun decrypt(raw: ByteArray, seq: Int): ByteArray {
+        private fun looksLikeFmp4(data: ByteArray): Boolean {
+            if (data.size < 8) return false
+            if (data[0] == 0x47.toByte()) return false
+            val b4 = data[4].toInt().toChar()
+            val b5 = data[5].toInt().toChar()
+            val b6 = data[6].toInt().toChar()
+            val b7 = data[7].toInt().toChar()
+            val box = "$b4$b5$b6$b7"
+            return box == "ftyp" || box == "styp" || box == "moof" || box == "sidx" || box == "mdat"
+        }
+
+        private fun decrypt(raw: ByteArray, seq: Long): ByteArray {
             if (!keyMethod.startsWith("AES-128")) {
                 throw IllegalStateException("不支持的加密方式 $keyMethod")
             }
@@ -585,9 +848,14 @@ object PagePuller {
             return ByteArray(16) { i -> h.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
         }
 
-        /** 没写 IV 时，HLS 用分片的媒体序号当 IV（16 字节大端） */
-        private fun seqToIv(seq: Int): ByteArray {
+        /** 没写 IV 时，HLS 用分片的媒体序号当 IV（16 字节大端，Long 避免大序号溢出） */
+        private fun seqToIv(seq: Long): ByteArray {
             val iv = seqIvBuf
+            iv.fill(0)
+            iv[8] = (seq ushr 56).toByte()
+            iv[9] = (seq ushr 48).toByte()
+            iv[10] = (seq ushr 40).toByte()
+            iv[11] = (seq ushr 32).toByte()
             iv[12] = (seq ushr 24).toByte()
             iv[13] = (seq ushr 16).toByte()
             iv[14] = (seq ushr 8).toByte()
@@ -608,6 +876,7 @@ object PagePuller {
             val op = obj.optString("op")
             when (op) {
                 "start" -> start(obj.optString("info", ""), nonce)
+                "cacheReset" -> cacheReset(obj.optString("reason", ""), nonce)
                 "key" -> key(obj.optString("key", ""), nonce)
                 "log" -> log(obj.optString("msg", ""), nonce)
                 "total" -> total(obj.optInt("n", 0), nonce)
@@ -631,6 +900,39 @@ object PagePuller {
      *
      * @return 写成功的文件；失败返回 null，原因已经通过 [onLog] 说清楚了
      */
+    /**
+     * 共享 `.hls_cache_*` 断点续传便捷入口：将缺失分片原子落盘到 [resumeCache].cacheDir，
+     * 返回 [CachePullResult]（含是否回退单文件模式、fMP4/init 标识），失败返回 null。
+     */
+    suspend fun pullToCache(
+        context: android.content.Context,
+        pageUrl: String,
+        playlistUrls: List<String>,
+        out: File,
+        resumeCache: ResumeCacheSpec,
+        timeoutMs: Long = 25 * 60_000L,
+        qualityPref: String? = null,
+        onLog: (String) -> Unit,
+        onProgress: (Float, String) -> Unit,
+        onCacheFallbackReset: (() -> Unit)? = null
+    ): CachePullResult? {
+        var result: CachePullResult? = null
+        val file = pull(
+            context = context,
+            pageUrl = pageUrl,
+            playlistUrls = playlistUrls,
+            out = out,
+            timeoutMs = timeoutMs,
+            onLog = onLog,
+            onProgress = onProgress,
+            resumeCache = resumeCache,
+            qualityPref = qualityPref,
+            onCacheFallbackReset = onCacheFallbackReset,
+            onCacheComplete = { result = it }
+        )
+        return if (file != null) result else null
+    }
+
     suspend fun pull(
         context: android.content.Context,
         pageUrl: String,
@@ -638,9 +940,13 @@ object PagePuller {
         out: File,
         timeoutMs: Long = 25 * 60_000L,
         onLog: (String) -> Unit,
-        onProgress: (Float, String) -> Unit
+        onProgress: (Float, String) -> Unit,
+        resumeCache: ResumeCacheSpec? = null,
+        qualityPref: String? = null,
+        onCacheFallbackReset: (() -> Unit)? = null,
+        onCacheComplete: ((CachePullResult) -> Unit)? = null
     ): File? {
-        val dynamicMaxBytes = withContext(Dispatchers.IO) { computeMaxBytes(out) }
+        val dynamicMaxBytes = withContext(Dispatchers.IO) { computeMaxBytes(resumeCache?.cacheDir ?: out) }
         val nonce = generateNonce()
         val wakeTickRef = AtomicReference<(() -> Unit)?>(null)
         val bridge = Bridge(
@@ -649,7 +955,11 @@ object PagePuller {
             onProgress = onProgress,
             onStateChanged = { wakeTickRef.get()?.invoke() },
             expectedNonce = nonce,
-            maxBytes = dynamicMaxBytes
+            maxBytes = dynamicMaxBytes,
+            cacheDir = resumeCache?.cacheDir,
+            existingIndices = resumeCache?.existingIndices ?: emptySet(),
+            existingBytes = resumeCache?.existingBytes ?: 0L,
+            onCacheReset = onCacheFallbackReset
         )
         var resultFile: File? = null
         var cancelled = false
@@ -658,7 +968,7 @@ object PagePuller {
                 suspendCancellableCoroutine<File?> { cont ->
                 val handler = android.os.Handler(android.os.Looper.getMainLooper())
                 val startedAt = SystemClock.elapsedRealtime()
-                val script = pullJs(playlistUrls, nonce)
+                val script = pullJs(playlistUrls, nonce, resumeCache, qualityPref)
                 val effectivePageUrl = AtomicReference(pageUrl)
 
                 var finished = false
@@ -723,6 +1033,31 @@ object PagePuller {
                                         onLog("页面内取分片失败：$err")
                                         finish(null)
                                     }
+                                    bridge.isCacheMode -> {
+                                        val targetCacheDir = resumeCache?.cacheDir
+                                        if (targetCacheDir == null || (bridge.written <= 0L && bridge.segs <= 0)) {
+                                            onLog("页面内取分片未产出有效缓存分片")
+                                            finish(null)
+                                        } else {
+                                            val minSeg = if (bridge.segs > 0) bridge.minSegBytes else 0
+                                            onLog(
+                                                "页面内共享缓存拉流完成（共 ${bridge.doneCount}/${bridge.count} 片，" +
+                                                    "本次新拉 ${bridge.segs} 片 / ${FormatUtil.humanSize(bridge.sessionBytes)}，" +
+                                                    "总计 ${FormatUtil.humanSize(bridge.written)}）" +
+                                                    "｜单分片最小 $minSeg / 最大 ${bridge.maxSegBytes} 字节"
+                                            )
+                                            onCacheComplete?.invoke(
+                                                CachePullResult(
+                                                    cacheDir = targetCacheDir,
+                                                    totalSegs = bridge.count,
+                                                    isFmp4 = bridge.isFmp4,
+                                                    hasInitMap = bridge.hasInitMap,
+                                                    fallbackToSingleFile = false
+                                                )
+                                            )
+                                            finish(targetCacheDir)
+                                        }
+                                    }
                                     out.length() <= 0L -> {
                                         onLog("页面内取分片没写出任何数据")
                                         finish(null)
@@ -734,6 +1069,17 @@ object PagePuller {
                                                 "｜分片 ${bridge.segs} 个" +
                                                 "｜单分片最小 $minSeg / 最大 ${bridge.maxSegBytes} 字节"
                                         )
+                                        if (resumeCache != null) {
+                                            onCacheComplete?.invoke(
+                                                CachePullResult(
+                                                    cacheDir = resumeCache.cacheDir,
+                                                    totalSegs = bridge.count,
+                                                    isFmp4 = bridge.isFmp4,
+                                                    hasInitMap = bridge.hasInitMap,
+                                                    fallbackToSingleFile = true
+                                                )
+                                            )
+                                        }
                                         finish(out)
                                     }
                                 }
@@ -1050,8 +1396,38 @@ object PagePuller {
      * 只补新出现的分片（按序号去重），直到出现 ENDLIST、连续 6 轮没有新增、
      * 或累计时长到 25 分钟。
      */
-    private fun pullJs(urls: List<String>, nonce: String): String {
+    private fun pullJs(urls: List<String>, nonce: String): String =
+        pullJs(urls, nonce, null, null)
+
+    private fun pullJs(
+        urls: List<String>,
+        nonce: String,
+        resumeCache: ResumeCacheSpec?,
+        qualityPref: String?
+    ): String {
         val arr = urls.joinToString(",") { WebViewExtractor.jsQuote(it) }
+        val resumeJson = if (resumeCache != null) {
+            val existingArr = JSONArray()
+            for (idx in resumeCache.existingIndices.sorted()) {
+                existingArr.put(idx)
+            }
+            val hasInitFile = File(resumeCache.cacheDir, "init.mp4").let { it.isFile && it.length() > 0L }
+            JSONObject().apply {
+                put("variant", resumeCache.variant)
+                put("count", resumeCache.count)
+                put("firstSeg", resumeCache.firstSeg)
+                put("lastSeg", resumeCache.lastSeg)
+                put("byteRange", resumeCache.byteRange)
+                put("existing", existingArr)
+                put("hasInitMap", hasInitFile)
+            }.toString()
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+                .replace("</", "<\\/")
+        } else {
+            "null"
+        }
+        val qualityJs = if (!qualityPref.isNullOrBlank()) WebViewExtractor.jsQuote(qualityPref) else "null"
         return """
 (function(){
   if (window.__vsPull) return 'busy';
@@ -1059,6 +1435,8 @@ object PagePuller {
   var VS = window.VS;
   var NONCE = "$nonce";
   var LIST = [$arr];
+  var RESUME = $resumeJson;
+  var QUALITY_PREF = $qualityJs;
   var SEG_CONC = 4;
   var MAX_UNACKED_SEGS = 8;
   var MAX_BUFFERED_BYTES = 24 * 1024 * 1024;
@@ -1103,12 +1481,49 @@ object PagePuller {
     }
   }
   function vsStart(info){ send('start', {info:info}, function(){ VS.start(info, NONCE); }); }
+  function vsCacheReset(reason){ var s = String(reason || ''); send('cacheReset', {reason:s}, function(){ if (typeof VS.cacheReset === 'function') VS.cacheReset(s, NONCE); }); }
   function vsKey(keyJson){ send('key', {key:keyJson}, function(){ VS.key(keyJson, NONCE); }); }
   function log(m){ try { var s = String(m); send('log', {msg:s}, function(){ VS.log(s, NONCE); }); } catch (e) {} }
   function vsTotal(n){ send('total', {n:n}, function(){ VS.total(n, NONCE); }); }
   function vsSeg(idx, data, seq, st){ return send('seg', {index:idx, b64:data, seq:seq, status:st}, function(){ VS.seg(idx, data, seq, st, NONCE); }); }
   function vsDone(n){ send('done', {n:n}, function(){ VS.done(n, NONCE); }); }
   function vsFail(msg){ var s = String(msg); send('fail', {msg:s}, function(){ VS.fail(s, NONCE); }); }
+
+  var VOLATILE_PARAMS = {
+    token: 1, exp: 1, expires: 1, sign: 1, sig: 1, signature: 1,
+    auth: 1, key: 1, t: 1, ts: 1, time: 1, hdnts: 1, hdnea: 1,
+    hash: 1, md5: 1, e: 1, st: 1
+  };
+  function stripQueryAndFrag(u){
+    var s = String(u == null ? '' : u).trim();
+    var h = s.indexOf('#');
+    if (h >= 0) s = s.substring(0, h);
+    var q = s.indexOf('?');
+    if (q >= 0) s = s.substring(0, q);
+    return s;
+  }
+  function normalizeVariantUrl(u){
+    var s = String(u == null ? '' : u).trim();
+    var pipe = s.indexOf('|');
+    if (pipe >= 0) s = s.substring(0, pipe);
+    var h = s.indexOf('#');
+    if (h >= 0) s = s.substring(0, h);
+    var q = s.indexOf('?');
+    if (q < 0) return s;
+    var base = s.substring(0, q);
+    var rawQuery = s.substring(q + 1);
+    if (!rawQuery) return base;
+    var parts = rawQuery.split('&');
+    var kept = [];
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part) continue;
+      var eq = part.indexOf('=');
+      var k = (eq >= 0 ? part.substring(0, eq) : part).toLowerCase();
+      if (!VOLATILE_PARAMS[k]) kept.push(part);
+    }
+    return kept.length ? (base + '?' + kept.join('&')) : base;
+  }
 
   var PAGE_HOST = (function(){ try { return String(location.hostname || '').toLowerCase(); } catch(e){ return ''; } })();
   var PAGE_IS_LOCAL = (PAGE_HOST === 'localhost' || PAGE_HOST === '127.0.0.1' || PAGE_HOST === '::1' || PAGE_HOST === '[::1]');
@@ -1271,8 +1686,9 @@ object PagePuller {
 
   function parse(body, base){
     var lines = body.split('\n');
-    var segs = [], variants = [], firstKey = null, curKey = null, init = null;
+    var segs = [], variants = [], firstKey = null, curKey = null, init = null, initAbs = null;
     var mediaSeq = 0, endlist = false, type = '', target = 0, duration = 0, lastInf = 0;
+    var hasByteRange = false, multiInit = false;
     for (var i = 0; i < lines.length; i++) {
       var l = lines[i].trim();
       if (!l) continue;
@@ -1286,11 +1702,18 @@ object PagePuller {
         type = val.trim();
       } else if (l.indexOf('#EXT-X-TARGETDURATION') === 0) {
         target = parseInt(val, 10) || 0;
+      } else if (l.indexOf('#EXT-X-BYTERANGE') === 0) {
+        hasByteRange = true;
       } else if (l.indexOf('#EXT-X-STREAM-INF') === 0) {
         var m = /BANDWIDTH=(\d+)/.exec(l);
+        var mr = /RESOLUTION=\d+x(\d+)/i.exec(l);
         var next = (lines[i + 1] || '').trim();
         if (next && next.charAt(0) !== '#') {
-          variants.push({uri: abs(next, base), bw: m ? parseInt(m[1], 10) : 0});
+          variants.push({
+            uri: abs(next, base),
+            bw: m ? parseInt(m[1], 10) : 0,
+            height: mr ? parseInt(mr[1], 10) : 0
+          });
         }
       } else if (l.indexOf('#EXT-X-KEY') === 0) {
         var mm = /METHOD=([^,]+)/.exec(l);
@@ -1307,7 +1730,16 @@ object PagePuller {
         }
       } else if (l.indexOf('#EXT-X-MAP') === 0) {
         var mi = /URI="([^"]+)"/.exec(l);
-        if (mi) init = mi[1];
+        if (mi) {
+          var mapAbs = abs(mi[1], base);
+          if (init === null) {
+            init = mi[1];
+            initAbs = mapAbs;
+          } else if (mapAbs !== initAbs) {
+            multiInit = true;
+          }
+          if (l.indexOf('BYTERANGE=') >= 0) hasByteRange = true;
+        }
       } else if (l.indexOf('#EXTINF') === 0) {
         lastInf = parseFloat(val) || 0;
       } else if (l.charAt(0) !== '#') {
@@ -1317,7 +1749,47 @@ object PagePuller {
       }
     }
     return {segs: segs, variants: variants, key: firstKey, init: init, base: base,
-            endlist: endlist, type: type, mediaSeq: mediaSeq, target: target, duration: duration};
+            endlist: endlist, type: type, mediaSeq: mediaSeq, target: target, duration: duration,
+            hasByteRange: hasByteRange, multiInit: multiInit};
+  }
+
+  function pickVariant(variants){
+    if (RESUME && RESUME.variant) {
+      var targetNorm = normalizeVariantUrl(RESUME.variant);
+      for (var i = 0; i < variants.length; i++) {
+        if (normalizeVariantUrl(variants[i].uri) === targetNorm) {
+          return variants[i];
+        }
+      }
+    }
+    var maxH = 0;
+    if (QUALITY_PREF && QUALITY_PREF !== 'best') {
+      maxH = parseInt(String(QUALITY_PREF), 10) || 0;
+    }
+    if (maxH > 0) {
+      var withHeight = [];
+      for (var j = 0; j < variants.length; j++) {
+        if (variants[j].height > 0) withHeight.push(variants[j]);
+      }
+      if (withHeight.length) {
+        var under = [];
+        for (var k = 0; k < withHeight.length; k++) {
+          if (withHeight[k].height <= maxH) under.push(withHeight[k]);
+        }
+        if (under.length) {
+          under.sort(function(x, y){ return (y.height - x.height) || (y.bw - x.bw); });
+          return under[0];
+        }
+        withHeight.sort(function(x, y){ return (x.height - y.height) || (x.bw - y.bw); });
+        return withHeight[0];
+      }
+      var byBwAsc = variants.slice().sort(function(x, y){ return x.bw - y.bw; });
+      if (maxH <= 480) return byBwAsc[0];
+      if (maxH <= 720) return byBwAsc[Math.floor(byBwAsc.length / 2)];
+      return byBwAsc[byBwAsc.length - 1];
+    }
+    var byBwDesc = variants.slice().sort(function(x, y){ return y.bw - x.bw; });
+    return byBwDesc[0];
   }
 
   // 播给本机看的那份元信息：定位「为什么只有 134 KB」全靠它
@@ -1389,7 +1861,7 @@ object PagePuller {
           if (readyBytes < 0) readyBytes = 0;
           var s = list[nextFlush];
           nextFlush++;
-          var idx = segIndex++;
+          var idx = (typeof s.origIdx === 'number') ? s.origIdx : (segIndex++);
           fetched++;
           try {
             var segKeySig = keySigOf(s.key);
@@ -1497,10 +1969,63 @@ object PagePuller {
   }
 
   function proceed(p, diag){
-    var info = {count: p.segs.length, key: null, init: null, diag: diag};
-    var firstSegKey = (p.segs.length && p.segs[0].key) ? p.segs[0].key : p.key;
-    var tasks = [ensureKeysLoaded(p.segs)];
-    if (p.init) {
+    var useResume = false;
+    var resetReason = '';
+    if (RESUME) {
+      var firstClean = p.segs.length ? stripQueryAndFrag(p.segs[0].uri) : '';
+      var lastClean = p.segs.length ? stripQueryAndFrag(p.segs[p.segs.length - 1].uri) : '';
+      var expFirst = stripQueryAndFrag(RESUME.firstSeg);
+      var expLast = stripQueryAndFrag(RESUME.lastSeg);
+      if (!p.endlist) {
+        resetReason = '播放列表缺少 #EXT-X-ENDLIST';
+      } else if (p.segs.length !== RESUME.count) {
+        resetReason = '分片总数不一致（缓存 ' + RESUME.count + ' / 当前 ' + p.segs.length + '）';
+      } else if (firstClean !== expFirst || lastClean !== expLast) {
+        resetReason = '首尾分片地址不一致';
+      } else if (String(RESUME.byteRange || 'none') !== 'none' || p.hasByteRange) {
+        resetReason = '包含 BYTERANGE 分片';
+      } else if (p.multiInit) {
+        resetReason = '包含多个不同的 #EXT-X-MAP';
+      } else {
+        useResume = true;
+      }
+      if (!useResume) {
+        vsCacheReset(resetReason);
+      }
+    }
+
+    var targetSegs = p.segs;
+    if (useResume) {
+      var existingSet = {};
+      var exArr = RESUME.existing || [];
+      for (var ei = 0; ei < exArr.length; ei++) {
+        existingSet[exArr[ei]] = 1;
+      }
+      targetSegs = [];
+      for (var si = 0; si < p.segs.length; si++) {
+        p.segs[si].origIdx = si;
+        if (!existingSet[si]) {
+          targetSegs.push(p.segs[si]);
+        }
+      }
+      log('断点强校验通过：共 ' + p.segs.length + ' 片，复用 ' + (p.segs.length - targetSegs.length) +
+          ' 片，需补拉 ' + targetSegs.length + ' 片');
+    }
+
+    var info = {
+      count: p.segs.length,
+      key: null,
+      init: null,
+      hasInitMap: !!p.init,
+      resumeMode: useResume,
+      diag: diag
+    };
+    var firstSegKey = useResume
+      ? ((targetSegs.length && targetSegs[0].key) ? targetSegs[0].key : null)
+      : ((p.segs.length && p.segs[0].key) ? p.segs[0].key : p.key);
+    var tasks = [ensureKeysLoaded(targetSegs)];
+    var needInitFetch = !!p.init && !(useResume && RESUME.hasInitMap);
+    if (needInitFetch) {
       tasks.push(
         tryBytes(abs(p.init, p.base), 2).then(function(g){
           info.init = b64(new Uint8Array(g.ab));
@@ -1520,8 +2045,8 @@ object PagePuller {
       }
       began = true;
       vsStart(JSON.stringify(info));
-      return takeSegs(p.segs).then(function(){
-        if (diag.endlist) { vsDone(p.segs.length); return null; }
+      return takeSegs(targetSegs).then(function(){
+        if (diag.endlist || useResume) { vsDone(p.segs.length); return null; }
         log('这份播放列表没有 #EXT-X-ENDLIST，按滑动窗口继续追（每 4 秒一轮，最多 6 轮无新增）');
         return follow(p.base, p.segs[p.segs.length - 1].seq, p.duration);
       });
@@ -1555,9 +2080,9 @@ object PagePuller {
       }
       var p = parse(body, baseUrl);
       if (p.variants.length) {
-        p.variants.sort(function(x, y){ return y.bw - x.bw; });
-        var v = p.variants[0];
-        log('主列表有 ' + p.variants.length + ' 个 variant，选 BANDWIDTH=' + v.bw + ' 的那个');
+        var v = pickVariant(p.variants);
+        log('主列表有 ' + p.variants.length + ' 个 variant，选 BANDWIDTH=' + v.bw +
+            (v.height ? (' (' + v.height + 'p)') : '') + ' 的那个');
         return tryText(v.uri, 2).then(function(g2){
           var subBase = g2.finalUrl || v.uri;
           var b2 = cleanM3u(g2.text);
