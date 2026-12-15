@@ -1,0 +1,8 @@
+VidSave is a free, open-source (GPL-3.0), ad-free Android video downloader and local encrypted media vault built in Kotlin.
+
+Key features:
+- Multi-path download engine: Direct multi-part, native HLS/M3U8, yt-dlp + FFmpeg lossless remux, and automatic in-page WebView HLS fallback (PagePuller).
+- Anti-throttling & 403 self-healing: Multi-pool HTTP/1.1 & HTTP/2 speed-drop rotation, adaptive 403 backoff, and shared segment cache cross-channel resume.
+- Fail-Closed VSE3 Encrypted Vault: Android Keystore KEK with per-file random 256-bit DEK and 512 KB AES-256-GCM chunks, streamed directly to Media3/ExoPlayer without plaintext temp files.
+- Freeze-recovery playback watchdog and SSRF / HTTPS-downgrade network guard.
+- Reproducible arm64-v8a builds, zero ads, zero trackers. Does not bypass DRM.

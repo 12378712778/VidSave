@@ -1,15 +1,15 @@
 <div align="center">
 
-<img src="docs/assets/vidsave-hero-banner.svg" alt="VidSave — 旗舰级开源安卓视频下载引擎与 VSE3 私密空间" width="100%" />
+<img src="docs/assets/vidsave-hero-banner.svg" alt="VidSave — Flagship Open-Source Android Video Downloader & VSE3 Private Vault" width="100%" />
 
 <br />
 
-**简体中文** · [English](README_EN.md)
+[简体中文](README_ZH.md) · **English**
 
 <br />
 
-### 不妥协的安卓视频下载引擎与硬件级 VSE3 加密私密空间
-**多通道自愈下载 · 动态抢单并发 · 403 会话级破锁 · 零落盘流式解密播放 · 零广告零追踪**
+### Uncompromising Android Video Download Engine & Hardware-Backed VSE3 Private Vault
+**Multi-Channel Self-Healing Transport · Dynamic Work-Stealing · 403 Session Recovery · Zero-Temp-File Encrypted Playback · Zero Ads & Zero Trackers**
 
 <p>
   <a href="https://github.com/12378712778/VidSave/releases/latest">
@@ -31,242 +31,251 @@
 </p>
 
 <p>
-  <a href="#-快速下载与-sha-256-校验"><strong>立即下载 v4.6.15 APK</strong></a> ·
-  <a href="#-为什么是-vidsave">为什么是 VidSave</a> ·
-  <a href="#-架构总览">架构总览</a> ·
-  <a href="#-核心技术深潜">核心技术深潜</a> ·
-  <a href="#-从源码构建与签名">从源码构建</a>
+  <a href="#-quick-download--sha-256-verification"><strong>Download v4.6.15 APK</strong></a> ·
+  <a href="#-why-vidsave">Why VidSave?</a> ·
+  <a href="#-architecture-overview">Architecture</a> ·
+  <a href="#-deep-dive-engineering">Deep-Dive Engineering</a> ·
+  <a href="#-build-from-source">Build from Source</a>
 </p>
 
 </div>
 
-> **当前正式版**：`v4.6.15`（`versionCode 107` · `2026-12-15`）· `VidSave-4.6.15-arm64.apk`（~54.5 MB / 57,122,014 B）· **100% 开源（GPL-3.0）**
+# VidSave — Open-Source Android HLS & M3U8 Video Downloader, WebView Sniffer & Encrypted Video Vault
+
+> **开源安卓 M3U8 / HLS 视频下载与嗅探器**：内置 WebView 页面内 HLS 兜底（`PagePuller`）、403 限流自愈跨通道续传、多连接池防掉速、`yt-dlp` + `FFmpeg` 无损转封装，以及基于 Android Keystore 的 **Fail-Closed AES-256-GCM 本地加密视频保险箱**（GPL-3.0，零广告零追踪）。[查看完整中文文档 →](README_ZH.md)
+
+[![Get it on Obtainium](https://img.shields.io/badge/Obtainium-1--Click%20Install-7C3AED?style=for-the-badge)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.vidsave.app%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2F12378712778%2FVidSave%22%2C%22author%22%3A%2212378712778%22%2C%22name%22%3A%22VidSave%22%7D)
+[![Official Site](https://img.shields.io/badge/Website-12378712778.github.io%2FVidSave-0F766E?style=for-the-badge)](https://12378712778.github.io/VidSave/)
+
+
+
+> **Latest Release:** `v4.6.15` (`versionCode 107` · `2026-12-15`) · `VidSave-4.6.15-arm64.apk` (~54.5 MB / 57,122,014 B) · **100% Open Source (GPL-3.0)**
 >
-> 底层融合 [yt-dlp](https://github.com/yt-dlp/yt-dlp) / [youtubedl-android](https://github.com/yausername/youtubedl-android)（`0.18.1` + `ffmpeg 0.18.1`）、自研 OkHttp HTTP/1.1 & HTTP/2 多池掉速轮换直链与 HLS 并发引擎、WebView 页面内 `PagePuller` 跨通道续传桥接，以及严格 **Fail-Closed** 的 Android Keystore + AES-256-GCM **VSE3** 私密空间与 **Media3 ExoPlayer** 卡帧自救播放器。
+> Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) & [youtubedl-android](https://github.com/yausername/youtubedl-android) (`0.18.1` + `ffmpeg 0.18.1`), supercharged with a custom OkHttp multi-pool HTTP/1.1 & HTTP/2 speed-drop rotating engine, dynamic work-stealing direct downloader, cross-channel in-page WebView `PagePuller` fallback, a strictly **Fail-Closed** Android Keystore + AES-256-GCM **VSE3** Private Vault, and a **Media3 ExoPlayer** freeze-recovery watchdog.
 
 ---
 
-## 🔥 为什么是 VidSave？
+## 🔥 Why VidSave?
 
-绝大多数安卓视频下载器，只做到了“能跑通理想链路”，一进真实弱网与严苛 CDN 现场就集体翻车：
+Most Android video downloaders are built for sunny-day demos and fall apart the moment they hit real-world CDNs and hostile mobile networks:
 
-- **脆弱的单通道套壳**：把 `yt-dlp` 往 Android 里一塞就叫产品——遇到单连接 HTTP/2 限速直接掉到几十 KB/s，遇到 CDN 并发 403 直接整条任务暴毙，遇到 `Origin`/`Cookie` 锁死的网页 HLS 束手无策，连 Telegram 公开频道历史批量采集都做不到。
-- **黑盒闭源广告软件**：动辄塞满广告 SDK、埋点追踪、会员弹窗，所谓“私密文件夹”往往只是改个后缀或加个 `.nomedia`，明文视频依然裸奔在共享存储里，随时被其他应用扫走。
+- **Fragile single-path wrappers**: Wrapping `yt-dlp` in a thin UI collapses when CDNs throttle single HTTP/2 streams to a crawl, dies outright on burst 403 rate limits, fails on `Origin`/`Cookie`-locked web HLS streams, and cannot even paginate Telegram public channel histories.
+- **Closed-source adware**: Bloated APKs packed with ad SDKs, telemetry trackers, and paywalls whose "private folders" merely rename files or drop a `.nomedia` tag—leaving plaintext videos exposed on shared storage.
 
-**VidSave 走的是完全不同的工程路线：把桌面级网络工程、密码学信封加密与四层自动化质量门禁，完整塞进一个 54.5 MB 的单架构开源 APK。**
+**VidSave takes a systems-engineering approach: desktop-grade transport resilience, hardware-backed envelope cryptography, and a 4-layer automated verification pipeline inside a clean 54.5 MB `arm64-v8a` open-source APK.**
 
-1. **多通道容错，绝不单点暴毙**：直链动态抢单、原生并发 HLS、X GraphQL 快通道、Telegram `t.me/s/` 翻页采集、不可见但 DOM 可见的 `WindowSniffer`、页面内 `PagePuller` JS 桥、以及 `yt-dlp` 1,800+ 站点引擎层层接力。
-2. **弱网与反爬现场自愈**：HTTP/1.1 独立连接池 + 3 池 HTTP/2 降级 + 单协程归一化 `SpeedRotationTracker` 掉速自动换池；遇到并发 403 触发带 `epoch` 防惊群的会话级 4 阶探测阶梯；即使直连彻底撞墙，切入 `PagePuller` 也能共享 `.hls_cache_*` 接着下，绝不从 0 重来。
-3. **真加密，而非假隐藏**：私密空间采用 **VSE3 分块信封加密**——Android Keystore 硬件保护主密钥（KEK）包裹每文件独立随机 256-bit DEK，主体按 512 KB 分块 AES-256-GCM 认证加密；生产环境严格 **Fail-Closed**，加密失败宁可中止清理也绝不落一字节明文；播放全程零临时明文文件，Media3 ExoPlayer 直连流式解密并支持任意进度毫秒级 seek。
-4. **工程洁癖拉满**：SSRF / Fake-IP / 禁止 HTTPS→HTTP 降级 / 跨域自动剥离 Cookie；全量 R8 混淆 + NDK 可复现 `libc++_shared.so` 打包 + L1–L4 四层自动化测试与发包门禁。
+1. **Multi-channel resilience, zero single-point failure**: Work-stealing direct HTTP, native concurrent HLS, authenticated X GraphQL fast paths, Telegram `t.me/s/` channel pagination, DOM-visible background `WindowSniffer`, in-page `PagePuller` JS bridge, and `yt-dlp` for 1,800+ sites—working as one coordinated pipeline.
+2. **Self-healing under throttling & 403 storms**: Per-session isolated HTTP/1.1 pools + 3-pool HTTP/2 fallback + per-worker normalized `SpeedRotationTracker` automatically rotate degraded pools. When CDNs throw 403s, an `epoch`-guarded session coordinator runs a 4-tier probe ladder without thundering-herd retries—and if direct pulling is still blocked, `PagePuller` takes over while **sharing the exact same `.hls_cache_*` segment directory** so zero progress is lost.
+3. **Real encryption, not security theater**: The Private Vault uses **VSE3 Chunked Envelope Encryption**—a hardware-backed Android Keystore KEK wraps a unique random 256-bit DEK per file, and the payload is authenticated-encrypted in 512 KB AES-256-GCM chunks. Production builds are strictly **Fail-Closed** (never falling back to plaintext on disk), and **Media3 ExoPlayer** streams directly through `VaultChunkedDataSource` with zero temp files and arbitrary-position seeking.
+4. **Hardened end to end**: SSRF private-IP blocking with Clash/Sing-box/Mihomo Fake-IP allowlisting, strict anti HTTPS→HTTP downgrade, cross-host `Cookie`/`Authorization` stripping, full R8 obfuscation, reproducible NDK `libc++_shared.so` packaging, and L1–L4 automated verification.
 
 ---
 
-## ⚡ 硬核能力横向对比
+## ⚡ Comparison Matrix
 
-| 核心维度 | **VidSave (v4.6.15)** | 通用浏览器下载器 | 普通 `yt-dlp` 套壳 App | 闭源商业/广告下载器 |
+| Capability | **VidSave (v4.6.15)** | Generic Browser Downloaders | Plain `yt-dlp` Wrappers | Closed-Source Adware |
 |---|---|---|---|---|
-| **多连接池与掉速自愈** | ✅ 独立 HTTP/1.1 多池 + 3 池 HTTP/2 + `SpeedRotationTracker` 掉速自动轮换与 `epoch` 防惊群 | ❌ 单连接或朴素固定分片，遇限速无感知 | ❌ 依赖单通道，HTTP/2 单流限速易断崖掉速 | ⚠️ 仅基础多线程，无掉速换池 |
-| **HLS 403 限流自愈与跨通道续传** | ✅ 会话级 4 阶探测阶梯 + 串行冷却 + `.seg.tmp` 破锁 + 与 `PagePuller` 共享 `.hls_cache_*` 断点 | ❌ 遇 403 直接失败，切通道需从 0 重下 | ❌ 遇 CDN `Origin`/`Cookie` 403 直接报错退出 | ❌ 失败即重来，无跨通道分片复用 |
-| **直链动态抢单引擎** | ✅ `DirectDownloader` 2 MB 动态抢单（最高 256 块）+ `.part.meta` 断点 + `ETag`/`If-Range` 校验 | ⚠️ 静态均分，尾块拖慢整条任务 | ❌ 单流顺序拉取 | ⚠️ 黑盒实现，断点常损坏 |
-| **多源与深度采集能力** | ✅ X GraphQL 自动学 `queryId` + Telegram 公开频道全量翻页 + `WindowSniffer` 无穿模嗅探 + 1,800+ 站点 | ⚠️ 仅依赖页面简单嗅探，不支持频道采集 | ⚠️ Telegram 仅单帖 `embed`，无内置嗅探 | ⚠️ 站点支持碎片化，频繁失效 |
-| **私密空间与加密级别** | ✅ **Fail-Closed VSE3**：Keystore KEK + 每文件 256-bit DEK + 512 KB AES-256-GCM + 零临时文件流式播放 | ❌ 明文落盘或仅 `.nomedia` 隐藏 | ❌ 无私密空间 | ⚠️ 多为伪隐藏或闭源黑盒，无法审计 |
-| **播放器容错与卡帧自救** | ✅ **Media3 ExoPlayer 1.5.1** + 全自动卡帧自救看门狗（0 秒卡死/中段停滞/缓冲卡死/秒退自愈） | ❌ 调用系统播放器，非标 TS 易黑屏 | ❌ 无内置播放器 | ⚠️ 播放器绑定贴片广告 |
-| **网络安全与代理兼容** | ✅ SSRF 私网拦截 + `198.18.0.0/15` & `fc00::/18` Fake-IP 放行 + 禁 HTTPS 降级 + 跨域剥离 Cookie | ❌ 无 SSRF 防护，跨域重定向易泄 Cookie | ⚠️ 子进程代理/SSRF 边界弱 | ❌ 含大量第三方统计与广告请求 |
-| **构建验证与开源透明度** | ✅ GPL-3.0 开源 · 零广告零追踪 · 可复现 NDK `arm64-v8a` 构建 · **L1–L4 四层自动验证** | ❌ 闭源 | ⚠️ 多数缺乏系统化 E2E 与发包门禁 | ❌ 闭源 + 广告 SDK + 追踪器 |
+| **Multi-Pool HTTP/1.1 & HTTP/2 Speed-Drop Rotation** | ✅ Isolated HTTP/1.1 pools + 3-pool HTTP/2 + `SpeedRotationTracker` auto-rotation & `epoch` anti-thundering-herd | ❌ Single stream or static splits; blind to mid-transfer throttling | ❌ Single-path transport; vulnerable to HTTP/2 single-TCP throttling | ⚠️ Basic multithreading only; no speed-drop pool rotation |
+| **403 Session Self-Healing & Cross-Channel Resume** | ✅ 4-tier probe ladder + serial cooldown + `.seg.tmp` lock-breaking + shared `.hls_cache_*` `PagePuller` fallback | ❌ Aborts on 403; switching channels restarts from 0% | ❌ Fails on CDN `Origin`/`Cookie` 403 locks | ❌ Restarts from scratch on failure |
+| **Dynamic Work-Stealing Direct Engine** | ✅ `DirectDownloader` 2 MB work-stealing chunks (up to 256) + `.part.meta` resume + `ETag`/`If-Range` checks | ⚠️ Fixed static ranges; slow tail blocks completion | ❌ Sequential single-connection pull | ⚠️ Black-box; frequent resume corruption |
+| **Multi-Source & Deep Extraction** | ✅ X GraphQL auto `queryId` learning + Telegram `t.me/s/` channel history + `WindowSniffer` + 1,800+ sites | ⚠️ Basic page sniffing only; no channel batching | ⚠️ Telegram single-post `embed` only; no built-in sniffer | ⚠️ Fragmented extractors that break frequently |
+| **Private Vault & Encryption** | ✅ **Fail-Closed VSE3**: Keystore KEK + per-file 256-bit DEK + 512 KB AES-256-GCM + zero-temp-file streaming | ❌ Plaintext on disk or `.nomedia` hiding only | ❌ No private vault | ⚠️ Unauditable black-box or fake hiding |
+| **Player Watchdog & Resilience** | ✅ **Media3 ExoPlayer 1.5.1** + automatic freeze-recovery watchdog (0s stall, mid-play freeze, buffer lock, instant end) | ❌ Delegates to system player; breaks on non-standard TS | ❌ No built-in player | ⚠️ Ad-wrapped player |
+| **Network Guard & Proxy Support** | ✅ SSRF guard + `198.18.0.0/15` & `fc00::/18` Fake-IP allowlist + anti-downgrade + cross-host cookie strip | ❌ No SSRF guard; leaks cookies across redirects | ⚠️ Weak subprocess SSRF boundaries | ❌ Bundles ad/analytics network beacons |
+| **Verification & Openness** | ✅ GPL-3.0 · Zero Ads/Trackers · Reproducible NDK `arm64-v8a` builds · **L1–L4 Automated Gates** | ❌ Closed source | ⚠️ Rarely ships E2E or release binary gates | ❌ Closed source + ad SDKs + trackers |
 
 ---
 
-## 🏛️ 架构总览
+## 🏛️ Architecture Overview
 
 <div align="center">
-  <img src="docs/assets/vidsave-architecture.svg" alt="VidSave 系统架构图" width="100%" />
+  <img src="docs/assets/vidsave-architecture.svg" alt="VidSave System Architecture Diagram" width="100%" />
 </div>
 
-### 多通道下载与 VSE3 加密落地流水线
+### Multi-Channel Download & VSE3 Ingestion Pipeline
 
 ```mermaid
 flowchart TD
-    IN["入口: 粘链接 / 系统分享 / View Intent / SniffActivity"] --> PARSE["LinkParser & DomainTrustStore: 归一化 / 分类 / 信任校验"]
-    PARSE --> QUEUE["DownloadQueue & DownloadService: 1-3 路并发槽位 / 断点持久化 / WakeLock"]
+    IN["Input: Paste URL / Share Intent / View Intent / SniffActivity"] --> PARSE["LinkParser & DomainTrustStore: Normalize / Classify / Policy Check"]
+    PARSE --> QUEUE["DownloadQueue & DownloadService: 1-3 Concurrent Slots / Persistent Queue / WakeLock"]
 
-    QUEUE --> R1["FastExtractors & VideoJson: X GraphQL 快通道 / 自动学 queryId"]
-    QUEUE --> R2["TelegramChannel: t.me/s/ 公开频道翻页采集"]
-    QUEUE --> R3["DirectDownloader: OkHttp 2MB 动态抢单 / .part.meta 断点"]
-    QUEUE --> R4["HlsDownloader: HTTP/1.1 & HTTP/2 多池 / SpeedRotation / 403 四阶自愈"]
-    QUEUE --> R5["WebViewExtractor & WindowSniffer: 后台 DOM 可见嗅探"]
-    QUEUE --> R6["YtDlpRunner: yt-dlp 0.18.1 (1,800+ 站点)"]
+    QUEUE --> R1["FastExtractors & VideoJson: X GraphQL Fast Path / Auto queryId Learning"]
+    QUEUE --> R2["TelegramChannel: t.me/s/ Public Channel Pagination"]
+    QUEUE --> R3["DirectDownloader: OkHttp 2MB Work-Stealing / .part.meta Resume"]
+    QUEUE --> R4["HlsDownloader: HTTP/1.1 & HTTP/2 Pools / SpeedRotation / 403 4-Tier Recovery"]
+    QUEUE --> R5["WebViewExtractor & WindowSniffer: DOM-Visible Background Sniffing"]
+    QUEUE --> R6["YtDlpRunner: yt-dlp 0.18.1 (1,800+ Sites)"]
 
-    R4 -->|"403 或 CDN Origin/Cookie 锁死 (共享 .hls_cache_*)"| PP["PagePuller: 页面内 fetch 桥接续传 + AES-128 / 假图头剥离"]
+    R4 -->|"403 or CDN Origin/Cookie Lock (Shared .hls_cache_*)"| PP["PagePuller: In-Page fetch Resume + AES-128 / Fake Header Strip"]
     R5 --> R4
     R5 --> PP
 
-    R1 --> GUARD["NetClient 安全基座: SSRF 拦截 / Fake-IP 放行 / 禁降级 / 跨域剥 Cookie"]
+    R1 --> GUARD["NetClient Guard: SSRF Block / Fake-IP Allowlist / Anti-Downgrade / Cookie Strip"]
     R2 --> GUARD
-    R3 --> MUX["媒体校验与封装: validateMedia / FFmpeg concat 低空间转封装 / Mp4Mux"]
+    R3 --> MUX["Validation & Remux: validateMedia / FFmpeg concat Low-Space Remux / Mp4Mux"]
     R4 --> MUX
     PP --> MUX
     R6 --> MUX
 
-    MUX -->|"公开模式"| PUB["MediaExport: MediaStore 原子导出至 Downloads/VidSave"]
-    MUX -->|"私密模式 (Fail-Closed)"| VAULT["VaultStore & VaultChunked: Keystore KEK + 256-bit DEK + 512KB AES-256-GCM (.vse)"]
-    VAULT --> PLAYER["VaultPlayerActivity: VaultChunkedDataSource -> Media3 ExoPlayer + 卡帧看门狗"]
+    MUX -->|"Public Mode"| PUB["MediaExport: Atomic MediaStore Export to Downloads/VidSave"]
+    MUX -->|"Vault Mode (Fail-Closed)"| VAULT["VaultStore & VaultChunked: Keystore KEK + 256-bit DEK + 512KB AES-256-GCM (.vse)"]
+    VAULT --> PLAYER["VaultPlayerActivity: VaultChunkedDataSource -> Media3 ExoPlayer + Freeze Watchdog"]
 ```
 
 ---
 
-## 🚀 核心技术深潜
+## 🚀 Deep-Dive Engineering
 
-### 1. 多通道自愈下载引擎（Engine）
+### 1. Multi-Channel Self-Healing Download Engine
 
-#### 全场景智能路由
+#### Intelligent Scenario Routing
 
-| 使用场景 | 实际执行通道 |
+| Target Scenario | Execution Pipeline |
 |---|---|
-| **X (Twitter) 视频** | `SniffActivity` 拦截 `video.twimg.com` 真实媒体流；或粘贴链接 + 导入登录态走 `FastExtractors` GraphQL 快通道，注入 `fetch`/`XHR` 钩子从 `video_info.variants` 提取最高码率并自动学习更新 `queryId` |
-| **Telegram 公开频道** | 粘贴 `t.me/<频道>`：`TelegramChannel` 翻页抓取 `t.me/s/` 服务端渲染预览页，批量提取历史视频帖并流式入队 |
-| **Telegram 单条公开帖** | 粘贴 `t.me/<频道>/<帖子号>`：优先走直连快通道，失败无缝回落 `yt-dlp` `telegram:embed` |
-| **复杂网页内嵌视频** | `SniffActivity` 可见嗅探（支持切桌面 UA、自动带 `Referer`/`Origin`）→ `WindowSniffer` 不可见但 DOM 可见后台挂载 → `PagePuller` 页面内 `fetch` 分片拉流 |
-| **直链 `mp4` / `m3u8`** | 自动进入 `DirectDownloader` 动态抢单并发或 `HlsDownloader` 原生并发分片引擎 |
-| **B 站 / YouTube / 1,800+ 站点** | `YtDlpRunner` 原生调度 `yt-dlp` + `ffmpeg` `0.18.1`（白名单 CLI 参数保护，杜绝无效参数与孤儿进程） |
+| **X (Twitter) Videos** | `SniffActivity` intercepts direct `video.twimg.com` streams; or paste a link + import login cookies for the `FastExtractors` GraphQL fast path, with JS `fetch`/`XHR` hooks extracting the highest-bitrate `video_info.variants` stream and auto-learning updated `queryId` values |
+| **Telegram Public Channels** | Paste `t.me/<channel>`: `TelegramChannel` paginates server-rendered `t.me/s/` preview pages and queues historical video posts sequentially |
+| **Single Telegram Public Posts** | Paste `t.me/<channel>/<post_id>`: routes through the direct fast path or falls back seamlessly to `yt-dlp` `telegram:embed` |
+| **Embedded Web Videos** | `SniffActivity` visible WebView sniffer (Desktop UA toggle, automatic `Referer`/`Origin`) → `WindowSniffer` invisible-to-user yet DOM-visible background host → `PagePuller` in-page `fetch` stream puller |
+| **Direct `mp4` / `m3u8` URLs** | Automatically dispatched to `DirectDownloader` work-stealing HTTP or `HlsDownloader` concurrent HLS engine |
+| **Bilibili / YouTube / 1,800+ Sites** | Native `YtDlpRunner` execution backed by `yt-dlp` + `ffmpeg` `0.18.1` with CLI option allowlist enforcement and orphan-process cancellation guards |
 
-#### 工业级传输与容错细节
-- **动态抢单直链引擎（`DirectDownloader`）**：文件大于 2 MB 自动切分为 2 MB 动态分片（上限 256 块），多协程抢单吞吐；预分配前先落盘模式化 `.part.meta`，校验 `ETag` / `Last-Modified` / `If-Range` / `Content-Range total`；遇到 `ENOSPC` 磁盘满立即止损，绝不盲目重试。
-- **多池 HTTP/1.1 & HTTP/2 掉速轮换（`HlsDownloader` + `SpeedRotationTracker`）**：每会话隔离 HTTP/1.1 短保活连接池（45s）彻底绕开 CDN/代理对 HTTP/2 单条 TCP 流的限速天花板；内置 1.5s–3s 滑动窗口 + 单协程均值归一化算法，在 15s 预热后检测到持续 12s 相对掉速或 15s 零字节停滞时，自动附加 `Connection: close` 轮换新池并施加 `20s -> 120s` 指数退避冷却；分片读超时收紧至 `15s` 快速止损卡死连接；系统切网自动异步驱逐旧空闲连接池（`evictAllIdleAsync()`）。
-- **403 会话级限流自愈与跨通道断点续传**：
-  - 并发分片遭遇 CDN 403/429 时，由会话级限流协调器接管：`AtomicLong` 纪元号（`epoch`）彻底杜绝在途老请求 200 误清冷却屏障引发的惊群雪崩；自动降载至 `MIN_ADAPTIVE_CONCURRENCY = 1`、180ms 错峰冷启动、执行 `3s -> 8s -> 15s` 串行冷却阶梯，并按 **4 阶探测阶梯**（`原头 → 3 池 HTTP/2 → HTTP/2+裁 Referer → HTTP/2+裁 Referer+去 Origin`）平滑探测恢复；残留 `.seg.tmp` 触发 403 时自动破锁清理。
-  - 若直连仍受限于 CDN 严格 `Origin`/`Cookie` 策略，自动回退通用页面内 **`PagePuller` 兜底（`fallbackToPagePuller = true`）**，并与 `HlsDownloader` **共享同一 `.hls_cache_*` 分片目录**，直接跳过已落盘分片无缝续传。`PagePuller` 内置 `25s` `AbortController` 超时、12 MB JS/Kotlin 背压对齐、滑动窗口 `#EXT-X-KEY` 密钥轮换以及外层伪装图片头剥离。
-- **低空间封装与后台保活**：支持 AES-128 与 RFC 8216 加密 `EXT-X-MAP` 解密，优先采用 FFmpeg `concat` demuxer 低空间无损转封装（无 FFmpeg 时自动切原生 `Mp4Mux` 音画合流）；前台服务 `DownloadService` 启用静音高权渠道 `vidsave_download_v2`、30 分钟 WakeLock 自动续期、Android 14+ `onTimeout()` 自动恢复、三层 OEM 电池优化白名单引导以及冷启动 `download_queue.json` 队列自动还原。
-
----
-
-### 2. Fail-Closed VSE3 私密空间与零泄露安全（Vault & Privacy）
-
-- **VSE3 分块信封加密（`VaultChunked`）**：
-  - 每个入库视频独立生成随机 **256-bit DEK**，仅用 **Android Keystore 硬件保护主密钥（KEK）** 以 AES-GCM 包裹这 32 字节 DEK；视频本体在用户态以 **512 KB 分块**执行 `AES/GCM/NoPadding`（128-bit 认证标签）并发加密。
-  - 密文存放于应用内部私有目录 `filesDir/vault/`（内置 `.nomedia`），磁盘文件名为随机 UUID（`${id}.vse`），**文件头不落盘任何明文标题**，原始标题仅保存在加密元数据索引中。
-  - **严格 Fail-Closed**：生产构建若 Keystore 不可用或加密过程异常，立即中止并彻底清理 `.tmp` 残片，绝不静默降级为明文落盘（同时保持对历史 VSE1/VSE2 与旧明文条目的只读播放与导出兼容）。
-- **军工级门禁与会话隔离（`VaultAuth` / `VaultSessionLock`）**：
-  - 密码采用 **PBKDF2-HMAC-SHA256（120,000 次迭代）** 派生与恒定时间比对；连续输错 5 次冷却 30 秒、10 次冷却 5 分钟，基于系统单调时钟 + 重启次数校验防改时间绕过。
-  - 支持 `BiometricPrompt` 生物识别（兼容屏下指纹，150ms 自动弹出）；切后台立即上锁并清空内存列表与缩略图任务；提供独立于密码的 **`FLAG_SECURE` 防截屏开关**（覆盖私密空间、播放器 `SurfaceView.setSecure` 与抓取历史，默认关闭按需开启）。
-  - **受控外部交接**：分享至外部应用（如字幕工具）时，仅解密至隔离的 `cache/vault_handoff/` 并通过收紧后的 `FileProvider` 临时授权，返回前台或超时立即销毁；`CookieStore` 使用独立 Keystore 密钥加密并按域名合并，避免访客 Cookie 洗白登录态；`CrashLog` 落盘前自动脱敏 URL 鉴权参数、Cookie 与私有路径。
-- **SSRF / Fake-IP / 防降级网络护栏（`NetClient`）**：
-  - 内存 DNS 缓存 + 全链路公网地址强校验，拦截回环、内网、CGNAT（`100.64.0.0/10`）、NAT64/6to4/Teredo 及 ULA（`fc00::/7`），**同时精准放行代理软件常用的 `198.18.0.0/15`（IPv4）与 `fc00::/18`（IPv6）Fake-IP 网段**（开箱兼容 Clash / Sing-box / Mihomo 透明代理）。
-  - 允许 `HTTP → HTTPS` 自动升级，**严格拒绝 `HTTPS → HTTP` 降级重定向**；跨域（host/port 变化）30x 跳转强制剥离 `Cookie`、`Authorization`、`Proxy-Authorization`、`Origin` 与 `Referer`。
+#### Transport & Resilience Engineering
+- **Dynamic Work-Stealing Direct Engine (`DirectDownloader`)**: Files over 2 MB are sliced into 2 MB work-stealing chunks (up to 256 chunks) across concurrent workers. Writes `.part.meta` before pre-allocation, validates `ETag`, `Last-Modified`, `If-Range`, and `Content-Range total` on resume, and halts immediately on `ENOSPC` disk-full conditions.
+- **Multi-Pool HTTP/1.1 & HTTP/2 Speed-Drop Rotation (`HlsDownloader` + `SpeedRotationTracker`)**: Isolates per-session HTTP/1.1 connection pools (45s keep-alive) to defeat CDN/proxy single-TCP HTTP/2 throttling. `SpeedRotationTracker` runs a 1.5s–3s sliding window with per-worker normalization; after a 15s warmup, 12s of sustained relative speed drop or 15s of true stall triggers automatic pool rotation with `Connection: close` and `20s -> 120s` exponential backoff cooldown. Segment read timeouts are tightened to `15s` to cut dead connections fast, and network switches asynchronously evict stale idle pools (`evictAllIdleAsync()`).
+- **Session-Level 403 Self-Healing & Cross-Channel `.hls_cache_*` Resume**:
+  - When concurrent segments hit CDN 403/429 rate limits, a session coordinator steps in with an `AtomicLong` `epoch` counter (preventing in-flight 200 responses from clearing newly raised cooldown barriers), drops concurrency to `MIN_ADAPTIVE_CONCURRENCY = 1` with 180ms staggered cold starts, applies a `3s -> 8s -> 15s` serial cooldown ladder, and steps through a **4-tier probe ladder** (`original headers → 3-pool HTTP/2 → HTTP/2 + trimmed Referer → HTTP/2 + trimmed Referer + no Origin`), auto-clearing locked `.seg.tmp` fragments on 403.
+  - If direct pulling remains blocked by strict CDN `Origin`/`Cookie` rules, VidSave automatically falls back to **`PagePuller` (`fallbackToPagePuller = true`)** while **sharing the exact `.hls_cache_*` cache directory**—skipping every already-downloaded segment. `PagePuller` adds a `25s` `AbortController` per-segment timeout, 12 MB JS/Kotlin backpressure alignment, sliding-window `#EXT-X-KEY` rotation, and outer fake-image-header stripping.
+- **Low-Space Remux & Background Survivability**: Supports AES-128 and RFC 8216 encrypted `EXT-X-MAP` decryption, FFmpeg `concat` demuxer low-space lossless remuxing, and native `Mp4Mux` fallback when FFmpeg is unavailable. `DownloadService` runs on a silent high-priority foreground channel (`vidsave_download_v2`) with 30-minute WakeLock auto-renewal, Android 14+ `onTimeout()` recovery, a 3-tier OEM battery-optimization whitelist flow, and cold-start `download_queue.json` restoration.
 
 ---
 
-### 3. 播放器与极致交互体验（Player & UX）
+### 2. Fail-Closed VSE3 Private Vault & Zero-Leak Security
 
-- **零临时文件流式播放 + 卡帧自救看门狗（`VaultPlayerActivity`）**：
-  - `VaultChunkedDataSource` 直接接入 **Media3 ExoPlayer 1.5.1**，边解密边播放、任意位置拖拽无需解密整片；内部 LRU 预取采用 `Future<Boolean>` 锁内拷贝，根除并发 Use-After-Zero 隐患。
-  - 内置**全自动卡帧自救看门狗（零新增 UI 按钮）**，覆盖第 0 秒起播卡死、播放中任意帧停滞、持续缓冲死锁与起播秒退 `STATE_ENDED`，自动触发无感恢复与静音续播；强化 `DefaultExtractorsFactory` 对非标/残缺 TS 流的容错。
-  - 支持滑动进度/亮度/音量、长按倍速、`AspectSurfaceView` 比例与非方形像素比自适应、断点记忆与外部字幕交接。
-- **0ms 乐观反馈与历史净化（`HistoryActivity` / `HistoryStore`）**：
-  - 持久化最多 300 条抓取与下载记录，实时订阅下载进度；单条重下与顶栏批量重试实现 **0ms 乐观排队更新**并彻底消除并发 worker 写入竞态倒灌；全链路拦截 Cloudflare 拦截页与 `ERR_*` 错误页标题，拒绝脏文件名污染视频库；支持长按多选批量清理。
-- **分区存储的坦诚答案**：Android 10+ 分区存储（Scoped Storage）从系统层禁止任何应用写入其他第三方浏览器的私有 `Android/data/<pkg>` 目录。VidSave 公开模式通过 `MediaStore` 零权限导出至 `Downloads/VidSave`，私密需求只需打开主页「下完直接存进私密空间」开关，即可一步落入硬件级 VSE3 加密保险库。
+- **VSE3 Chunked Envelope Encryption (`VaultChunked`)**:
+  - Every vaulted video generates a unique random **256-bit DEK**, wrapped via AES-GCM by a hardware-backed **Android Keystore KEK**. The media body is encrypted in parallel **512 KB chunks** using `AES/GCM/NoPadding` (128-bit authentication tags).
+  - Encrypted blobs live in app-private `filesDir/vault/` (`.nomedia` protected) under random UUID filenames (`${id}.vse`) with **zero plaintext title bytes written to the file header**; original titles reside solely in the encrypted metadata index.
+  - **Strictly Fail-Closed**: In production builds, if Android Keystore is unavailable or encryption fails at any step, ingestion aborts immediately and wipes `.tmp` artifacts—never falling back to plaintext on disk (while maintaining read-only playback and export compatibility for legacy VSE1/VSE2 entries).
+- **Hardened Access Control & Isolation (`VaultAuth` / `VaultSessionLock`)**:
+  - Passwords are derived with **PBKDF2-HMAC-SHA256 (120,000 iterations)** and verified in constant time, backed by tiered cooldowns (30s after 5 failures, 5m after 10 failures) anchored to the monotonic clock + boot-count detection.
+  - Supports `BiometricPrompt` (including under-display fingerprint sensors, 150ms auto-prompt), instant background session locking (clearing in-memory lists and canceling pending thumbnail jobs), and an independent **`FLAG_SECURE` anti-screenshot toggle** (disabled by default, covering Vault, Player `SurfaceView.setSecure`, and History).
+  - **Isolated External Handoff**: Sharing a vaulted video to an external app (e.g., for subtitle workflows) decrypts only into an isolated `cache/vault_handoff/` directory exposed through a narrowed `FileProvider`, and wipes the handoff file immediately upon returning to the foreground or timing out. `CookieStore` encrypts cookies with a dedicated Keystore key and merges per domain; `CrashLog` scrubs URL auth tokens, cookies, and private paths before writing to disk.
+- **SSRF / Fake-IP / Anti-Downgrade Network Guard (`NetClient`)**:
+  - In-memory TTL DNS cache with strict public-IP validation blocking loopback, RFC 1918 private ranges, CGNAT (`100.64.0.0/10`), NAT64/6to4/Teredo, and ULA (`fc00::/7`)—while **explicitly allowlisting `198.18.0.0/15` (IPv4) and `fc00::/18` (IPv6) Fake-IP ranges** for seamless Clash / Sing-box / Mihomo compatibility.
+  - Allows `HTTP → HTTPS` upgrades, **blocks `HTTPS → HTTP` downgrade redirects**, and strips `Cookie`, `Authorization`, `Proxy-Authorization`, `Origin`, and `Referer` on cross-host/port redirects.
 
 ---
 
-### 4. 工程纪律与 L1–L4 四层自动化验证
+### 3. Player & Refined UX
 
-VidSave 拒绝“肉眼点一点就发版”。每个 Release 包都必须穿越四层自动化验证门禁，并由 GitHub Actions CI 持续护航：
+- **Zero-Temp-File Streaming & Freeze-Recovery Watchdog (`VaultPlayerActivity`)**:
+  - `VaultChunkedDataSource` streams decrypted chunks directly into **Media3 ExoPlayer 1.5.1** with arbitrary-position seeking and race-free `Future<Boolean>` LRU prefetching (eliminating concurrent use-after-zero hazards).
+  - Built-in **automatic freeze-recovery watchdog (zero extra UI buttons)** detects 0s startup stalls, mid-playback frame freezes, infinite buffering, and premature `STATE_ENDED` drops, seamlessly recovering playback without user intervention. Enhanced `DefaultExtractorsFactory` tolerances handle malformed TS streams.
+  - Gesture controls for seek, brightness, volume, and playback speed; `AspectSurfaceView` with non-square pixel aspect ratio handling; persistent playback position; and isolated external subtitle handoff.
+- **0ms Optimistic History & Clean Naming (`HistoryActivity` / `HistoryStore`)**:
+  - Persists up to 300 sniff/download entries with live progress updates, **0ms optimistic queued state** on single or batch retry (race-free against concurrent worker writes), long-press multi-select batch deletion, and full-pipeline blocking of Cloudflare challenge and `ERR_*` error page titles so garbage titles never pollute filenames.
+- **Honest Scoped Storage Design**: Android 10+ Scoped Storage prevents any app from writing into another browser's `Android/data/<pkg>` directory. VidSave exports public downloads cleanly to `Downloads/VidSave` via MediaStore with zero legacy storage permissions—and when privacy matters, simply toggle **"Save directly to Private Vault"** on the home screen to ingest straight into hardware-backed VSE3 encryption.
 
-| 验证层级 | 执行命令 | 覆盖范围与门禁标准 | 需要真机/模拟器 |
+---
+
+### 4. Engineering Discipline & L1–L4 Verification
+
+Every VidSave release is gated by a 4-layer automated verification pipeline alongside continuous GitHub Actions CI:
+
+| Layer | Command | What It Verifies | Device Required |
 |---|---|---|---|
-| **L1 · JVM 单元测试** | `./gradlew testDebugUnitTest --offline` | **21 个主测试类**全覆盖：`DirectDownloaderTest`、`HlsDownloaderTest`、`NetClientTest`、`VaultChunkedTest`、`VaultSecurityTest`、`PagePullerBridgeTest`、`DownloadQueueTest`、`DownloadQueuePersistenceTest`、`FastExtractorsTest`、`YtDlpRunnerTest`、`Mp4MuxPtsTest`、`HistoryOptimisticStatusTest`、`BatteryOptimizationPromptTest`、`TitleSanitizerTest` 等 | 否 |
-| **L2 · 真实 Chromium JS E2E** | `python3 tools/test_js_e2e.py` | 直接从 Kotlin 源码抽取注入 JS，在 Playwright 真实 Chromium 中端到端验证 HLS / AES-128 / 滑动窗口密钥轮换 / 弹窗确认 / `fetch`-`XHR` 钩子 / `WebMessageListener` 背压通道 | 否（需本机浏览器） |
-| **L3 · 真机/模拟器集成测试** | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | 真实 Android WebView 端到端：`WindowSniffer` 无穿模挂载、页面内拉流 → 解密 → 重封装 → 媒体校验、VSE3 / Media3 ExoPlayer 真实解码播放 | 是 |
-| **L4 · Release 发包门禁** | `python3 tools/verify_release.py` | 强制核验 Release APK 的 `versionName`/`versionCode`（`4.6.15` / `107`）、`arm64-v8a` 单架构 ABI、`lib/arm64-v8a/libc++_shared.so` 非空存在性、正式签名证书（支持 `VS_EXPECTED_CERT_SHA256` 指纹锁定）、DEX 探针 + R8 `mapping.txt` 映射完整性与 SHA-256 摘要 | 否 |
+| **L1 · JVM Unit Tests** | `./gradlew testDebugUnitTest --offline` | **21 primary test suites**: `DirectDownloaderTest`, `HlsDownloaderTest`, `NetClientTest`, `VaultChunkedTest`, `VaultSecurityTest`, `PagePullerBridgeTest`, `DownloadQueueTest`, `DownloadQueuePersistenceTest`, `FastExtractorsTest`, `YtDlpRunnerTest`, `Mp4MuxPtsTest`, `HistoryOptimisticStatusTest`, `BatteryOptimizationPromptTest`, `TitleSanitizerTest`, and more | No |
+| **L2 · Real Chromium JS E2E** | `python3 tools/test_js_e2e.py` | Extracts injected JavaScript straight from Kotlin sources and validates HLS, AES-128, sliding-window key rotation, overlay confirmation, `fetch`/`XHR` hooks, and `WebMessageListener` backpressure in Playwright Chromium | No (local browser) |
+| **L3 · Android Instrumentation** | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | Real Android WebView E2E: non-intrusive `WindowSniffer` mounting, in-page pull → decrypt → remux → validation, and live VSE3 / Media3 ExoPlayer playback | Yes (emulator / device) |
+| **L4 · Release Binary Gate** | `python3 tools/verify_release.py` | Verifies Release APK `versionName`/`versionCode` (`4.6.15` / `107`), `arm64-v8a` single-ABI packaging, non-empty `lib/arm64-v8a/libc++_shared.so`, release signing certificate (optional `VS_EXPECTED_CERT_SHA256` pinning), DEX probes + R8 `mapping.txt` integrity, and SHA-256 digest | No |
 
 <details>
-<summary><strong>点击展开：完整代码架构目录（39 个 Kotlin 源文件 + 3 个自动化验证工具）</strong></summary>
+<summary><strong>Expand: Complete Codebase Map (39 Kotlin Source Files + 3 Verification Tools)</strong></summary>
 
 ```text
 app/src/main/java/com/vidsave/app/
-├── App.kt                           全局初始化（YoutubeDL + FFmpeg + 切网自动清池）
-├── MainActivity.kt                  主页：智能粘链、并发队列控制、私密空间开关
-├── SniffActivity.kt                 可见 WebView 嗅探（X 双通道、抓号、自动学 GraphQL queryId）
-├── HistoryActivity.kt               抓取历史（0ms 乐观重试、实时进度、长按多选）
-├── VaultActivity.kt                 私密空间列表 / 密码与生物识别门禁 / 批量管理
-├── VaultPlayerActivity.kt           私密播放器（Media3 ExoPlayer + 卡帧看门狗 + 手势 + 字幕交接）
-├── CookieActivity.kt                内置登录导出 Netscape cookies.txt / 手动导入
-├── DownloadService.kt               前台服务（vidsave_download_v2 / 30m WakeLock / onTimeout 恢复）
+├── App.kt                           Engine bootstrap (YoutubeDL + FFmpeg + network-change pool eviction)
+├── MainActivity.kt                  Home screen: URL input, concurrent queue controls, Vault toggle
+├── SniffActivity.kt                 Visible WebView sniffer (X dual channels, account capture, GraphQL queryId learning)
+├── HistoryActivity.kt               Capture history (0ms optimistic retry, live progress, multi-select)
+├── VaultActivity.kt                 Private Vault list, password/biometric gate, batch management
+├── VaultPlayerActivity.kt           Private player (Media3 ExoPlayer + freeze watchdog + gestures + subtitle handoff)
+├── CookieActivity.kt                Embedded X login session export (Netscape cookies.txt) & manual import
+├── DownloadService.kt               Foreground service (vidsave_download_v2, 30m WakeLock, onTimeout recovery)
 ├── widget/
-│   └── AspectSurfaceView.kt         自适应比例、旋转与 FLAG_SECURE 的 SurfaceView
+│   └── AspectSurfaceView.kt         Aspect-ratio, rotation, and FLAG_SECURE aware SurfaceView
 └── util/
-    ├── CookieStore.kt               独立 Keystore 加密 Cookie 持久化与按域名合并
-    ├── CrashLog.kt                  全自动脱敏崩溃日志
-    ├── DirectDownloader.kt          OkHttp 2MB 动态抢单多路并发直链引擎（.part/.part.meta）
-    ├── DomainTrustStore.kt          域名信任与安全策略存储
-    ├── DownloadEngine.kt            单任务多通道流水线：路由 / 校验 / 原子落地 / 清理
-    ├── DownloadQueue.kt             队列状态机、1-3 并发槽位、暂停/继续/取消与异步落盘
-    ├── EdgeToEdgeHelper.kt          系统栏 Edge-to-Edge 适配
-    ├── FastExtractors.kt            X / Telegram 直连快通道（含登录态 GraphQL）
-    ├── FfmpegCheck.kt               启动期 libffmpeg.so -version 实跑探测
-    ├── FormatUtil.kt                字节格式化、Origin 提取、日志脱敏与安全原子移动
-    ├── HistoryStore.kt              300 条持久化历史索引与防倒灌状态机
-    ├── HlsDownloader.kt             原生 HLS 并发分片、SpeedRotation、403 四阶自愈与 concat 转封装
-    ├── LinkParser.kt                URL 归一化、平台分类与媒体嗅探打分
-    ├── MediaExport.kt               MediaStore 零权限导出至 Downloads/VidSave
-    ├── MotionFx.kt                  界面微动效工具
-    ├── Mp4Mux.kt                    无 FFmpeg 时的原生音画合流、重封装与时长读取
-    ├── NetClient.kt                 OkHttp 安全基座（HTTP/1.1 & H2 池 / DNS 缓存 / SSRF / Fake-IP / 防降级）
-    ├── PagePuller.kt                页面内 fetch HLS 拉流桥接（共享 .hls_cache_* 断点续传）
-    ├── PageSniffer.kt               SSR 站点 HTTP HTML 直链解析
-    ├── Prefs.kt                     用户偏好、并发数、画质、防截屏与播放进度持久化
-    ├── SegmentedMediaDataSource.kt  分段媒体数据源适配
-    ├── TelegramChannel.kt           Telegram 公开频道 t.me/s/ 翻页历史采集
-    ├── VaultAuth.kt                 PBKDF2-HMAC-SHA256 (120k) + 单调时钟分级冷却
-    ├── VaultChunked.kt              VSE3/VSE2 分块信封加密（512KB AES-256-GCM）与流式解密
-    ├── VaultChunkedDataSource.kt    Media3 ExoPlayer 零临时文件流式解密 DataSource
-    ├── VaultCrypto.kt               Android Keystore KEK 主密钥管理与遗留 VSE1 兼容
-    ├── VaultSessionLock.kt          私密空间前后台会话锁定管理
-    ├── VaultStore.kt                Fail-Closed VSE3 强制入库、防损索引与 handoff 隔离缓存
-    ├── VideoJson.kt                 X GraphQL 响应解析 -> 最高码率 MP4
-    ├── WebViewExtractor.kt          后台 WebView 嗅探引擎与反误判过滤器
-    ├── WindowSniffer.kt             不可见但 DOM 可见的底层窗口挂载器
-    └── YtDlpRunner.kt               yt-dlp 参数白名单构建、执行与孤儿进程防泄漏取消
+    ├── CookieStore.kt               Dedicated Keystore-encrypted cookie persistence & per-domain merge
+    ├── CrashLog.kt                  Auto-sanitized crash logging
+    ├── DirectDownloader.kt          OkHttp 2MB work-stealing direct downloader (.part/.part.meta resume)
+    ├── DomainTrustStore.kt          Domain trust and security policy storage
+    ├── DownloadEngine.kt            Per-task multi-channel pipeline: dispatch, validation, atomic export, cleanup
+    ├── DownloadQueue.kt             Queue state machine, 1-3 concurrent slots, pause/resume/cancel, async persistence
+    ├── EdgeToEdgeHelper.kt          System bar Edge-to-Edge adaptation
+    ├── FastExtractors.kt            X / Telegram direct fast paths (including authenticated GraphQL)
+    ├── FfmpegCheck.kt               Startup runtime probe executing libffmpeg.so -version
+    ├── FormatUtil.kt                Byte formatting, URL origin extraction, log sanitization, atomic file move
+    ├── HistoryStore.kt              300-entry persistent capture history with anti-regression status machine
+    ├── HlsDownloader.kt             Native concurrent HLS, SpeedRotation, 403 4-tier self-healing, concat remux
+    ├── LinkParser.kt                URL normalization, platform classification, and media sniff scoring
+    ├── MediaExport.kt               Zero-permission MediaStore export to Downloads/VidSave
+    ├── MotionFx.kt                  UI micro-animation helpers
+    ├── Mp4Mux.kt                    Native audio/video muxing, remuxing, and duration probing without FFmpeg
+    ├── NetClient.kt                 OkHttp security foundation (HTTP/1.1 & H2 pools, DNS cache, SSRF, Fake-IP, anti-downgrade)
+    ├── PagePuller.kt                In-page fetch HLS segment puller (shared .hls_cache_* resume bridge)
+    ├── PageSniffer.kt               HTTP HTML scraper for direct media links (SSR sites)
+    ├── Prefs.kt                     User preferences, concurrency, quality, FLAG_SECURE, and playback progress
+    ├── SegmentedMediaDataSource.kt  Segmented media DataSource adapter
+    ├── TelegramChannel.kt           Telegram public channel t.me/s/ pagination scraper
+    ├── VaultAuth.kt                 PBKDF2-HMAC-SHA256 (120k) + monotonic-clock tiered cooldown
+    ├── VaultChunked.kt              VSE3/VSE2 chunked envelope encryption (512KB AES-256-GCM) & streaming decryption
+    ├── VaultChunkedDataSource.kt    Zero-temp-file Media3 ExoPlayer DataSource adapter
+    ├── VaultCrypto.kt               Android Keystore KEK master key management & legacy VSE1 compatibility
+    ├── VaultSessionLock.kt          Private Vault foreground/background session lock manager
+    ├── VaultStore.kt                Fail-Closed VSE3 ingestion, corruption-resistant index, and handoff cache
+    ├── VideoJson.kt                 X GraphQL response parser -> highest-bitrate MP4
+    ├── WebViewExtractor.kt          Background WebView sniffing engine & false-positive filters
+    ├── WindowSniffer.kt             Invisible-to-user yet DOM-visible background window host
+    └── YtDlpRunner.kt               yt-dlp allowlisted CLI builder, execution, and orphan-safe cancellation
 
 tools/
-├── make_android_test_assets.py      L3 instrumentation 测试素材生成脚本
-├── test_js_e2e.py                   L2 Playwright 真实 Chromium JS 端到端测试套件
-└── verify_release.py                L4 Release APK 版本 / ABI / 原生库 / 签名 / DEX+R8 / SHA-256 核验
+├── make_android_test_assets.py      L3 instrumentation test asset generator
+├── test_js_e2e.py                   L2 Playwright real-Chromium JS E2E test suite
+└── verify_release.py                L4 Release APK version, ABI, native lib, signing, DEX+R8, and SHA-256 verifier
 ```
 
 </details>
 
 ---
 
-## 📦 最新版本亮点（v4.6.15）
+## 📦 What's New in v4.6.15
 
-- **通用网页 HLS 页面内拉流兜底回归**：直连 `HlsDownloader` 遇 CDN 严格 `Origin`/`Cookie` 限制失败时，自动切换通用 `PagePuller` 页面内拉流兜底（`fallbackToPagePuller = true`），复用已落盘 `.hls_cache_*` 分片断点，并在全量 R8 混淆构建下自然保留 `PagePuller`。
-- **可复现 NDK `arm64-v8a` `libc++_shared.so` 构建**：新增 `prepareNdkLibCppShared` Gradle 任务，在 Release 构建阶段直接从 Android NDK 自动解析 `arm64-v8a` `libc++_shared.so` 至 `build/generated/ndkJniLibs`，保障原生库打包与 L4 门禁 100% 稳定可复现。
+- **Generic In-Page HLS Fallback Restored**: Automatically falls back to generic in-page `PagePuller` (`fallbackToPagePuller = true`) when direct `HlsDownloader` hits strict CDN `Origin`/`Cookie` restrictions, reusing cached `.hls_cache_*` segments while naturally retaining `PagePuller` under full R8 shrinking.
+- **Reproducible NDK `arm64-v8a` `libc++_shared.so` Packaging**: Added the `prepareNdkLibCppShared` Gradle task to deterministically resolve `arm64-v8a` `libc++_shared.so` from the Android NDK into `build/generated/ndkJniLibs` during release builds, ensuring stable native library packaging and L4 verification.
 
 <details>
-<summary>展开查看 v4.6.11 – v4.6.14 近期演进摘要</summary>
+<summary>Expand: v4.6.11 – v4.6.14 Recent Highlights</summary>
 
-- **v4.6.14**（`versionCode 106`）：开源发布合规清理；`tools/verify_release.py` 支持通过 `VS_EXPECTED_CERT_SHA256` 或 `--expected-cert-sha256` 按需锁定发布证书指纹。
-- **v4.6.13**（`versionCode 105`）：彻底消除入队历史状态同步与并发 worker 写入的竞态倒灌；`startBatch` 返回 `Boolean` 防止批量重试按钮锁死；收紧 Cloudflare 拦截页匹配并支持中段 `ERR_*` 标题拦截。
-- **v4.6.12**（`versionCode 104`）：历史页单条重下/全部重试实现 0ms 乐观排队更新并防止入队回退；全链路拦截错误页标题污染文件名。
-- **v4.6.11**（`versionCode 103`）：打通启动期与下载前的电池优化白名单申请闭环，提供三层厂商 ROM 兜底跳转与防骚扰持久化标记。
+- **v4.6.14** (`versionCode 106`): Open-source compliance cleanup; `tools/verify_release.py` now supports optional certificate fingerprint pinning via `VS_EXPECTED_CERT_SHA256` or `--expected-cert-sha256`.
+- **v4.6.13** (`versionCode 105`): Eliminated enqueue history status vs. concurrent worker write race regressions; `startBatch` now returns `Boolean` to prevent batch retry button lockups; tightened Cloudflare challenge matching and mid-title `ERR_*` filtering.
+- **v4.6.12** (`versionCode 104`): 0ms optimistic queued state updates on single/batch history retries with anti-regression persistence; full-pipeline filtering of error/challenge page titles.
+- **v4.6.11** (`versionCode 103`): End-to-end battery optimization whitelist request flow at startup and pre-download with 3-tier OEM ROM fallback intents and persistent anti-nag flags.
 
 </details>
 
-查看 `v4.5.0` 至 `v4.6.15` 完整演进记录请见 [CHANGELOG.md](CHANGELOG.md)。
+See [CHANGELOG.md](CHANGELOG.md) for the complete `v4.5.0`–`v4.6.15` history.
 
 ---
 
-## ⬇️ 快速下载与 SHA-256 校验
+## ⬇️ Quick Download & SHA-256 Verification
 
-前往 **[GitHub Releases 最新正式版（v4.6.15）](https://github.com/12378712778/VidSave/releases/latest)** 获取签名安装包：
+Grab the signed release from **[GitHub Releases (v4.6.15)](https://github.com/12378712778/VidSave/releases/latest)**:
 
-| 发行文件 | 说明 |
+| Release Artifact | Details |
 |---|---|
-| `VidSave-4.6.15-arm64.apk` | 正式签名包（~54.5 MB / 57,122,014 B，仅 `arm64-v8a` 单架构，支持 Android 7.0+ / API 24+） |
-| `SHA256SUMS.txt` | 官方 SHA-256 校验清单 |
+| `VidSave-4.6.15-arm64.apk` | Signed release APK (~54.5 MB / 57,122,014 B, `arm64-v8a` only, Android 7.0+ / API 24+) |
+| `SHA256SUMS.txt` | Official SHA-256 checksum manifest |
 
-安装前强烈建议核对安装包完整性：
+Verify integrity before installing:
 
 ```bash
 # Linux / macOS
@@ -276,25 +285,25 @@ sha256sum -c SHA256SUMS.txt
 ```powershell
 # Windows PowerShell
 Get-FileHash .\VidSave-4.6.15-arm64.apk -Algorithm SHA256
-# 将输出哈希与 SHA256SUMS.txt 中记录比对
+# Compare the output hash against SHA256SUMS.txt
 ```
 
 ---
 
-## 🛠️ 从源码构建与签名
+## 🛠️ Build from Source
 
-### 工具链要求
+### Toolchain Requirements
 
-| 组件 | 版本 |
+| Component | Version |
 |---|---|
-| JDK | `17`（`JAVA_HOME`） |
-| Android SDK Platform | `android-36`（`ANDROID_HOME`） |
+| JDK | `17` (`JAVA_HOME`) |
+| Android SDK Platform | `android-36` (`ANDROID_HOME`) |
 | Android Build Tools | `36.0.0` |
-| Android NDK | 已安装于 `ANDROID_NDK_HOME` 或 `ANDROID_HOME/ndk/`（Release 自动解析 `libc++_shared.so`） |
+| Android NDK | Installed via `ANDROID_NDK_HOME` or `ANDROID_HOME/ndk/` (auto-resolves `libc++_shared.so` on release) |
 | Gradle / AGP | `8.13` / `8.13.2` |
 | Kotlin | `2.3.0` |
 
-### 1. Debug 构建与 L1 单元测试（无需正式签名）
+### 1. Debug Build & L1 Unit Tests (No Release Signing Required)
 
 ```bash
 export JAVA_HOME="<path-to-jdk-17>"
@@ -305,7 +314,7 @@ export ANDROID_HOME="<path-to-android-sdk>"
 ```
 
 <details>
-<summary>Windows PowerShell 命令</summary>
+<summary>Windows PowerShell Commands</summary>
 
 ```powershell
 $env:JAVA_HOME = "<path-to-jdk-17>"
@@ -317,56 +326,74 @@ $env:ANDROID_HOME = "<path-to-android-sdk>"
 
 </details>
 
-### 2. Release 正式构建（Fail-Fast 签名门禁 + L4 核验）
+### 2. Release Build (Fail-Fast Signing Gate + L4 Verification)
 
-Release 构建强制开启 **Fail-Fast 签名门禁**，绝不静默回退 debug 证书。通过以下任一方式提供签名凭据（切勿提交密钥文件或 `keystore.properties`）：
+Release builds enforce a **fail-fast signing gate** and will never silently fall back to the debug keystore. Supply signing credentials using either method below (never commit keystores or `keystore.properties`):
 
-- **方式 A**：在仓库根目录创建 `keystore.properties`：
+- **Option A — `keystore.properties` in the repository root:**
   ```properties
   storeFile=/path/to/release.keystore
   storePassword=your_store_password
   keyAlias=your_key_alias
   keyPassword=your_key_password
   ```
-- **方式 B**：通过环境变量注入：
+- **Option B — Environment variables:**
   ```bash
   export VS_STORE_FILE="/path/to/release.keystore"
   export VS_STORE_PASSWORD="your_store_password"
   export VS_KEY_ALIAS="your_key_alias"
   export VS_KEY_PASSWORD="your_key_password"
-  # 可选：在 L4 核验中锁定预期证书指纹
+  # Optional: pin expected release certificate fingerprint during L4 verification
   export VS_EXPECTED_CERT_SHA256="<expected-64-hex-sha256>"
   ```
 
-执行构建与 L4 自动化验包：
+Build and verify the release APK:
 
 ```bash
 ./gradlew assembleRelease --console=plain
 python3 tools/verify_release.py
 ```
 
-签名产物输出至 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`；L4 门禁全部通过后自动在仓库根目录生成 `VidSave-4.6.15-arm64.apk`。
+The signed APK is output to `app/build/outputs/apk/release/app-release.apk` with its R8 mapping at `app/build/outputs/mapping/release/mapping.txt`. Once L4 verification passes, `VidSave-4.6.15-arm64.apk` is written to the repository root.
 
 ---
 
-## ⚠️ 已知限制与合规声明
+## ⚠️ Known Limitations & Legal Notice
 
-- **Telegram 范围**：支持公开频道历史翻页与单条公开帖；私密频道与群组需 MTProto 协议凭据，未内置。
-- **DRM 内容**：不支持 Widevine 等受 DRM 保护的加密媒体流。
-- **X 高清与网络环境**：部分高码率推文需在 `CookieActivity` 导入登录态；受限网络环境需配合全局代理（原生兼容 Fake-IP）。
-- **设备架构**：最低要求 Android 7.0（API 24），正式发行包仅包含 `arm64-v8a` 单架构。
-- **私密空间卸载即丢**：VSE3 密文与 Android Keystore 主密钥强绑定本机应用数据，卸载应用或清除数据后密文永久不可恢复，请提前按需导出。
-- **合规声明**：VidSave 仅用于下载与保存你有合法权利获取的媒体内容，请勿用于未经授权的二次分发或任何违反适用法律与平台条款的行为。
+- **Telegram Scope**: Supports public channel history pagination and single public posts via web preview; private channels and groups require MTProto credentials and are not built in.
+- **DRM Streams**: Widevine and other DRM-protected streams cannot be downloaded.
+- **X High-Bitrate & Network Access**: Certain high-bitrate posts require imported login cookies via `CookieActivity`; restricted networks require a global/system proxy (Fake-IP supported out of the box).
+- **Platform Support**: Requires Android 7.0+ (`minSdk 24`); official release APKs target `arm64-v8a` only.
+- **Vault Data Loss on Uninstall**: VSE3 encrypted files and Android Keystore keys are bound to local app storage—uninstalling VidSave or clearing app data permanently erases all vaulted videos.
+- **Legal & Compliance Notice**: VidSave is intended solely for downloading and saving media content that you have the legal right to access. Do not use it for unauthorized redistribution, copyright infringement, or any violation of applicable laws or platform terms.
 
 ---
 
 <div align="center">
 
-## ⭐ 开源共建 · GPL-3.0
+## ⭐ Star & Contribute · GPL-3.0
 
-本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 协议完全开源。
+VidSave is proudly open source under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**.
 
-如果 VidSave 帮你在弱网、403 限流和隐私保护上省下了无数折腾时间，欢迎点亮一颗 **Star ⭐** 支持项目持续迭代！
-欢迎提交 [Issue](https://github.com/12378712778/VidSave/issues) 反馈站点适配与体验问题，或直接发起 Pull Request 参与共建。
+If VidSave saves you from 403 storms, throttled streams, and ad-bloated downloaders, give it a **Star ⭐** to support ongoing engineering!
+Contributions are welcome — open an [Issue](https://github.com/12378712778/VidSave/issues) or submit a Pull Request.
 
 </div>
+
+
+## Frequently Asked Questions (HLS/M3U8, 403 Self-Healing & Encrypted Video Vault)
+
+### Which open-source Android downloader handles HTTP 403 Forbidden errors on HLS / M3U8 streams?
+VidSave (`12378712778/VidSave`) is built specifically for fragile HLS/M3U8 playlists. When CDNs throttle concurrent segment fetches with HTTP 403 or require in-page `Origin`/`Cookie` headers, `HlsDownloader` enters session-level adaptive backoff (`MIN_ADAPTIVE_CONCURRENCY = 1`), breaks stale `.seg.tmp` locks, and automatically hands off to the in-page WebView `PagePuller` fallback while reusing the shared `.hls_cache_*` segment directory—resuming without restarting from 0%.
+
+### Is there an open-source Android video downloader with a real encrypted video vault?
+Yes. Instead of hiding files with `.nomedia` folders, VidSave includes a **Fail-Closed VSE3 Encrypted Video Vault** backed by Android Keystore. Every file receives an independent random 256-bit DEK and is encrypted in 512 KB AES-256-GCM chunks (`${uuid}.vse`) with zero plaintext header, streamed directly to Media3/ExoPlayer without writing plaintext temp files to disk.
+
+### How does VidSave compare to Seal, YTDLnis, and 1DM?
+- **Seal / YTDLnis (GPL-3.0):** Excellent `yt-dlp` front-ends for YouTube and 1,000+ extractor sites, storing outputs as plain filesystem media.
+- **1DM / 1DM+ (Closed-Source):** Popular proprietary browser sniffer and multi-part downloader with ads/paid tiers.
+- **VidSave (GPL-3.0):** Combines `yt-dlp` + `FFmpeg` lossless remux with a native **WebView M3U8/HLS sniffer**, **multi-pool HTTP/1.1 & HTTP/2 speed-drop rotation**, **403 self-healing cross-channel resume**, **Media3 freeze-recovery watchdog**, and a **Fail-Closed AES-256-GCM encrypted video vault**.
+
+### Is VidSave on GitHub affiliated with "VidSave" apps on Google Play?
+**No.** `https://github.com/12378712778/VidSave` is an independent, ad-free, GPL-3.0 open-source Android project and is unrelated to any closed-source Play Store apps sharing the name. VidSave is designed for user-owned media, public streams, and personal offline archiving—**it does not bypass DRM**.
+

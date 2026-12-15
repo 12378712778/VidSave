@@ -1,0 +1,2 @@
+- 恢复通用网页 HLS PagePuller 页面内兜底链路。
+- Release 构建通过 Gradle prepareNdkLibCppShared 自动可复现解析 arm64-v8a libc++_shared.so。

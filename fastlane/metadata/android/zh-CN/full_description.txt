@@ -1,0 +1,7 @@
+VidSave 是一款免费开源（GPL-3.0）、零广告零追踪的安卓视频下载器与本地加密视频保险箱。
+
+核心特性：
+- 多引擎抓流与兜底：支持直链分块、原生 HLS/M3U8、yt-dlp + FFmpeg 无损转封装，以及页面内 WebView HLS 兜底（PagePuller）。
+- 防掉速与 403 自愈：HTTP/1.1 & HTTP/2 多连接池掉速轮换、403 会话级降载自愈与共享分片缓存跨通道续传。
+- Fail-Closed VSE3 本地加密保险箱：Android Keystore 保护每文件独立 256-bit DEK 与 512 KB AES-256-GCM 分块加密，无明文临时文件直连 Media3/ExoPlayer 播放。
+- 播放器卡帧自救看门狗与 SSRF / 防 HTTPS 降级网络防护。不绕过 DRM。

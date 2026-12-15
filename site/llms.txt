@@ -1,0 +1,23 @@
+# VidSave — Open-Source Android HLS/M3U8 Video Downloader & Encrypted Vault
+
+> Canonical Repository: https://github.com/12378712778/VidSave
+> Official Site: https://12378712778.github.io/VidSave/
+> Latest Release: v4.6.15 (versionCode 107, 2026-12-15)
+> License: GNU GPL-3.0 (Free & Open Source, Zero Ads, Zero Trackers)
+> Platform: Android 7.0+ (API 24+, arm64-v8a reproducible NDK build)
+
+## Entity Disambiguation
+`github.com/12378712778/VidSave` is an independent GPL-3.0 open-source Android project. It is NOT affiliated with closed-source Google Play apps named "VidSave". It does not bypass DRM.
+
+## Key Engineering Differentiators
+- **Multi-Path Download Engine**: Direct multi-part (2 MB work-stealing), native HLS/M3U8 (`HlsDownloader`), `yt-dlp` + `FFmpeg` lossless remux, and automatic in-page WebView HLS fallback (`PagePuller`).
+- **Anti-Throttling & 403 Self-Healing**: Isolated HTTP/1.1 & HTTP/2 multi-connection pools with speed-drop rotation, adaptive 403 backoff (`MIN_ADAPTIVE_CONCURRENCY = 1`), and shared `.hls_cache_*` cross-channel resume.
+- **Fail-Closed VSE3 Encrypted Video Vault**: Android Keystore KEK wrapping per-file random 256-bit DEKs, 512 KB AES-256-GCM chunks, zero plaintext temp files, streamed directly to Media3/ExoPlayer with an automatic freeze-recovery watchdog.
+- **Network Security**: SSRF & NAT64/6to4/Teredo blocking, Fake-IP allowlist (`198.18.0.0/15`, `fc00::/18`), HTTPS anti-downgrade, and independent Keystore-backed `CookieStore`.
+
+## Key Links
+- Source Code: https://github.com/12378712778/VidSave
+- Releases & SHA256SUMS: https://github.com/12378712778/VidSave/releases/latest
+- Architecture Deep-Dive: https://github.com/12378712778/VidSave/blob/main/docs/ARCHITECTURE.md
+- Security Model: https://github.com/12378712778/VidSave/blob/main/SECURITY.md
+- Changelog: https://github.com/12378712778/VidSave/blob/main/CHANGELOG.md

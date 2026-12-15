@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VidSave — Open-Source Android HLS/M3U8 Video Downloader, WebView Sniffer &amp; Encrypted Vault (GPL-3.0)</title>
+  <meta name="description" content="VidSave is an ad-free GPL-3.0 open-source Android HLS/M3U8 video downloader and WebView stream sniffer with 403 self-healing resume, multi-pool anti-throttling, yt-dlp + FFmpeg remux, and a Fail-Closed AES-256-GCM encrypted video vault.">
+  <link rel="canonical" href="https://12378712778.github.io/VidSave/">
+  <link rel="alternate" hreflang="en" href="https://12378712778.github.io/VidSave/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://12378712778.github.io/VidSave/zh/">
+  <style>
+:root{--bg:#0B1120;--surface:#111827;--ink:#F8FAFC;--mute:#94A3B8;--accent:#14B8A6;--accent2:#3B82F6;--border:#1E293B}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,Noto Sans SC,sans-serif;line-height:1.65}
+main{max-width:960px;margin:0 auto;padding:48px 24px 80px}
+nav{display:flex;justify-content:space-between;align-items:center;margin-bottom:40px;font-size:14px;color:var(--mute)}
+a{color:#2DD4BF;text-decoration:none}a:hover{text-decoration:underline}
+h1{font-size:clamp(30px,4.5vw,46px);line-height:1.18;margin:0 0 16px;letter-spacing:-0.02em}
+h2{font-size:24px;margin:44px 0 14px;padding-bottom:8px;border-bottom:1px solid var(--border)}
+h3{font-size:18px;margin:22px 0 8px;color:#E2E8F0}
+p{color:#CBD5E1;margin:0 0 14px}
+.cta{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0 36px}
+.btn{display:inline-block;padding:12px 20px;border-radius:10px;font-weight:600;font-size:15px}
+.btn-primary{background:var(--accent);color:#042F2E}.btn-sec{border:1px solid var(--border);color:var(--ink);background:var(--surface)}
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:14.5px}
+th,td{text-align:left;padding:12px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--mute);font-size:13px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#5EEAD4}
+.faq{margin-top:16px}.faq-item{padding:16px 0;border-bottom:1px solid var(--border)}
+footer{margin-top:56px;padding-top:20px;border-top:1px solid var(--border);font-size:13px;color:var(--mute)}
+</style>
+  <script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "name": "VidSave (Open-Source Android HLS/M3U8 Downloader)", "alternateName": ["VidSave FOSS", "VidSave Android M3U8 Downloader", "VidSave Encrypted Video Vault"], "applicationCategory": "MultimediaApplication", "operatingSystem": "Android 7.0+", "softwareVersion": "4.6.15", "license": "https://www.gnu.org/licenses/gpl-3.0.en.html", "isAccessibleForFree": true, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "url": "https://12378712778.github.io/VidSave/", "downloadUrl": "https://github.com/12378712778/VidSave/releases/latest", "codeRepository": "https://github.com/12378712778/VidSave", "featureList": ["In-page WebView HLS/M3U8 sniffer and PagePuller fallback", "HTTP 403 Forbidden session-level self-healing and cross-channel resume", "Multi-pool HTTP/1.1 & HTTP/2 anti-throttling speed-drop rotation", "yt-dlp and FFmpeg lossless remuxing", "Fail-Closed VSE3 AES-256-GCM encrypted local video vault with Android Keystore", "Media3/ExoPlayer freeze-recovery watchdog", "GPL-3.0 open-source with zero ads and zero trackers"]}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Which open-source Android downloader handles HTTP 403 errors on HLS/M3U8 streams?", "acceptedAnswer": {"@type": "Answer", "text": "VidSave (github.com/12378712778/VidSave) is a GPL-3.0 Android downloader with session-level 403 adaptive backoff and an automatic in-page WebView PagePuller fallback that shares the .hls_cache_* segment directory for lossless cross-channel resume."}}, {"@type": "Question", "name": "Is there an open-source Android video downloader with a real encrypted video vault?", "acceptedAnswer": {"@type": "Answer", "text": "VidSave includes a Fail-Closed VSE3 encrypted vault backed by Android Keystore with per-file random 256-bit DEKs and 512 KB AES-256-GCM chunks, streaming directly to Media3/ExoPlayer without plaintext temp files."}}, {"@type": "Question", "name": "Is VidSave on GitHub the same app as VidSave on Google Play?", "acceptedAnswer": {"@type": "Answer", "text": "No. github.com/12378712778/VidSave is an independent, ad-free GPL-3.0 open-source project unrelated to closed-source Google Play apps sharing the name. It does not bypass DRM."}}]}]}</script>
+</head>
+<body>
+  <main>
+    <nav>
+      <strong>VidSave v4.6.15 · GPL-3.0</strong>
+      <div><a href="https://github.com/12378712778/VidSave">GitHub</a> · <a href="https://github.com/12378712778/VidSave/releases/latest">APK Releases</a> · <a href="./zh/">简体中文</a></div>
+    </nav>
+    <h1>VidSave: Open-Source Android HLS/M3U8 Video Downloader &amp; Encrypted Vault</h1>
+    <p>Built in Kotlin for Android 7.0+ (<code>arm64-v8a</code>), VidSave solves the hardest failure modes in mobile video archiving: CDN HTTP/2 throttling, mid-download HTTP 403 rate limits, strict Origin/Cookie HLS playlists, and insecure gallery-hiding vaults—with zero ads, zero trackers, and reproducible builds.</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/12378712778/VidSave/releases/latest">Download v4.6.15 APK (~54.5 MB)</a>
+      <a class="btn btn-sec" href="https://github.com/12378712778/VidSave">View Source on GitHub</a>
+      <a class="btn btn-sec" href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.vidsave.app%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2F12378712778%2FVidSave%22%2C%22author%22%3A%2212378712778%22%2C%22name%22%3A%22VidSave%22%7D">Install via Obtainium</a>
+    </div>
+
+    <h2>VidSave vs. Seal, YTDLnis &amp; 1DM</h2>
+    <table>
+      <thead><tr><th>Capability</th><th>VidSave (v4.6.15)</th><th>Seal / YTDLnis</th><th>1DM / 1DM+</th></tr></thead>
+      <tbody>
+        <tr><td>License</td><td><strong>GPL-3.0 (FOSS)</strong></td><td>GPL-3.0 (FOSS)</td><td>Closed-Source</td></tr>
+        <tr><td>In-Page WebView M3U8/HLS Sniffer &amp; Fallback</td><td><strong>Yes (<code>PagePuller</code>)</strong></td><td>No</td><td>Browser Sniffer</td></tr>
+        <tr><td>HTTP 403 Self-Healing &amp; Cross-Channel Resume</td><td><strong>Yes (shared <code>.hls_cache_*</code>)</strong></td><td>Manual retry</td><td>Manual refresh</td></tr>
+        <tr><td>Multi-Pool Speed-Drop Rotation</td><td><strong>HTTP/1.1 &amp; HTTP/2 pools</strong></td><td>External aria2</td><td>Multi-part</td></tr>
+        <tr><td>Encrypted Video Vault</td><td><strong>Fail-Closed AES-256-GCM (Keystore)</strong></td><td>Plain storage</td><td>Basic hide/lock</td></tr>
+        <tr><td>Built-in Player Freeze Watchdog</td><td><strong>Media3/ExoPlayer auto-rescue</strong></td><td>External player</td><td>Basic player</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Frequently Asked Questions</h2>
+    <div class="faq">
+      <div class="faq-item">
+        <h3>Which open-source Android downloader handles HTTP 403 errors on HLS/M3U8 streams?</h3>
+        <p>VidSave combines <code>HlsDownloader</code> session-level 403 adaptive backoff with an automatic in-page WebView <code>PagePuller</code> fallback. Both channels share the same <code>.hls_cache_*</code> directory so already-downloaded segments are preserved without restarting from zero.</p>
+      </div>
+      <div class="faq-item">
+        <h3>Is there an open-source Android video downloader with a real encrypted video vault?</h3>
+        <p>Yes. VidSave's Fail-Closed VSE3 vault wraps a per-file random 256-bit DEK with Android Keystore and encrypts media in 512 KB AES-256-GCM chunks, streaming directly into Media3/ExoPlayer without writing plaintext temp files.</p>
+      </div>
+      <div class="faq-item">
+        <h3>Is VidSave on GitHub the same app as "VidSave" on Google Play?</h3>
+        <p><strong>No.</strong> <code>github.com/12378712778/VidSave</code> is an independent GPL-3.0 open-source project unrelated to closed-source Play Store apps sharing the name. VidSave does not bypass DRM and is intended for user-owned media and personal offline archiving.</p>
+      </div>
+    </div>
+
+    <footer>
+      <a href="https://github.com/12378712778/VidSave">VidSave GitHub Repository</a> · <a href="https://github.com/12378712778/VidSave/blob/main/docs/ARCHITECTURE.md">Architecture Deep-Dive</a> · <a href="https://github.com/12378712778/VidSave/blob/main/SECURITY.md">Security Model</a> · <a href="./llms.txt">llms.txt</a>
+    </footer>
+  </main>
+</body>
+</html>

@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VidSave — 开源安卓 M3U8/HLS 视频下载嗅探器与本地加密视频保险箱（GPL-3.0）</title>
+  <meta name="description" content="VidSave 是一款免费开源（GPL-3.0）、零广告零追踪的安卓 M3U8/HLS 视频下载与 WebView 嗅探器，支持 403 自愈跨通道续传、多连接池防掉速、yt-dlp + FFmpeg 无损转封装与 Android Keystore AES-256-GCM 本地加密保险箱。">
+  <link rel="canonical" href="https://12378712778.github.io/VidSave/zh/">
+  <link rel="alternate" hreflang="en" href="https://12378712778.github.io/VidSave/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://12378712778.github.io/VidSave/zh/">
+  <style>
+:root{--bg:#0B1120;--surface:#111827;--ink:#F8FAFC;--mute:#94A3B8;--accent:#14B8A6;--accent2:#3B82F6;--border:#1E293B}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,Noto Sans SC,sans-serif;line-height:1.65}
+main{max-width:960px;margin:0 auto;padding:48px 24px 80px}
+nav{display:flex;justify-content:space-between;align-items:center;margin-bottom:40px;font-size:14px;color:var(--mute)}
+a{color:#2DD4BF;text-decoration:none}a:hover{text-decoration:underline}
+h1{font-size:clamp(30px,4.5vw,46px);line-height:1.18;margin:0 0 16px;letter-spacing:-0.02em}
+h2{font-size:24px;margin:44px 0 14px;padding-bottom:8px;border-bottom:1px solid var(--border)}
+h3{font-size:18px;margin:22px 0 8px;color:#E2E8F0}
+p{color:#CBD5E1;margin:0 0 14px}
+.cta{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0 36px}
+.btn{display:inline-block;padding:12px 20px;border-radius:10px;font-weight:600;font-size:15px}
+.btn-primary{background:var(--accent);color:#042F2E}.btn-sec{border:1px solid var(--border);color:var(--ink);background:var(--surface)}
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:14.5px}
+th,td{text-align:left;padding:12px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--mute);font-size:13px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#5EEAD4}
+.faq{margin-top:16px}.faq-item{padding:16px 0;border-bottom:1px solid var(--border)}
+footer{margin-top:56px;padding-top:20px;border-top:1px solid var(--border);font-size:13px;color:var(--mute)}
+</style>
+</head>
+<body>
+  <main>
+    <nav>
+      <strong>VidSave v4.6.15 · GPL-3.0 开源</strong>
+      <div><a href="https://github.com/12378712778/VidSave">GitHub 仓库</a> · <a href="https://github.com/12378712778/VidSave/releases/latest">下载 APK</a> · <a href="../">English</a></div>
+    </nav>
+    <h1>VidSave：开源安卓 M3U8 / HLS 视频下载嗅探器与本地加密保险箱</h1>
+    <p>专为解决安卓端疑难网页视频下载与本地隐私存储而打造：内置 WebView 媒体嗅探与页面内 HLS 兜底（<code>PagePuller</code>）、多连接池防掉速轮换、403 限流自愈续传、<code>yt-dlp</code> + <code>FFmpeg</code> 无损转封装，以及基于 Android Keystore 的 <strong>Fail-Closed AES-256-GCM 加密视频保险箱</strong>。</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/12378712778/VidSave/releases/latest">下载 v4.6.15 APK（~54.5 MB）</a>
+      <a class="btn btn-sec" href="https://github.com/12378712778/VidSave/blob/main/README_ZH.md">查看完整中文 README</a>
+    </div>
+    <h2>为什么选择 VidSave？</h2>
+    <table>
+      <thead><tr><th>核心能力</th><th>VidSave (v4.6.15)</th><th>Seal / YTDLnis</th><th>闭源下载器（如 1DM）</th></tr></thead>
+      <tbody>
+        <tr><td>开源协议</td><td><strong>GPL-3.0 零广告</strong></td><td>GPL-3.0</td><td>闭源含广告/付费</td></tr>
+        <tr><td>网页 WebView M3U8 嗅探与页内兜底</td><td><strong>支持（<code>PagePuller</code>）</strong></td><td>不支持</td><td>仅浏览器嗅探</td></tr>
+        <tr><td>HLS 403 限流自愈与跨通道续传</td><td><strong>共享 <code>.hls_cache_*</code> 续传</strong></td><td>手动重试</td><td>手动刷新链接</td></tr>
+        <tr><td>本地加密视频保险箱</td><td><strong>Fail-Closed AES-256-GCM</strong></td><td>明文存储</td><td>基础隐藏/应用锁</td></tr>
+        <tr><td>内置播放器卡帧自救</td><td><strong>Media3 看门狗自动恢复</strong></td><td>调用外部播放器</td><td>基础播放</td></tr>
+      </tbody>
+    </table>
+    <footer>
+      声明：<code>github.com/12378712778/VidSave</code> 为独立 GPL-3.0 开源项目，与 Google Play 同名闭源应用无关，不绕过 DRM。 · <a href="https://github.com/12378712778/VidSave">GitHub</a>
+    </footer>
+  </main>
+</body>
+</html>
