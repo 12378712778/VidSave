@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Release Notes & Changelog
+    url: https://github.com/12378712778/VidSave/blob/main/CHANGELOG.md
+    about: Check recent fixes, engine upgrades, and version history before filing a report.
+  - name: Official APK Releases
+    url: https://github.com/12378712778/VidSave/releases
+    about: Download the latest signed arm64-v8a release APK and verify SHA256SUMS.txt.
+  - name: Security Policy & Private Disclosure
+    url: https://github.com/12378712778/VidSave/blob/main/SECURITY.md
+    about: Report vulnerabilities privately instead of opening a public issue.

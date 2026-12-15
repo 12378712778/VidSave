@@ -1,151 +1,300 @@
-# VidSave · Android Video Downloader
+<div align="center">
 
-[![Latest Release](https://img.shields.io/github/v/release/12378712778/VidSave)](https://github.com/12378712778/VidSave/releases/latest)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Android 7.0+ (API 24)](https://img.shields.io/badge/Android-7.0%2B%20%28API%2024%29-3DDC84.svg?logo=android&logoColor=white)](https://developer.android.com/)
-[![Kotlin 2.3.0](https://img.shields.io/badge/Kotlin-2.3.0-7F52FF.svg?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
-[![CI](https://github.com/12378712778/VidSave/actions/workflows/ci.yml/badge.svg)](https://github.com/12378712778/VidSave/actions/workflows/ci.yml)
+<img src="docs/assets/vidsave-hero-banner.svg" alt="VidSave — Flagship Open-Source Android Video Downloader & VSE3 Private Vault" width="100%" />
 
-[简体中文](README.md) | English
+<br />
 
-> **Current Release:** `v4.6.15` (`versionCode 107`)
+[简体中文](README.md) · **English**
+
+<br />
+
+### Uncompromising Android Video Download Engine & Hardware-Backed VSE3 Private Vault
+**Multi-Channel Self-Healing Transport · Dynamic Work-Stealing · 403 Session Recovery · Zero-Temp-File Encrypted Playback · Zero Ads & Zero Trackers**
+
+<p>
+  <a href="https://github.com/12378712778/VidSave/releases/latest">
+    <img src="https://img.shields.io/github/v/release/12378712778/VidSave?label=Release&color=2563EB&style=flat-square" alt="Latest Release v4.6.15" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-GPL--3.0-0EA5E9?style=flat-square" alt="License: GPL-3.0" />
+  </a>
+  <a href="https://github.com/12378712778/VidSave/actions/workflows/ci.yml">
+    <img src="https://github.com/12378712778/VidSave/actions/workflows/ci.yml/badge.svg" alt="Android CI" />
+  </a>
+  <a href="https://kotlinlang.org/">
+    <img src="https://img.shields.io/badge/Kotlin-2.3.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin 2.3.0" />
+  </a>
+  <a href="https://developer.android.com/">
+    <img src="https://img.shields.io/badge/Android-7.0%2B%20%28arm64--v8a%29-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 7.0+ arm64-v8a" />
+  </a>
+  <img src="https://img.shields.io/badge/Ads%20%26%20Trackers-Zero-10B981?style=flat-square" alt="Zero Ads and Zero Trackers" />
+</p>
+
+<p>
+  <a href="#-quick-download--sha-256-verification"><strong>Download v4.6.15 APK</strong></a> ·
+  <a href="#-why-vidsave">Why VidSave?</a> ·
+  <a href="#-architecture-overview">Architecture</a> ·
+  <a href="#-deep-dive-engineering">Deep-Dive Engineering</a> ·
+  <a href="#-build-from-source">Build from Source</a>
+</p>
+
+</div>
+
+> **Latest Release:** `v4.6.15` (`versionCode 107` · `2026-12-15`) · `VidSave-4.6.15-arm64.apk` (~54.5 MB / 57,122,014 B) · **100% Open Source (GPL-3.0)**
 >
-> An open-source Android video downloader and private media player powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [youtubedl-android](https://github.com/yausername/youtubedl-android) (`io.github.junkfood02.youtubedl-android:library` and `ffmpeg` `0.18.1`), combined with a custom OkHttp multi-connection dynamic work-stealing direct downloader, native concurrent HLS engine, in-page WebView stream puller, and a VSE3 envelope-encrypted Private Vault.
+> Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) & [youtubedl-android](https://github.com/yausername/youtubedl-android) (`0.18.1` + `ffmpeg 0.18.1`), supercharged with a custom OkHttp multi-pool HTTP/1.1 & HTTP/2 speed-drop rotating engine, dynamic work-stealing direct downloader, cross-channel in-page WebView `PagePuller` fallback, a strictly **Fail-Closed** Android Keystore + AES-256-GCM **VSE3** Private Vault, and a **Media3 ExoPlayer** freeze-recovery watchdog.
 
-## Quick Download
+---
 
-Download the latest signed `arm64-v8a` APK (`VidSave-4.6.15-arm64.apk`) directly from GitHub Releases:
+## 🔥 Why VidSave?
 
-- **[Download Latest Release (v4.6.15)](https://github.com/12378712778/VidSave/releases/latest)**
-- **Requirements:** Android 7.0+ (API 24), `arm64-v8a` device.
-- **Integrity Verification:** Download `SHA256SUMS.txt` alongside the APK and verify the SHA-256 checksum before installing:
-  ```bash
-  sha256sum -c SHA256SUMS.txt
-  ```
+Most Android video downloaders are built for sunny-day demos and fall apart the moment they hit real-world CDNs and hostile mobile networks:
 
-## What It Solves
+- **Fragile single-path wrappers**: Wrapping `yt-dlp` in a thin UI collapses when CDNs throttle single HTTP/2 streams to a crawl, dies outright on burst 403 rate limits, fails on `Origin`/`Cookie`-locked web HLS streams, and cannot even paginate Telegram public channel histories.
+- **Closed-source adware**: Bloated APKs packed with ad SDKs, telemetry trackers, and paywalls whose "private folders" merely rename files or drop a `.nomedia` tag—leaving plaintext videos exposed on shared storage.
 
-| Scenario | Download Pipeline |
+**VidSave takes a systems-engineering approach: desktop-grade transport resilience, hardware-backed envelope cryptography, and a 4-layer automated verification pipeline inside a clean 54.5 MB `arm64-v8a` open-source APK.**
+
+1. **Multi-channel resilience, zero single-point failure**: Work-stealing direct HTTP, native concurrent HLS, authenticated X GraphQL fast paths, Telegram `t.me/s/` channel pagination, DOM-visible background `WindowSniffer`, in-page `PagePuller` JS bridge, and `yt-dlp` for 1,800+ sites—working as one coordinated pipeline.
+2. **Self-healing under throttling & 403 storms**: Per-session isolated HTTP/1.1 pools + 3-pool HTTP/2 fallback + per-worker normalized `SpeedRotationTracker` automatically rotate degraded pools. When CDNs throw 403s, an `epoch`-guarded session coordinator runs a 4-tier probe ladder without thundering-herd retries—and if direct pulling is still blocked, `PagePuller` takes over while **sharing the exact same `.hls_cache_*` segment directory** so zero progress is lost.
+3. **Real encryption, not security theater**: The Private Vault uses **VSE3 Chunked Envelope Encryption**—a hardware-backed Android Keystore KEK wraps a unique random 256-bit DEK per file, and the payload is authenticated-encrypted in 512 KB AES-256-GCM chunks. Production builds are strictly **Fail-Closed** (never falling back to plaintext on disk), and **Media3 ExoPlayer** streams directly through `VaultChunkedDataSource` with zero temp files and arbitrary-position seeking.
+4. **Hardened end to end**: SSRF private-IP blocking with Clash/Sing-box/Mihomo Fake-IP allowlisting, strict anti HTTPS→HTTP downgrade, cross-host `Cookie`/`Authorization` stripping, full R8 obfuscation, reproducible NDK `libc++_shared.so` packaging, and L1–L4 automated verification.
+
+---
+
+## ⚡ Comparison Matrix
+
+| Capability | **VidSave (v4.6.15)** | Generic Browser Downloaders | Plain `yt-dlp` Wrappers | Closed-Source Adware |
+|---|---|---|---|---|
+| **Multi-Pool HTTP/1.1 & HTTP/2 Speed-Drop Rotation** | ✅ Isolated HTTP/1.1 pools + 3-pool HTTP/2 + `SpeedRotationTracker` auto-rotation & `epoch` anti-thundering-herd | ❌ Single stream or static splits; blind to mid-transfer throttling | ❌ Single-path transport; vulnerable to HTTP/2 single-TCP throttling | ⚠️ Basic multithreading only; no speed-drop pool rotation |
+| **403 Session Self-Healing & Cross-Channel Resume** | ✅ 4-tier probe ladder + serial cooldown + `.seg.tmp` lock-breaking + shared `.hls_cache_*` `PagePuller` fallback | ❌ Aborts on 403; switching channels restarts from 0% | ❌ Fails on CDN `Origin`/`Cookie` 403 locks | ❌ Restarts from scratch on failure |
+| **Dynamic Work-Stealing Direct Engine** | ✅ `DirectDownloader` 2 MB work-stealing chunks (up to 256) + `.part.meta` resume + `ETag`/`If-Range` checks | ⚠️ Fixed static ranges; slow tail blocks completion | ❌ Sequential single-connection pull | ⚠️ Black-box; frequent resume corruption |
+| **Multi-Source & Deep Extraction** | ✅ X GraphQL auto `queryId` learning + Telegram `t.me/s/` channel history + `WindowSniffer` + 1,800+ sites | ⚠️ Basic page sniffing only; no channel batching | ⚠️ Telegram single-post `embed` only; no built-in sniffer | ⚠️ Fragmented extractors that break frequently |
+| **Private Vault & Encryption** | ✅ **Fail-Closed VSE3**: Keystore KEK + per-file 256-bit DEK + 512 KB AES-256-GCM + zero-temp-file streaming | ❌ Plaintext on disk or `.nomedia` hiding only | ❌ No private vault | ⚠️ Unauditable black-box or fake hiding |
+| **Player Watchdog & Resilience** | ✅ **Media3 ExoPlayer 1.5.1** + automatic freeze-recovery watchdog (0s stall, mid-play freeze, buffer lock, instant end) | ❌ Delegates to system player; breaks on non-standard TS | ❌ No built-in player | ⚠️ Ad-wrapped player |
+| **Network Guard & Proxy Support** | ✅ SSRF guard + `198.18.0.0/15` & `fc00::/18` Fake-IP allowlist + anti-downgrade + cross-host cookie strip | ❌ No SSRF guard; leaks cookies across redirects | ⚠️ Weak subprocess SSRF boundaries | ❌ Bundles ad/analytics network beacons |
+| **Verification & Openness** | ✅ GPL-3.0 · Zero Ads/Trackers · Reproducible NDK `arm64-v8a` builds · **L1–L4 Automated Gates** | ❌ Closed source | ⚠️ Rarely ships E2E or release binary gates | ❌ Closed source + ad SDKs + trackers |
+
+---
+
+## 🏛️ Architecture Overview
+
+<div align="center">
+  <img src="docs/assets/vidsave-architecture.svg" alt="VidSave System Architecture Diagram" width="100%" />
+</div>
+
+### Multi-Channel Download & VSE3 Ingestion Pipeline
+
+```mermaid
+flowchart TD
+    IN["Input: Paste URL / Share Intent / View Intent / SniffActivity"] --> PARSE["LinkParser & DomainTrustStore: Normalize / Classify / Policy Check"]
+    PARSE --> QUEUE["DownloadQueue & DownloadService: 1-3 Concurrent Slots / Persistent Queue / WakeLock"]
+
+    QUEUE --> R1["FastExtractors & VideoJson: X GraphQL Fast Path / Auto queryId Learning"]
+    QUEUE --> R2["TelegramChannel: t.me/s/ Public Channel Pagination"]
+    QUEUE --> R3["DirectDownloader: OkHttp 2MB Work-Stealing / .part.meta Resume"]
+    QUEUE --> R4["HlsDownloader: HTTP/1.1 & HTTP/2 Pools / SpeedRotation / 403 4-Tier Recovery"]
+    QUEUE --> R5["WebViewExtractor & WindowSniffer: DOM-Visible Background Sniffing"]
+    QUEUE --> R6["YtDlpRunner: yt-dlp 0.18.1 (1,800+ Sites)"]
+
+    R4 -->|"403 or CDN Origin/Cookie Lock (Shared .hls_cache_*)"| PP["PagePuller: In-Page fetch Resume + AES-128 / Fake Header Strip"]
+    R5 --> R4
+    R5 --> PP
+
+    R1 --> GUARD["NetClient Guard: SSRF Block / Fake-IP Allowlist / Anti-Downgrade / Cookie Strip"]
+    R2 --> GUARD
+    R3 --> MUX["Validation & Remux: validateMedia / FFmpeg concat Low-Space Remux / Mp4Mux"]
+    R4 --> MUX
+    PP --> MUX
+    R6 --> MUX
+
+    MUX -->|"Public Mode"| PUB["MediaExport: Atomic MediaStore Export to Downloads/VidSave"]
+    MUX -->|"Vault Mode (Fail-Closed)"| VAULT["VaultStore & VaultChunked: Keystore KEK + 256-bit DEK + 512KB AES-256-GCM (.vse)"]
+    VAULT --> PLAYER["VaultPlayerActivity: VaultChunkedDataSource -> Media3 ExoPlayer + Freeze Watchdog"]
+```
+
+---
+
+## 🚀 Deep-Dive Engineering
+
+### 1. Multi-Channel Self-Healing Download Engine
+
+#### Intelligent Scenario Routing
+
+| Target Scenario | Execution Pipeline |
 |---|---|
-| X (Twitter) videos | Built-in WebView sniffer (captures direct `video.twimg.com` streams), or paste a link + import login cookies for the GraphQL fast path |
-| Telegram public channels | Paste `t.me/<channel>`: scrapes `t.me/s/` to list historical video posts and queues them sequentially |
-| Single Telegram public posts | Paste `t.me/<channel>/<post_id>`: uses the direct fast path or `yt-dlp` `telegram:embed` |
-| Embedded web videos | Built-in WebView sniffer / non-intrusive background visible-window sniffer / in-page `fetch` segmented stream puller |
-| Direct `m3u8` / `mp4` URLs | Paste into the home input bar to automatically route through `DirectDownloader` multi-connection or `HlsDownloader` concurrent segment pulling |
-| Bilibili / YouTube / 1,800+ sites | Paste on the home screen; natively supported via `yt-dlp` |
+| **X (Twitter) Videos** | `SniffActivity` intercepts direct `video.twimg.com` streams; or paste a link + import login cookies for the `FastExtractors` GraphQL fast path, with JS `fetch`/`XHR` hooks extracting the highest-bitrate `video_info.variants` stream and auto-learning updated `queryId` values |
+| **Telegram Public Channels** | Paste `t.me/<channel>`: `TelegramChannel` paginates server-rendered `t.me/s/` preview pages and queues historical video posts sequentially |
+| **Single Telegram Public Posts** | Paste `t.me/<channel>/<post_id>`: routes through the direct fast path or falls back seamlessly to `yt-dlp` `telegram:embed` |
+| **Embedded Web Videos** | `SniffActivity` visible WebView sniffer (Desktop UA toggle, automatic `Referer`/`Origin`) → `WindowSniffer` invisible-to-user yet DOM-visible background host → `PagePuller` in-page `fetch` stream puller |
+| **Direct `mp4` / `m3u8` URLs** | Automatically dispatched to `DirectDownloader` work-stealing HTTP or `HlsDownloader` concurrent HLS engine |
+| **Bilibili / YouTube / 1,800+ Sites** | Native `YtDlpRunner` execution backed by `yt-dlp` + `ffmpeg` `0.18.1` with CLI option allowlist enforcement and orphan-process cancellation guards |
 
-**Why not rely on a single open-source tool?** `yt-dlp`'s built-in Telegram extractor only implements `telegram:embed` for single public `t.me` posts. VidSave paginates server-rendered `t.me/s/<channel>` preview pages to enqueue public channel history item by item. Private channels and groups require MTProto API credentials and are not built in.
+#### Transport & Resilience Engineering
+- **Dynamic Work-Stealing Direct Engine (`DirectDownloader`)**: Files over 2 MB are sliced into 2 MB work-stealing chunks (up to 256 chunks) across concurrent workers. Writes `.part.meta` before pre-allocation, validates `ETag`, `Last-Modified`, `If-Range`, and `Content-Range total` on resume, and halts immediately on `ENOSPC` disk-full conditions.
+- **Multi-Pool HTTP/1.1 & HTTP/2 Speed-Drop Rotation (`HlsDownloader` + `SpeedRotationTracker`)**: Isolates per-session HTTP/1.1 connection pools (45s keep-alive) to defeat CDN/proxy single-TCP HTTP/2 throttling. `SpeedRotationTracker` runs a 1.5s–3s sliding window with per-worker normalization; after a 15s warmup, 12s of sustained relative speed drop or 15s of true stall triggers automatic pool rotation with `Connection: close` and `20s -> 120s` exponential backoff cooldown. Segment read timeouts are tightened to `15s` to cut dead connections fast, and network switches asynchronously evict stale idle pools (`evictAllIdleAsync()`).
+- **Session-Level 403 Self-Healing & Cross-Channel `.hls_cache_*` Resume**:
+  - When concurrent segments hit CDN 403/429 rate limits, a session coordinator steps in with an `AtomicLong` `epoch` counter (preventing in-flight 200 responses from clearing newly raised cooldown barriers), drops concurrency to `MIN_ADAPTIVE_CONCURRENCY = 1` with 180ms staggered cold starts, applies a `3s -> 8s -> 15s` serial cooldown ladder, and steps through a **4-tier probe ladder** (`original headers → 3-pool HTTP/2 → HTTP/2 + trimmed Referer → HTTP/2 + trimmed Referer + no Origin`), auto-clearing locked `.seg.tmp` fragments on 403.
+  - If direct pulling remains blocked by strict CDN `Origin`/`Cookie` rules, VidSave automatically falls back to **`PagePuller` (`fallbackToPagePuller = true`)** while **sharing the exact `.hls_cache_*` cache directory**—skipping every already-downloaded segment. `PagePuller` adds a `25s` `AbortController` per-segment timeout, 12 MB JS/Kotlin backpressure alignment, sliding-window `#EXT-X-KEY` rotation, and outer fake-image-header stripping.
+- **Low-Space Remux & Background Survivability**: Supports AES-128 and RFC 8216 encrypted `EXT-X-MAP` decryption, FFmpeg `concat` demuxer low-space lossless remuxing, and native `Mp4Mux` fallback when FFmpeg is unavailable. `DownloadService` runs on a silent high-priority foreground channel (`vidsave_download_v2`) with 30-minute WakeLock auto-renewal, Android 14+ `onTimeout()` recovery, a 3-tier OEM battery-optimization whitelist flow, and cold-start `download_queue.json` restoration.
 
-## Highlights in v4.6.15
+---
 
-- **Generic In-Page HLS Fallback Restored**: Restored the generic in-page HLS `PagePuller` fallback (`fallbackToPagePuller = true`) when direct `HlsDownloader` fails due to CDN `Origin`/`Cookie` restrictions, naturally retaining `PagePuller` under R8 shrinking.
-- **Reproducible `libc++_shared.so` Packaging**: Resolved `arm64-v8a` `libc++_shared.so` reproducibly from the Android NDK into `build/generated/ndkJniLibs` during release builds; bumped version to `4.6.15` (`versionCode = 107`).
-
-See [Full Changelog (CHANGELOG.md)](CHANGELOG.md) for complete release history.
-
-## Core Features
-
-### 1. Link Downloader & Concurrent Queue
-- Paste any URL on the home screen to automatically route X, Telegram, web pages, or direct streams to the foreground `DownloadService` (configurable 1–3 concurrent slots).
-- Accepts Android Share intents (auto-extracts URLs from shared text) and `http`/`https` `VIEW` intents.
-- Independent per-task **Pause / Resume / Cancel**: pausing preserves `.part` resume checkpoints, resuming continues where it left off, and cancelling cleans up temporary fragments.
-- Public downloads are exported to `Downloads/VidSave` via Android MediaStore without requiring legacy storage permissions.
-
-### 2. Built-in WebView Sniffer & Account History Capture
-- `SniffActivity` intercepts live media requests via `WebViewClient.shouldInterceptRequest`, supports toggling a Desktop User-Agent, and automatically forwards `Referer` and `Origin` headers.
-- Account history capture injects JavaScript hooks into `fetch` and `XMLHttpRequest` to extract the highest-bitrate direct stream from X GraphQL `video_info.variants` while automatically learning updated `queryId` values.
-
-### 3. Capture History & X Cookie Manager
-- `HistoryStore` persists sniffed and downloaded entries (up to 300 items) with real-time progress updates, one-tap retry, batch retry, and long-press multi-select deletion.
-- `CookieActivity` provides an embedded WebView for signing in to X and exporting Netscape-format `cookies.txt` in one tap, or pasting/importing cookies manually. Cookies are merged per domain and encrypted at rest with a dedicated Android Keystore key.
-
-### 4. Private Vault (VSE3 Envelope Encryption & Media3 ExoPlayer)
-VidSave includes a self-contained private media vault with zero third-party browser dependencies:
+### 2. Fail-Closed VSE3 Private Vault & Zero-Leak Security
 
 - **VSE3 Chunked Envelope Encryption (`VaultChunked`)**:
-  - Vaulted videos are stored in app-private `filesDir/vault/` (protected with `.nomedia`) under random UUID filenames (`${id}.vse`); original titles are stored solely in the encrypted metadata index.
-  - Each file generates a unique random 256-bit DEK wrapped by a hardware-backed Android Keystore master key, with the media payload encrypted in chunks using AES-256-GCM.
-  - `VaultChunkedDataSource` plugs directly into **Media3 ExoPlayer** for zero-temp-file streaming decryption and arbitrary-position seeking, paired with gesture controls and an automatic frame-stall recovery watchdog.
-- **Strict Fail-Closed Design**:
-  - In production builds, if Android Keystore is unavailable or encryption fails, ingestion aborts immediately and cleans up partial files—never falling back to plaintext on disk. Read-only playback and export remain compatible with legacy VSE1/VSE2 and older plaintext entries.
-- **Isolated External Handoff**:
-  - Sharing a vaulted file to an external app (e.g., SubNova for subtitle workflows) decrypts only into an isolated `cache/vault_handoff/` directory granted through a narrowed `FileProvider`, and wipes the handoff copy immediately upon returning to the foreground or timing out.
-- **Access Control & Screen Protection**:
-  - Password/PIN authentication uses PBKDF2-HMAC-SHA256 (120,000 iterations) with constant-time comparison and tiered cooldown backoff after 5 and 10 consecutive failed attempts (backed by monotonic clock + reboot detection).
-  - Supports system `BiometricPrompt` unlock, automatic background session locking (`VaultSessionLock`), and an independent `FLAG_SECURE` anti-screenshot toggle (disabled by default).
+  - Every vaulted video generates a unique random **256-bit DEK**, wrapped via AES-GCM by a hardware-backed **Android Keystore KEK**. The media body is encrypted in parallel **512 KB chunks** using `AES/GCM/NoPadding` (128-bit authentication tags).
+  - Encrypted blobs live in app-private `filesDir/vault/` (`.nomedia` protected) under random UUID filenames (`${id}.vse`) with **zero plaintext title bytes written to the file header**; original titles reside solely in the encrypted metadata index.
+  - **Strictly Fail-Closed**: In production builds, if Android Keystore is unavailable or encryption fails at any step, ingestion aborts immediately and wipes `.tmp` artifacts—never falling back to plaintext on disk (while maintaining read-only playback and export compatibility for legacy VSE1/VSE2 entries).
+- **Hardened Access Control & Isolation (`VaultAuth` / `VaultSessionLock`)**:
+  - Passwords are derived with **PBKDF2-HMAC-SHA256 (120,000 iterations)** and verified in constant time, backed by tiered cooldowns (30s after 5 failures, 5m after 10 failures) anchored to the monotonic clock + boot-count detection.
+  - Supports `BiometricPrompt` (including under-display fingerprint sensors, 150ms auto-prompt), instant background session locking (clearing in-memory lists and canceling pending thumbnail jobs), and an independent **`FLAG_SECURE` anti-screenshot toggle** (disabled by default, covering Vault, Player `SurfaceView.setSecure`, and History).
+  - **Isolated External Handoff**: Sharing a vaulted video to an external app (e.g., for subtitle workflows) decrypts only into an isolated `cache/vault_handoff/` directory exposed through a narrowed `FileProvider`, and wipes the handoff file immediately upon returning to the foreground or timing out. `CookieStore` encrypts cookies with a dedicated Keystore key and merges per domain; `CrashLog` scrubs URL auth tokens, cookies, and private paths before writing to disk.
+- **SSRF / Fake-IP / Anti-Downgrade Network Guard (`NetClient`)**:
+  - In-memory TTL DNS cache with strict public-IP validation blocking loopback, RFC 1918 private ranges, CGNAT (`100.64.0.0/10`), NAT64/6to4/Teredo, and ULA (`fc00::/7`)—while **explicitly allowlisting `198.18.0.0/15` (IPv4) and `fc00::/18` (IPv6) Fake-IP ranges** for seamless Clash / Sing-box / Mihomo compatibility.
+  - Allows `HTTP → HTTPS` upgrades, **blocks `HTTPS → HTTP` downgrade redirects**, and strips `Cookie`, `Authorization`, `Proxy-Authorization`, `Origin`, and `Referer` on cross-host/port redirects.
 
-## Architecture & Code Structure
+---
+
+### 3. Player & Refined UX
+
+- **Zero-Temp-File Streaming & Freeze-Recovery Watchdog (`VaultPlayerActivity`)**:
+  - `VaultChunkedDataSource` streams decrypted chunks directly into **Media3 ExoPlayer 1.5.1** with arbitrary-position seeking and race-free `Future<Boolean>` LRU prefetching (eliminating concurrent use-after-zero hazards).
+  - Built-in **automatic freeze-recovery watchdog (zero extra UI buttons)** detects 0s startup stalls, mid-playback frame freezes, infinite buffering, and premature `STATE_ENDED` drops, seamlessly recovering playback without user intervention. Enhanced `DefaultExtractorsFactory` tolerances handle malformed TS streams.
+  - Gesture controls for seek, brightness, volume, and playback speed; `AspectSurfaceView` with non-square pixel aspect ratio handling; persistent playback position; and isolated external subtitle handoff.
+- **0ms Optimistic History & Clean Naming (`HistoryActivity` / `HistoryStore`)**:
+  - Persists up to 300 sniff/download entries with live progress updates, **0ms optimistic queued state** on single or batch retry (race-free against concurrent worker writes), long-press multi-select batch deletion, and full-pipeline blocking of Cloudflare challenge and `ERR_*` error page titles so garbage titles never pollute filenames.
+- **Honest Scoped Storage Design**: Android 10+ Scoped Storage prevents any app from writing into another browser's `Android/data/<pkg>` directory. VidSave exports public downloads cleanly to `Downloads/VidSave` via MediaStore with zero legacy storage permissions—and when privacy matters, simply toggle **"Save directly to Private Vault"** on the home screen to ingest straight into hardware-backed VSE3 encryption.
+
+---
+
+### 4. Engineering Discipline & L1–L4 Verification
+
+Every VidSave release is gated by a 4-layer automated verification pipeline alongside continuous GitHub Actions CI:
+
+| Layer | Command | What It Verifies | Device Required |
+|---|---|---|---|
+| **L1 · JVM Unit Tests** | `./gradlew testDebugUnitTest --offline` | **21 primary test suites**: `DirectDownloaderTest`, `HlsDownloaderTest`, `NetClientTest`, `VaultChunkedTest`, `VaultSecurityTest`, `PagePullerBridgeTest`, `DownloadQueueTest`, `DownloadQueuePersistenceTest`, `FastExtractorsTest`, `YtDlpRunnerTest`, `Mp4MuxPtsTest`, `HistoryOptimisticStatusTest`, `BatteryOptimizationPromptTest`, `TitleSanitizerTest`, and more | No |
+| **L2 · Real Chromium JS E2E** | `python3 tools/test_js_e2e.py` | Extracts injected JavaScript straight from Kotlin sources and validates HLS, AES-128, sliding-window key rotation, overlay confirmation, `fetch`/`XHR` hooks, and `WebMessageListener` backpressure in Playwright Chromium | No (local browser) |
+| **L3 · Android Instrumentation** | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | Real Android WebView E2E: non-intrusive `WindowSniffer` mounting, in-page pull → decrypt → remux → validation, and live VSE3 / Media3 ExoPlayer playback | Yes (emulator / device) |
+| **L4 · Release Binary Gate** | `python3 tools/verify_release.py` | Verifies Release APK `versionName`/`versionCode` (`4.6.15` / `107`), `arm64-v8a` single-ABI packaging, non-empty `lib/arm64-v8a/libc++_shared.so`, release signing certificate (optional `VS_EXPECTED_CERT_SHA256` pinning), DEX probes + R8 `mapping.txt` integrity, and SHA-256 digest | No |
+
+<details>
+<summary><strong>Expand: Complete Codebase Map (39 Kotlin Source Files + 3 Verification Tools)</strong></summary>
 
 ```text
 app/src/main/java/com/vidsave/app/
-├── App.kt                           Engine initialization (YoutubeDL + FFmpeg + global coroutine scope)
-├── MainActivity.kt                  Home screen: link input, concurrent queue (pause/resume/cancel), Vault toggle
-├── SniffActivity.kt                 Visible WebView sniffer (dual X channels, account capture, GraphQL queryId learning)
-├── HistoryActivity.kt               Capture history with live progress subscription and batch actions
-├── VaultActivity.kt                 Private Vault list, authentication gate, and batch management
-├── VaultPlayerActivity.kt           Private player (Media3 ExoPlayer, gestures, subtitle handoff)
-├── CookieActivity.kt                X login session export and manual cookie import
-├── DownloadService.kt               Foreground service: lifecycle, notifications, WakeLock, timeout recovery, scheduling
+├── App.kt                           Engine bootstrap (YoutubeDL + FFmpeg + network-change pool eviction)
+├── MainActivity.kt                  Home screen: URL input, concurrent queue controls, Vault toggle
+├── SniffActivity.kt                 Visible WebView sniffer (X dual channels, account capture, GraphQL queryId learning)
+├── HistoryActivity.kt               Capture history (0ms optimistic retry, live progress, multi-select)
+├── VaultActivity.kt                 Private Vault list, password/biometric gate, batch management
+├── VaultPlayerActivity.kt           Private player (Media3 ExoPlayer + freeze watchdog + gestures + subtitle handoff)
+├── CookieActivity.kt                Embedded X login session export (Netscape cookies.txt) & manual import
+├── DownloadService.kt               Foreground service (vidsave_download_v2, 30m WakeLock, onTimeout recovery)
 ├── widget/
-│   └── AspectSurfaceView.kt         Aspect-ratio and rotation-aware SurfaceView
+│   └── AspectSurfaceView.kt         Aspect-ratio, rotation, and FLAG_SECURE aware SurfaceView
 └── util/
-    ├── CookieStore.kt               Netscape cookies.txt persistence, per-domain merge, and dedicated Keystore key migration
-    ├── CrashLog.kt                  Sanitized crash logging
-    ├── DirectDownloader.kt          OkHttp multi-connection dynamic work-stealing direct engine (.part/.part.meta resume)
+    ├── CookieStore.kt               Dedicated Keystore-encrypted cookie persistence & per-domain merge
+    ├── CrashLog.kt                  Auto-sanitized crash logging
+    ├── DirectDownloader.kt          OkHttp 2MB work-stealing direct downloader (.part/.part.meta resume)
     ├── DomainTrustStore.kt          Domain trust and security policy storage
-    ├── DownloadEngine.kt            Per-task pipeline: multi-channel dispatch, validation, export, and cleanup
-    ├── DownloadQueue.kt             Queue state machine, concurrency slots, and per-task pause/resume/cancel
+    ├── DownloadEngine.kt            Per-task multi-channel pipeline: dispatch, validation, atomic export, cleanup
+    ├── DownloadQueue.kt             Queue state machine, 1-3 concurrent slots, pause/resume/cancel, async persistence
     ├── EdgeToEdgeHelper.kt          System bar Edge-to-Edge adaptation
     ├── FastExtractors.kt            X / Telegram direct fast paths (including authenticated GraphQL)
     ├── FfmpegCheck.kt               Startup runtime probe executing libffmpeg.so -version
-    ├── FormatUtil.kt                Byte formatting, URL origin extraction, log sanitization, and atomic file move
-    ├── HistoryStore.kt              Capture history persistence
-    ├── HlsDownloader.kt             Native concurrent HLS segment downloader, AES-128 decryption, and low-space concat remux
-    ├── LinkParser.kt                URL normalization, classification, and media sniff scoring
-    ├── MediaExport.kt               MediaStore export to Downloads/VidSave
+    ├── FormatUtil.kt                Byte formatting, URL origin extraction, log sanitization, atomic file move
+    ├── HistoryStore.kt              300-entry persistent capture history with anti-regression status machine
+    ├── HlsDownloader.kt             Native concurrent HLS, SpeedRotation, 403 4-tier self-healing, concat remux
+    ├── LinkParser.kt                URL normalization, platform classification, and media sniff scoring
+    ├── MediaExport.kt               Zero-permission MediaStore export to Downloads/VidSave
     ├── MotionFx.kt                  UI micro-animation helpers
     ├── Mp4Mux.kt                    Native audio/video muxing, remuxing, and duration probing without FFmpeg
-    ├── NetClient.kt                 Global OkHttp foundation (connection pools, DNS cache, Fake-IP allowlist, safe redirects)
-    ├── PagePuller.kt                In-page fetch HLS segment puller (JS bridge fallback)
+    ├── NetClient.kt                 OkHttp security foundation (HTTP/1.1 & H2 pools, DNS cache, SSRF, Fake-IP, anti-downgrade)
+    ├── PagePuller.kt                In-page fetch HLS segment puller (shared .hls_cache_* resume bridge)
     ├── PageSniffer.kt               HTTP HTML scraper for direct media links (SSR sites)
-    ├── Prefs.kt                     User preferences, concurrency, quality, and playback position persistence
+    ├── Prefs.kt                     User preferences, concurrency, quality, FLAG_SECURE, and playback progress
     ├── SegmentedMediaDataSource.kt  Segmented media DataSource adapter
-    ├── TelegramChannel.kt           Telegram public channel history scraper
-    ├── VaultAuth.kt                 PBKDF2 password derivation and cooldown backoff verification
-    ├── VaultChunked.kt              VSE2/VSE3 chunked envelope encryption and streaming decryption
-    ├── VaultChunkedDataSource.kt    Media3 DataSource adapter for ExoPlayer streaming decryption
-    ├── VaultCrypto.kt               Android Keystore master key management and legacy VSE1 compatibility
+    ├── TelegramChannel.kt           Telegram public channel t.me/s/ pagination scraper
+    ├── VaultAuth.kt                 PBKDF2-HMAC-SHA256 (120k) + monotonic-clock tiered cooldown
+    ├── VaultChunked.kt              VSE3/VSE2 chunked envelope encryption (512KB AES-256-GCM) & streaming decryption
+    ├── VaultChunkedDataSource.kt    Zero-temp-file Media3 ExoPlayer DataSource adapter
+    ├── VaultCrypto.kt               Android Keystore KEK master key management & legacy VSE1 compatibility
     ├── VaultSessionLock.kt          Private Vault foreground/background session lock manager
-    ├── VaultStore.kt                Vault metadata index, fail-closed VSE3 ingestion, corruption guard, and handoff cache
+    ├── VaultStore.kt                Fail-Closed VSE3 ingestion, corruption-resistant index, and handoff cache
     ├── VideoJson.kt                 X GraphQL response parser -> highest-bitrate MP4
-    ├── WebViewExtractor.kt          Background WebView sniffing engine
-    ├── WindowSniffer.kt             Invisible yet DOM-visible background window host
-    └── YtDlpRunner.kt               yt-dlp command builder, execution, and process cancellation manager
+    ├── WebViewExtractor.kt          Background WebView sniffing engine & false-positive filters
+    ├── WindowSniffer.kt             Invisible-to-user yet DOM-visible background window host
+    └── YtDlpRunner.kt               yt-dlp allowlisted CLI builder, execution, and orphan-safe cancellation
 
 tools/
 ├── make_android_test_assets.py      L3 instrumentation test asset generator
-├── test_js_e2e.py                   L2 Playwright real-Chromium JS end-to-end test suite
-└── verify_release.py                L4 Release APK version, ABI, native library, signing, DEX/R8, and hash verifier
+├── test_js_e2e.py                   L2 Playwright real-Chromium JS E2E test suite
+└── verify_release.py                L4 Release APK version, ABI, native lib, signing, DEX+R8, and SHA-256 verifier
 ```
 
-## Build & Signing
+</details>
+
+---
+
+## 📦 What's New in v4.6.15
+
+- **Generic In-Page HLS Fallback Restored**: Automatically falls back to generic in-page `PagePuller` (`fallbackToPagePuller = true`) when direct `HlsDownloader` hits strict CDN `Origin`/`Cookie` restrictions, reusing cached `.hls_cache_*` segments while naturally retaining `PagePuller` under full R8 shrinking.
+- **Reproducible NDK `arm64-v8a` `libc++_shared.so` Packaging**: Added the `prepareNdkLibCppShared` Gradle task to deterministically resolve `arm64-v8a` `libc++_shared.so` from the Android NDK into `build/generated/ndkJniLibs` during release builds, ensuring stable native library packaging and L4 verification.
+
+<details>
+<summary>Expand: v4.6.11 – v4.6.14 Recent Highlights</summary>
+
+- **v4.6.14** (`versionCode 106`): Open-source compliance cleanup; `tools/verify_release.py` now supports optional certificate fingerprint pinning via `VS_EXPECTED_CERT_SHA256` or `--expected-cert-sha256`.
+- **v4.6.13** (`versionCode 105`): Eliminated enqueue history status vs. concurrent worker write race regressions; `startBatch` now returns `Boolean` to prevent batch retry button lockups; tightened Cloudflare challenge matching and mid-title `ERR_*` filtering.
+- **v4.6.12** (`versionCode 104`): 0ms optimistic queued state updates on single/batch history retries with anti-regression persistence; full-pipeline filtering of error/challenge page titles.
+- **v4.6.11** (`versionCode 103`): End-to-end battery optimization whitelist request flow at startup and pre-download with 3-tier OEM ROM fallback intents and persistent anti-nag flags.
+
+</details>
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete `v4.5.0`–`v4.6.15` history.
+
+---
+
+## ⬇️ Quick Download & SHA-256 Verification
+
+Grab the signed release from **[GitHub Releases (v4.6.15)](https://github.com/12378712778/VidSave/releases/latest)**:
+
+| Release Artifact | Details |
+|---|---|
+| `VidSave-4.6.15-arm64.apk` | Signed release APK (~54.5 MB / 57,122,014 B, `arm64-v8a` only, Android 7.0+ / API 24+) |
+| `SHA256SUMS.txt` | Official SHA-256 checksum manifest |
+
+Verify integrity before installing:
+
+```bash
+# Linux / macOS
+sha256sum -c SHA256SUMS.txt
+```
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\VidSave-4.6.15-arm64.apk -Algorithm SHA256
+# Compare the output hash against SHA256SUMS.txt
+```
+
+---
+
+## 🛠️ Build from Source
 
 ### Toolchain Requirements
 
-Configure `JAVA_HOME` and `ANDROID_HOME` with the following versions:
-
 | Component | Version |
 |---|---|
-| JDK | 17 |
-| Android SDK Platform | `android-36` |
-| Build Tools | `36.0.0` |
-| Gradle | `8.13` |
-| Android Gradle Plugin (AGP) | `8.13.2` |
+| JDK | `17` (`JAVA_HOME`) |
+| Android SDK Platform | `android-36` (`ANDROID_HOME`) |
+| Android Build Tools | `36.0.0` |
+| Android NDK | Installed via `ANDROID_NDK_HOME` or `ANDROID_HOME/ndk/` (auto-resolves `libc++_shared.so` on release) |
+| Gradle / AGP | `8.13` / `8.13.2` |
 | Kotlin | `2.3.0` |
 
-### 1. Debug Build & Unit Tests (No Release Signing Required)
-
-Linux / macOS:
+### 1. Debug Build & L1 Unit Tests (No Release Signing Required)
 
 ```bash
 export JAVA_HOME="<path-to-jdk-17>"
@@ -155,7 +304,8 @@ export ANDROID_HOME="<path-to-android-sdk>"
 ./gradlew assembleDebug --console=plain
 ```
 
-Windows PowerShell:
+<details>
+<summary>Windows PowerShell Commands</summary>
 
 ```powershell
 $env:JAVA_HOME = "<path-to-jdk-17>"
@@ -165,9 +315,11 @@ $env:ANDROID_HOME = "<path-to-android-sdk>"
 .\gradlew.bat assembleDebug --console=plain
 ```
 
-### 2. Release Build (Fail-Fast Signing)
+</details>
 
-Release builds enforce a **fail-fast signing gate** and will never silently fall back to the debug keystore. Provide release signing credentials using either method below (never commit keystores or `keystore.properties` to version control):
+### 2. Release Build (Fail-Fast Signing Gate + L4 Verification)
+
+Release builds enforce a **fail-fast signing gate** and will never silently fall back to the debug keystore. Supply signing credentials using either method below (never commit keystores or `keystore.properties`):
 
 - **Option A — `keystore.properties` in the repository root:**
   ```properties
@@ -182,39 +334,39 @@ Release builds enforce a **fail-fast signing gate** and will never silently fall
   export VS_STORE_PASSWORD="your_store_password"
   export VS_KEY_ALIAS="your_key_alias"
   export VS_KEY_PASSWORD="your_key_password"
+  # Optional: pin expected release certificate fingerprint during L4 verification
+  export VS_EXPECTED_CERT_SHA256="<expected-64-hex-sha256>"
   ```
 
-Then build and verify the release APK:
+Build and verify the release APK:
 
 ```bash
 ./gradlew assembleRelease --console=plain
 python3 tools/verify_release.py
 ```
 
-The signed APK is written to `app/build/outputs/apk/release/app-release.apk` with its R8 mapping at `app/build/outputs/mapping/release/mapping.txt`. Once `tools/verify_release.py` passes, it writes the verified release artifact `VidSave-4.6.15-arm64.apk` to the repository root. You can optionally pin an expected signing certificate fingerprint via `VS_EXPECTED_CERT_SHA256` or `--expected-cert-sha256`.
+The signed APK is output to `app/build/outputs/apk/release/app-release.apk` with its R8 mapping at `app/build/outputs/mapping/release/mapping.txt`. Once L4 verification passes, `VidSave-4.6.15-arm64.apk` is written to the repository root.
 
-## 4-Layer Verification
+---
 
-| Layer | Command | Coverage | Device Required |
-|---|---|---|---|
-| **L1** | `./gradlew testDebugUnitTest --offline` | 21 primary JVM unit test suites: `AppNetworkCallbackTest`, `BatteryOptimizationPromptTest`, `DirectDownloaderTest`, `DownloadQueuePersistenceTest`, `DownloadQueueTest`, `FastExtractorsTest`, `HistoryOptimisticStatusTest`, `HlsDownloaderTest`, `LinkClassifierTest`, `LinkParserTest`, `Mp4MuxPtsTest`, `NetClientTest`, `PagePullerBridgeTest`, `PageSnifferTest`, `StoresTest`, `TelegramChannelTest`, `TitleSanitizerTest`, `VaultChunkedTest`, `VaultSecurityTest`, `VideoJsonTest`, `YtDlpRunnerTest` | No |
-| **L2** | `python3 tools/test_js_e2e.py` | Extracts injected JavaScript directly from Kotlin sources and runs real-Chromium (Playwright) E2E tests covering HLS, AES-128, sliding-window key rotation, overlay confirmation, and `fetch`/`XHR` hooks | No (local browser) |
-| **L3** | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | Real Android WebView E2E: non-intrusive background mounting, in-page pull → decrypt → remux → media validation, and VSE3 / ExoPlayer playback | Yes (emulator or device) |
-| **L4** | `python3 tools/verify_release.py` | Verifies Release APK `versionName`/`versionCode` (`4.6.15` / `107`), `arm64-v8a` single-ABI packaging, non-empty `lib/arm64-v8a/libc++_shared.so`, release certificate check (with optional `VS_EXPECTED_CERT_SHA256` pinning), DEX probes + R8 `mapping.txt` verification, and SHA-256 digest | No |
+## ⚠️ Known Limitations & Legal Notice
 
-## Known Limitations
+- **Telegram Scope**: Supports public channel history pagination and single public posts via web preview; private channels and groups require MTProto credentials and are not built in.
+- **DRM Streams**: Widevine and other DRM-protected streams cannot be downloaded.
+- **X High-Bitrate & Network Access**: Certain high-bitrate posts require imported login cookies via `CookieActivity`; restricted networks require a global/system proxy (Fake-IP supported out of the box).
+- **Platform Support**: Requires Android 7.0+ (`minSdk 24`); official release APKs target `arm64-v8a` only.
+- **Vault Data Loss on Uninstall**: VSE3 encrypted files and Android Keystore keys are bound to local app storage—uninstalling VidSave or clearing app data permanently erases all vaulted videos.
+- **Legal & Compliance Notice**: VidSave is intended solely for downloading and saving media content that you have the legal right to access. Do not use it for unauthorized redistribution, copyright infringement, or any violation of applicable laws or platform terms.
 
-- **Telegram**: Public channels and single public posts are fetched via the web preview channel; private channels and groups require MTProto credentials and are not supported.
-- **DRM-Protected Streams**: Widevine and other DRM-encrypted streams cannot be downloaded.
-- **X High-Bitrate & Network Access**: Certain high-bitrate X posts require imported login cookies; restricted network environments require a global/system proxy.
-- **Platform Support**: Requires `minSdk 24` (Android 7.0+); official release APKs bundle `arm64-v8a` only.
-- **Private Vault Data Loss on Uninstall**: Encrypted vault files and Android Keystore keys are bound to local app storage—uninstalling VidSave or clearing app data permanently erases all vaulted videos.
-- **Third-Party Browser Vaults (Scoped Storage)**: Android 10+ Scoped Storage blocks apps from writing into another app's `Android/data/<pkg>` directory (and third-party vaults maintain independent encryption indexes). Enable **"Save directly to Private Vault"** on VidSave's home screen instead to keep downloads hidden from system galleries and file managers.
+---
 
-## Legal & Compliance Notice
+<div align="center">
 
-VidSave is intended solely for downloading and saving media content that you have the legal right to access. Do not use this application for unauthorized redistribution, copyright infringement, or any violation of applicable laws or platform terms.
+## ⭐ Star & Contribute · GPL-3.0
 
-## License
+VidSave is proudly open source under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**.
 
-This project is licensed under the **GNU General Public License v3.0** — see the [LICENSE](LICENSE) file for details.
+If VidSave saves you from 403 storms, throttled streams, and ad-bloated downloaders, give it a **Star ⭐** to support ongoing engineering!
+Contributions are welcome — open an [Issue](https://github.com/12378712778/VidSave/issues) or submit a Pull Request.
+
+</div>

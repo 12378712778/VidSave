@@ -1,0 +1,61 @@
+name: Feature Request
+description: Propose a new capability, download engine enhancement, player improvement, or governance/CI upgrade.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping shape VidSave! Please describe the problem you want to solve so maintainers can evaluate architectural fit and security implications.
+
+  - type: dropdown
+    id: target_subsystem
+    attributes:
+      label: Target Subsystem
+      description: Which part of VidSave would this feature primarily affect?
+      options:
+        - Download Engine & Queue (DownloadEngine / DirectDownloader / DownloadService)
+        - HLS & In-Page Puller (HlsDownloader / PagePuller)
+        - WebView Sniffer & Extractors (SniffActivity / FastExtractors / YtDlpRunner)
+        - Private Vault & Media3 Player (VaultStore / VaultChunked / VaultPlayerActivity)
+        - History, Cookies & UI/UX (HistoryActivity / CookieStore / MainActivity)
+        - Security, Build & CI/Verification (NetClient / Gradle / verify_release.py)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem_statement
+    attributes:
+      label: Problem Statement / Motivation
+      description: What real-world workflow or limitation does this address?
+      placeholder: "When downloading long HLS streams on unstable mobile networks, ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, UX, or API/protocol change as clearly as possible.
+      placeholder: "Add configurable ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Mention any workarounds or alternative designs you considered and why they fall short.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution_checks
+    attributes:
+      label: Scope & Contribution
+      options:
+        - label: I have checked existing issues and CHANGELOG.md to ensure this is not already implemented or tracked.
+          required: true
+        - label: I am willing to help test or submit a Pull Request for this feature (optional).
+          required: false

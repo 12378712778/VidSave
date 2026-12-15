@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500" viewBox="0 0 1200 500" role="img" aria-label="VidSave Engineering Architecture and Multi-Path Fallback Pipeline">
+  <defs>
+    <!-- Card Gradients -->
+    <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1221"/>
+    </linearGradient>
+    <linearGradient id="top-bar-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+
+    <!-- Arrowhead Markers -->
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" fill="#2DD4BF"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 Z" fill="#60A5FA"/>
+    </marker>
+
+    <clipPath id="arch-clip">
+      <rect x="1" y="1" width="1198" height="498" rx="16" ry="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#arch-clip)">
+    <!-- Solid High-Contrast Dark Card Background -->
+    <rect x="0" y="0" width="1200" height="500" fill="url(#bg-card)"/>
+
+    <!-- Top Accent Line -->
+    <rect x="0" y="0" width="1200" height="3.5" fill="url(#top-bar-grad)"/>
+
+    <!-- Diagram Header -->
+    <text x="28" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#F8FAFC" letter-spacing="-0.2">VidSave Architecture &amp; Multi-Path Fallback Pipeline</text>
+    <text x="1172" y="37" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="600" fill="#2DD4BF">v4.6.15 · MULTI-PATH FAIL-CLOSED</text>
+    <line x1="24" y1="52" x2="1176" y2="52" stroke="#1E293B" stroke-width="1.2"/>
+
+    <!-- ==================== TIER 1: INPUT LAYER ==================== -->
+    <g id="tier-1">
+      <!-- Left Rail Badge -->
+      <rect x="24" y="66" width="136" height="66" rx="10" fill="#131E32" stroke="#1E293B" stroke-width="1.2"/>
+      <text x="40" y="93" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#2DD4BF">01 · INPUT</text>
+      <text x="40" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#94A3B8">Sources &amp; Auth</text>
+
+      <!-- Card 1: WebView Sniffer -->
+      <rect x="176" y="66" width="239" height="66" rx="10" fill="#162135" stroke="#334155" stroke-width="1.2"/>
+      <text x="295.5" y="93" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">WebView Sniffer</text>
+      <text x="295.5" y="114" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Live Stream &amp; M3U8 Hook</text>
+
+      <!-- Card 2: URL Share -->
+      <rect x="429" y="66" width="239" height="66" rx="10" fill="#162135" stroke="#334155" stroke-width="1.2"/>
+      <text x="548.5" y="93" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">URL Share</text>
+      <text x="548.5" y="114" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">System Intent &amp; Clipboard</text>
+
+      <!-- Card 3: Telegram Public Channel -->
+      <rect x="682" y="66" width="240" height="66" rx="10" fill="#162135" stroke="#334155" stroke-width="1.2"/>
+      <text x="802" y="93" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">Telegram Public Channel</text>
+      <text x="802" y="114" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Public Media Extractor</text>
+
+      <!-- Card 4: CookieStore -->
+      <rect x="936" y="66" width="240" height="66" rx="10" fill="#162135" stroke="#2DD4BF" stroke-opacity="0.45" stroke-width="1.2"/>
+      <text x="1056" y="93" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">CookieStore</text>
+      <text x="1056" y="114" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#2DD4BF">Independent Keystore</text>
+    </g>
+
+    <!-- Vertical Connectors: Tier 1 -> Tier 2 -->
+    <g stroke="#64748B" stroke-width="1.6" fill="none">
+      <line x1="295.5" y1="132" x2="295.5" y2="154" marker-end="url(#arrow-slate)"/>
+      <line x1="548.5" y1="132" x2="548.5" y2="154" marker-end="url(#arrow-slate)"/>
+      <line x1="802" y1="132" x2="802" y2="154" marker-end="url(#arrow-slate)"/>
+      <line x1="1056" y1="132" x2="1056" y2="154" stroke="#2DD4BF" stroke-opacity="0.8" marker-end="url(#arrow-teal)"/>
+    </g>
+
+    <!-- ==================== TIER 2: NETWORK SECURITY LAYER ==================== -->
+    <g id="tier-2">
+      <!-- Left Rail Badge -->
+      <rect x="24" y="158" width="136" height="64" rx="10" fill="#131E32" stroke="#1E293B" stroke-width="1.2"/>
+      <text x="40" y="185" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#60A5FA">02 · NETWORK</text>
+      <text x="40" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#94A3B8">Security Guard</text>
+
+      <!-- Unified NetClient Security Bar -->
+      <rect x="176" y="158" width="1000" height="64" rx="10" fill="#132038" stroke="#60A5FA" stroke-opacity="0.65" stroke-width="1.5"/>
+
+      <!-- NetClient Title -->
+      <text x="198" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="800" fill="#60A5FA">NetClient</text>
+      <line x1="296" y1="173" x2="296" y2="207" stroke="#334155" stroke-width="1.2"/>
+
+      <!-- Security Feature Pills -->
+      <rect x="314" y="173" width="136" height="34" rx="8" fill="#0F172A" stroke="#334155" stroke-width="1.1"/>
+      <text x="382" y="195" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#F8FAFC">SSRF Guard</text>
+
+      <rect x="466" y="173" width="114" height="34" rx="8" fill="#0F172A" stroke="#334155" stroke-width="1.1"/>
+      <text x="523" y="195" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#F8FAFC">Fake-IP</text>
+
+      <rect x="596" y="173" width="224" height="34" rx="8" fill="#0F172A" stroke="#334155" stroke-width="1.1"/>
+      <text x="708" y="195" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#F8FAFC">Anti-HTTP-Downgrade</text>
+
+      <rect x="836" y="173" width="320" height="34" rx="8" fill="#0F172A" stroke="#2DD4BF" stroke-opacity="0.5" stroke-width="1.1"/>
+      <text x="996" y="195" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#2DD4BF">Multi-Pool HTTP/1.1 &amp; HTTP/2</text>
+    </g>
+
+    <!-- Vertical Connectors: Tier 2 -> Tier 3 -->
+    <g fill="none" stroke-width="1.8">
+      <line x1="360" y1="222" x2="360" y2="246" stroke="#60A5FA" marker-end="url(#arrow-blue)"/>
+      <line x1="988" y1="222" x2="988" y2="246" stroke="#60A5FA" marker-end="url(#arrow-blue)"/>
+    </g>
+
+    <!-- ==================== TIER 3: DOWNLOAD & SELF-HEALING LAYER ==================== -->
+    <g id="tier-3">
+      <!-- Left Rail Badge -->
+      <rect x="24" y="250" width="136" height="102" rx="10" fill="#131E32" stroke="#1E293B" stroke-width="1.2"/>
+      <text x="40" y="294" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#2DD4BF">03 · ENGINE</text>
+      <text x="40" y="316" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#94A3B8">Self-Healing</text>
+
+      <!-- Left Block: DirectDownloader / HlsDownloader -->
+      <rect x="176" y="250" width="368" height="102" rx="10" fill="#162135" stroke="#2DD4BF" stroke-opacity="0.55" stroke-width="1.4"/>
+      <text x="360" y="280" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">DirectDownloader / HlsDownloader</text>
+      <text x="360" y="306" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#2DD4BF">403 Adaptive Backoff + Speed Rotation</text>
+      <text x="360" y="331" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Multi-pool segment &amp; range concurrency</text>
+
+      <!-- Bidirectional Arrow Left <-> Center -->
+      <line x1="550" y1="301" x2="584" y2="301" stroke="#2DD4BF" stroke-width="2" marker-start="url(#arrow-teal)" marker-end="url(#arrow-teal)"/>
+
+      <!-- Center Shared Cache Node -->
+      <rect x="590" y="256" width="168" height="90" rx="10" fill="#0D262B" stroke="#2DD4BF" stroke-width="1.6" stroke-dasharray="5 3"/>
+      <text x="674" y="283" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#2DD4BF">Shared Cache</text>
+      <text x="674" y="307" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14.5" font-weight="700" fill="#F8FAFC">.hls_cache_*</text>
+      <text x="674" y="330" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Zero-Loss Resume</text>
+
+      <!-- Bidirectional Arrow Center <-> Right -->
+      <line x1="764" y1="301" x2="798" y2="301" stroke="#2DD4BF" stroke-width="2" marker-start="url(#arrow-teal)" marker-end="url(#arrow-teal)"/>
+
+      <!-- Right Block: PagePuller / YtDlpRunner + FFmpeg -->
+      <rect x="804" y="250" width="372" height="102" rx="10" fill="#162135" stroke="#60A5FA" stroke-opacity="0.55" stroke-width="1.4"/>
+      <text x="990" y="280" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">PagePuller / YtDlpRunner</text>
+      <text x="990" y="306" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#60A5FA">In-Page WebView HLS Fallback</text>
+      <text x="990" y="331" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">+ FFmpeg Lossless Remux</text>
+    </g>
+
+    <!-- Branching Connectors: Tier 3 -> Tier 4 -->
+    <g fill="none" stroke-width="1.8">
+      <!-- From Engine Bus down to Public Downloads & VSE3 Vault -->
+      <path d="M 674 352 L 674 366 L 290 366 L 290 380" stroke="#60A5FA" marker-end="url(#arrow-blue)"/>
+      <path d="M 674 352 L 674 380" stroke="#2DD4BF" marker-end="url(#arrow-teal)"/>
+    </g>
+
+    <!-- ==================== TIER 4: DELIVERY & VAULT LAYER ==================== -->
+    <g id="tier-4">
+      <!-- Left Rail Badge -->
+      <rect x="24" y="384" width="136" height="92" rx="10" fill="#131E32" stroke="#1E293B" stroke-width="1.2"/>
+      <text x="40" y="424" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#60A5FA">04 · OUTPUT</text>
+      <text x="40" y="446" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#94A3B8">Delivery &amp; Vault</text>
+
+      <!-- Left Output: Public Downloads -->
+      <rect x="176" y="384" width="228" height="92" rx="10" fill="#162135" stroke="#334155" stroke-width="1.3"/>
+      <text x="290" y="413" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">Public Downloads</text>
+      <text x="290" y="437" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#60A5FA">MediaExport</text>
+      <text x="290" y="460" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Standard Gallery Export</text>
+
+      <!-- OR Divider Pill -->
+      <rect x="415" y="416" width="38" height="28" rx="14" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+      <text x="434" y="434.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#E2E8F0">OR</text>
+
+      <!-- Center Output: Fail-Closed VSE3 Vault -->
+      <rect x="464" y="384" width="406" height="92" rx="10" fill="#0F262B" stroke="#2DD4BF" stroke-width="1.6"/>
+      <text x="667" y="413" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#2DD4BF">Fail-Closed VSE3 Vault</text>
+      <text x="667" y="437" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#F8FAFC">Android Keystore + Per-File 256-bit DEK</text>
+      <text x="667" y="460" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">AES-256-GCM Authenticated Encryption</text>
+
+      <!-- Arrow: Vault -> Media3/ExoPlayer -->
+      <line x1="870" y1="430" x2="900" y2="430" stroke="#2DD4BF" stroke-width="2" marker-end="url(#arrow-teal)"/>
+
+      <!-- Right Output: Media3/ExoPlayer -->
+      <rect x="906" y="384" width="270" height="92" rx="10" fill="#162135" stroke="#60A5FA" stroke-opacity="0.65" stroke-width="1.4"/>
+      <text x="1041" y="413" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">Media3 / ExoPlayer</text>
+      <text x="1041" y="437" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#60A5FA">Freeze-Recovery Watchdog</text>
+      <text x="1041" y="460" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Encrypted Stream Playback</text>
+    </g>
+  </g>
+
+  <!-- Crisp Outer Border -->
+  <rect x="1" y="1" width="1198" height="498" rx="16" ry="16" fill="none" stroke="#334155" stroke-opacity="0.7" stroke-width="1.5"/>
+</svg>

@@ -1,0 +1,109 @@
+name: Bug Report
+description: Report a crash, download failure, playback freeze, or security/regression bug in VidSave.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please check [CHANGELOG.md](https://github.com/12378712778/VidSave/blob/main/CHANGELOG.md) and [Releases](https://github.com/12378712778/VidSave/releases) to confirm the issue still reproduces on the latest version.
+
+        **Security vulnerabilities:** Do **not** open a public issue for security bugs. Follow the private disclosure process in [SECURITY.md](https://github.com/12378712778/VidSave/blob/main/SECURITY.md).
+
+  - type: input
+    id: app_version
+    attributes:
+      label: VidSave Version
+      description: Version shown in the app or APK filename (e.g., `v4.6.15` / `versionCode 107`).
+      placeholder: "v4.6.15"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: android_version
+    attributes:
+      label: Android Version
+      description: Select the Android OS version running on your device.
+      options:
+        - Android 16 (API 36)
+        - Android 15 (API 35)
+        - Android 14 (API 34)
+        - Android 13 (API 33)
+        - Android 12 / 12L (API 31–32)
+        - Android 11 (API 30)
+        - Android 10 (API 29)
+        - Android 7.0–9.0 (API 24–28)
+        - Other / Custom ROM
+    validations:
+      required: true
+
+  - type: input
+    id: device_rom
+    attributes:
+      label: Device Model & ROM
+      description: Hardware model and OS skin/ROM (e.g., Pixel 8 / Android 15, Xiaomi 14 / HyperOS 2).
+      placeholder: "Pixel 8 / Android 15 (arm64-v8a)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: download_path
+    attributes:
+      label: Affected Download Path / Subsystem
+      description: Which pipeline or subsystem was active when the bug occurred?
+      options:
+        - Direct (DirectDownloader — MP4/direct URL)
+        - HLS (HlsDownloader — M3U8 concurrent segments)
+        - PagePuller (In-page WebView fetch fallback / .hls_cache_* resume)
+        - yt-dlp (YtDlpRunner — Bilibili / YouTube / 1,800+ sites)
+        - Vault (VaultStore / VSE3 encryption / VaultPlayerActivity / ExoPlayer)
+        - WebView Sniffer / Cookies (SniffActivity / CookieStore)
+        - Queue / Background Service / History (DownloadService / DownloadQueue / HistoryStore)
+        - Build / Packaging / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction_steps
+    attributes:
+      label: Steps to Reproduce
+      description: Provide clear, minimal steps to trigger the issue. Use generic/public example URLs only.
+      placeholder: |
+        1. Open VidSave and paste a public test URL (or open SniffActivity / Vault).
+        2. Tap Download (concurrency = 2, Private Vault = off/on).
+        3. Observe failure / freeze / crash after ~15 seconds.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what actually happened.
+      placeholder: |
+        **Expected:** Download completes and exports to Downloads/VidSave.
+        **Actual:** Fails with HTTP 403 / stalls at 0 KB/s / player freezes at 00:00.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs / Crash Report
+      description: Paste relevant task logs, `last_crash.txt` output, or `adb logcat -s VidSave` excerpts. Remove any private URLs, cookies, or tokens first.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitized_log_checklist
+    attributes:
+      label: Sanitized Log & Pre-Submission Checklist
+      description: Please confirm all items before submitting.
+      options:
+        - label: I have removed all cookies (`auth_token`, `ct0`, `Cookie`, `Authorization`), signed query tokens, and personal credentials from logs and screenshots.
+          required: true
+        - label: I have redacted any private/sensitive URLs and Private Vault titles or filenames.
+          required: true
+        - label: I have verified this issue on the latest release (or checked open issues to avoid duplicates).
+          required: true
