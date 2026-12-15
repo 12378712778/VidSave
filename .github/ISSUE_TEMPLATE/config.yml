@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Q&A & Usage Discussions
+    url: https://github.com/12378712778/VidSave/discussions
+    about: Ask usage questions, share site-compatibility tips, or browse 403/VSE3/Obtainium Q&A before opening an issue.
   - name: Release Notes & Changelog
     url: https://github.com/12378712778/VidSave/blob/main/CHANGELOG.md
     about: Check recent fixes, engine upgrades, and version history before filing a report.
