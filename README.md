@@ -8,7 +8,7 @@
 
 简体中文 | [English](README_EN.md)
 
-> 当前版本 **v4.6.14**（`versionCode 106`）
+> 当前版本 **v4.6.15**（`versionCode 107`）
 >
 > 自研安卓视频下载与私密播放器，底层下载引擎集成 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 与 [youtubedl-android](https://github.com/yausername/youtubedl-android)（`io.github.junkfood02.youtubedl-android:library` / `ffmpeg` 均为 `0.18.1`），配合自研 OkHttp HTTP/2 多路动态抢单直链引擎、原生 HLS 并发引擎、WebView 页面内拉流与 VSE3 信封加密私密空间。
 
@@ -16,7 +16,7 @@
 
 前往 [GitHub Releases 最新版本](https://github.com/12378712778/VidSave/releases/latest) 下载正式安装包：
 
-- **安装包**：`VidSave-4.6.14-arm64.apk`（仅 `arm64-v8a` 单架构，支持 Android 7.0+ / API 24+）
+- **安装包**：`VidSave-4.6.15-arm64.apk`（仅 `arm64-v8a` 单架构，支持 Android 7.0+ / API 24+）
 - **完整性校验**：下载同目录下的 `SHA256SUMS.txt`，安装前核对 APK 的 SHA-256 哈希值：
   ```bash
   sha256sum -c SHA256SUMS.txt
@@ -35,13 +35,15 @@
 
 **为什么不用单一开源项目**：`yt-dlp` 的 Telegram extractor 只有 `telegram:embed`，只能下 `t.me` 单条公开帖；公开频道历史通过服务端渲染预览页 `t.me/s/<频道>` 翻页采集后逐条入队。私密频道 / 群组需要 MTProto（API 凭据），未内置。
 
-## 近期更新（v4.6.14）
+## 近期更新（v4.6.15）
 
-- **开源发布合规清理**：清理冗余注释与非通用过滤词条，将前置遮罩自动确认逻辑泛化为通用弹窗处理，并规范化单元测试占位数据。
-- **签名证书指纹校验配置化**：`tools/verify_release.py` 移除硬编码个人发布证书 SHA-256 指纹，改为支持通过环境变量 `VS_EXPECTED_CERT_SHA256` 或 `--expected-cert-sha256` 参数按需锁定；版本号升级至 `4.6.14`（`versionCode = 106`）。
+- **恢复通用网页 HLS 页面内拉流兜底**：当直连 `HlsDownloader` 因 CDN 的 `Origin`/`Cookie` 限制失败时，恢复通用页面内 HLS `PagePuller` 兜底路径（`fallbackToPagePuller = true`），并在 R8 混淆构建下自然保留 `PagePuller`。
+- **Release 构建可复现解析 `libc++_shared.so`**：在 Release 构建期间从 Android NDK 自动解析 `arm64-v8a` 架构的 `libc++_shared.so` 至 `build/generated/ndkJniLibs`，保障原生库打包与 L4 门禁校验稳定可复现；版本号升级至 `4.6.15`（`versionCode = 107`）。
 
 <details>
-<summary>展开查看 v4.6.11–v4.6.13 更新摘要</summary>
+<summary>展开查看 v4.6.11–v4.6.14 更新摘要</summary>
+
+- **v4.6.14**（`versionCode 106`）：开源发布合规清理（清理冗余注释、非通用过滤词条与单元测试占位数据，泛化通用弹窗处理）；`tools/verify_release.py` 移除硬编码证书指纹并支持通过 `VS_EXPECTED_CERT_SHA256` 或 `--expected-cert-sha256` 按需锁定。
 
 - **v4.6.13**（`versionCode 105`）：修复入队历史状态同步与并发 worker 写入之间的竞态倒灌；`startBatch` 改为返回 `Boolean` 防止批量重试启动失败锁死按钮；收紧 Cloudflare 拦截页匹配规则并支持标题中段 `ERR_*` 错误码拦截。
 - **v4.6.12**（`versionCode 104`）：历史页单条重下/全部重试支持 0ms 乐观更新排队状态并在入队落盘阶段防状态回退；全链路拦截「网页无法打开」等错误页与拦截页标题污染视频文件名。
@@ -199,7 +201,7 @@ Release 构建已启用 **fail-fast 签名门禁**，禁止静默回退 debug �
 python3 tools/verify_release.py
 ```
 
-产物位于 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`，核验通过后自动在根目录生成 `VidSave-4.6.14-arm64.apk`。
+产物位于 `app/build/outputs/apk/release/app-release.apk`，R8 混淆映射位于 `app/build/outputs/mapping/release/mapping.txt`，核验通过后自动在根目录生成 `VidSave-4.6.15-arm64.apk`。
 
 ## 自动化验证（四层）
 
@@ -208,7 +210,7 @@ python3 tools/verify_release.py
 | L1 | `./gradlew testDebugUnitTest --offline` | 21 个主测试类：`AppNetworkCallbackTest` / `BatteryOptimizationPromptTest` / `DirectDownloaderTest` / `DownloadQueuePersistenceTest` / `DownloadQueueTest` / `FastExtractorsTest` / `HistoryOptimisticStatusTest` / `HlsDownloaderTest` / `LinkClassifierTest` / `LinkParserTest` / `Mp4MuxPtsTest` / `NetClientTest` / `PagePullerBridgeTest` / `PageSnifferTest` / `StoresTest` / `TelegramChannelTest` / `TitleSanitizerTest` / `VaultChunkedTest` / `VaultSecurityTest` / `VideoJsonTest` / `YtDlpRunnerTest` | 不要 |
 | L2 | `python3 tools/test_js_e2e.py` | 直接从 Kotlin 源码抽取注入 JS，在真实 Chromium（Playwright）中验证 HLS/AES-128/滑动窗口/遮罩确认/fetch-XHR 钩子 | 不要（需本机浏览器） |
 | L3 | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | 真 Android WebView 端到端：不可见挂载无穿模、页面内拉流→解密→重封装→校验、VSE3/ExoPlayer 播放 | 要模拟器/真机 |
-| L4 | `python3 tools/verify_release.py` | Release 包 versionCode/versionName（4.6.14 / 106）、arm64-v8a 单架构 ABI 与 `lib/arm64-v8a/libc++_shared.so` 原生库门禁、签名证书校验（支持 `VS_EXPECTED_CERT_SHA256` 指纹锁定）、DEX 探针 + R8 `mapping.txt` 映射核验、SHA-256 | 不要 |
+| L4 | `python3 tools/verify_release.py` | Release 包 versionCode/versionName（4.6.15 / 107）、arm64-v8a 单架构 ABI 与 `lib/arm64-v8a/libc++_shared.so` 原生库门禁、签名证书校验（支持 `VS_EXPECTED_CERT_SHA256` 指纹锁定）、DEX 探针 + R8 `mapping.txt` 映射核验、SHA-256 | 不要 |
 
 ## 已知限制
 

@@ -398,6 +398,7 @@ class DownloadEngine(
                     activeHlsBase = activeHlsBase,
                     onStage = { t -> stage(t) },
                     onLine = { p, eta, line -> handleLine(p, eta, line) },
+                    fallbackToPagePuller = true,
                     fallbackHint = task.hint,
                     onHlsCacheDir = recordHlsCacheDir,
                     inPagePuller = inPagePuller,
@@ -978,17 +979,21 @@ class DownloadEngine(
             found
         }
         val cleanHit = enrichCleanTitle(hit, url, fallbackHint)
+        val resolvedHlsPlaylist = AtomicReference<String?>(null)
         val got = downloadSniffed(
             cleanHit, outDir, vaultId, before, procId, activeHlsBase, onLine,
             onHlsCacheDir = onHlsCacheDir,
-            onHlsFailInfo = { lastHlsFailInfo.set(it) }
+            onHlsFailInfo = { lastHlsFailInfo.set(it) },
+            onResolvedHlsPlaylist = { resolvedHlsPlaylist.set(it) }
         )
-        if (got != null || !fallbackToPagePuller) return got
+        val hlsPlaylistUrl = resolvedHlsPlaylist.get()
+        if (got != null || !fallbackToPagePuller || hlsPlaylistUrl == null) return got
         return pullInPageFallback(
             url, cleanHit, outDir, vaultId, activeHlsBase, onStage, onLine,
             inPagePuller = inPagePuller,
             inPagePullerCacheMode = inPagePullerCacheMode,
-            lastHlsFailInfo = lastHlsFailInfo
+            lastHlsFailInfo = lastHlsFailInfo,
+            playlistUrl = hlsPlaylistUrl
         )
     }
 
@@ -1090,23 +1095,32 @@ class DownloadEngine(
         onLine: (Float, Long, String?) -> Unit,
         inPagePuller: AtomicBoolean = AtomicBoolean(false),
         inPagePullerCacheMode: AtomicBoolean = AtomicBoolean(false),
-        lastHlsFailInfo: AtomicReference<HlsDownloader.FailInfo?> = AtomicReference(null)
+        lastHlsFailInfo: AtomicReference<HlsDownloader.FailInfo?> = AtomicReference(null),
+        playlistUrl: String = found.url
     ): File? {
         val failInfo = lastHlsFailInfo.get()
         if (failInfo?.kind == HlsDownloader.FailKind.SECURITY_BLOCKED) {
             host.log("安全拦截已终止下载，跳过页内拉流兜底")
             return null
         }
+        if (failInfo?.kind == HlsDownloader.FailKind.DISK_FULL) {
+            host.log("磁盘空间不足已终止下载，跳过页内拉流兜底")
+            return null
+        }
+        if (failInfo?.httpCode == 404 || failInfo?.httpCode == 410) {
+            host.log("直连 HLS 返回 HTTP ${failInfo.httpCode}（资源已失效），跳过页内拉流兜底")
+            return null
+        }
         val rawTitle = resolveCleanTitle(found.title, pageUrl)
         val base = if (vaultId != null) "$vaultId.${sanitizeName(rawTitle)}" else sanitizeName(rawTitle)
         val effectiveBase = activeHlsBase.get()?.takeIf { it.isNotBlank() } ?: base
-        val hasSaved = HlsDownloader.hasSavedProgress(outDir, effectiveBase, playlistUrl = found.url) ||
-            (effectiveBase != base && HlsDownloader.hasSavedProgress(outDir, base, playlistUrl = found.url))
+        val hasSaved = HlsDownloader.hasSavedProgress(outDir, effectiveBase, playlistUrl = playlistUrl) ||
+            (effectiveBase != base && HlsDownloader.hasSavedProgress(outDir, base, playlistUrl = playlistUrl))
         val authCacheDir = if (hasSaved && failInfo?.kind == HlsDownloader.FailKind.AUTH_FORBIDDEN) {
             failInfo.cacheDir ?: HlsDownloader.cacheDirFor(
                 outDir,
                 effectiveBase,
-                HlsDownloader.normalizeCacheKey(found.url, effectiveBase)
+                HlsDownloader.normalizeCacheKey(playlistUrl, effectiveBase)
             )
         } else {
             null
@@ -1119,7 +1133,7 @@ class DownloadEngine(
                     HlsDownloader.clearCache(outDir, effectiveBase)
                     if (effectiveBase != base) {
                         HlsDownloader.clearCache(outDir, base)
-                        HlsDownloader.clearCache(outDir, base, HlsDownloader.normalizeCacheKey(found.url, base))
+                        HlsDownloader.clearCache(outDir, base, HlsDownloader.normalizeCacheKey(playlistUrl, base))
                     }
                 }
                 host.log("直连 HLS 遭 ${failInfo.httpCode.takeIf { it > 0 } ?: 403} 拦截且无完整分片可续传，已清理残留临时缓存，转入页内单文件拉流…")
@@ -1139,7 +1153,7 @@ class DownloadEngine(
         val pullTargetPage = found.referer?.takeIf { NetClient.isPublicHttpUrl(it) } ?: pageUrl
         return runPagePullerAndFinalize(
             pageUrl = pullTargetPage,
-            playlistUrls = listOf(found.url),
+            playlistUrls = listOf(playlistUrl),
             outDir = outDir,
             base = base,
             vaultId = vaultId,
@@ -1166,7 +1180,8 @@ class DownloadEngine(
         onLine: (Float, Long, String?) -> Unit,
         sourceKey: String? = null,
         onHlsCacheDir: ((String) -> Unit)? = null,
-        onHlsFailInfo: ((HlsDownloader.FailInfo) -> Unit)? = null
+        onHlsFailInfo: ((HlsDownloader.FailInfo) -> Unit)? = null,
+        onResolvedHlsPlaylist: ((String) -> Unit)? = null
     ): File? {
         val rawTitle = resolveCleanTitle(found.title, found.referer ?: found.url)
         val title = sanitizeName(rawTitle)
@@ -1202,10 +1217,12 @@ class DownloadEngine(
 
         var redirectedToHls = false
         val got = if (playlist != null) {
+            onResolvedHlsPlaylist?.invoke(playlist)
             downloadHlsWithFallback(found, playlist, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir, onHlsFailInfo)
         } else {
             httpFetch(found, outDir, base, before, procId, onLine, vaultId, sourceKey, onHlsCacheDir, onHlsFailInfo) {
                 redirectedToHls = true
+                onResolvedHlsPlaylist?.invoke(found.url)
             }
         }
         val allowShortClip = playlist == null && !redirectedToHls && FastExtractors.isDirectSingleMedia(found.url)

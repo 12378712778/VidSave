@@ -1,6 +1,11 @@
 # 更新日志（Changelog）
 
-本文档记录 VidSave 从 `v4.5.0` 至 `v4.6.14` 的完整版本更新历史。
+本文档记录 VidSave 从 `v4.5.0` 至 `v4.6.15` 的完整版本更新历史。
+
+## v4.6.15 通用页面内 HLS 兜底恢复与 NDK 原生库可复现打包亮点
+
+- **恢复通用网页 HLS `PagePuller` 兜底链路**：当直连 `HlsDownloader` 因 CDN 的 `Origin`/`Cookie` 限制失败时，恢复通用页面内 HLS `PagePuller` 兜底（`fallbackToPagePuller = true`），并在 R8 混淆下自然保留 `PagePuller`。
+- **Release 构建可复现解析 `arm64-v8a` `libc++_shared.so`**：在 Release 构建流程中从 Android NDK 自动解析 `arm64-v8a` 架构的 `libc++_shared.so` 至 `build/generated/ndkJniLibs`，确保原生库打包与 L4 校验稳定可复现；版本号升级至 `4.6.15`（`versionCode = 107`）。
 
 ## v4.6.14 开源发布合规清理与验签配置化亮点
 

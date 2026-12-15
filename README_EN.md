@@ -2,22 +2,26 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/12378712778/VidSave)](https://github.com/12378712778/VidSave/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Android 7.0+ (API 24)](https://img.shields.io/badge/Android-7.0%2B%20(API%2024)-3DDC84.svg?logo=android&logoColor=white)](https://developer.android.com/)
+[![Android 7.0+ (API 24)](https://img.shields.io/badge/Android-7.0%2B%20%28API%2024%29-3DDC84.svg?logo=android&logoColor=white)](https://developer.android.com/)
 [![Kotlin 2.3.0](https://img.shields.io/badge/Kotlin-2.3.0-7F52FF.svg?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![CI](https://github.com/12378712778/VidSave/actions/workflows/ci.yml/badge.svg)](https://github.com/12378712778/VidSave/actions/workflows/ci.yml)
 
 [简体中文](README.md) | English
 
-> **Current Release:** `v4.6.14` (`versionCode 106`)
+> **Current Release:** `v4.6.15` (`versionCode 107`)
 >
 > An open-source Android video downloader and private media player powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [youtubedl-android](https://github.com/yausername/youtubedl-android) (`io.github.junkfood02.youtubedl-android:library` and `ffmpeg` `0.18.1`), combined with a custom OkHttp multi-connection dynamic work-stealing direct downloader, native concurrent HLS engine, in-page WebView stream puller, and a VSE3 envelope-encrypted Private Vault.
 
 ## Quick Download
 
-Download the latest signed `arm64-v8a` APK (`VidSave-4.6.14-arm64.apk`) directly from GitHub Releases:
+Download the latest signed `arm64-v8a` APK (`VidSave-4.6.15-arm64.apk`) directly from GitHub Releases:
 
-- **[Download Latest Release (v4.6.14)](https://github.com/12378712778/VidSave/releases/latest)**
+- **[Download Latest Release (v4.6.15)](https://github.com/12378712778/VidSave/releases/latest)**
 - **Requirements:** Android 7.0+ (API 24), `arm64-v8a` device.
+- **Integrity Verification:** Download `SHA256SUMS.txt` alongside the APK and verify the SHA-256 checksum before installing:
+  ```bash
+  sha256sum -c SHA256SUMS.txt
+  ```
 
 ## What It Solves
 
@@ -32,10 +36,10 @@ Download the latest signed `arm64-v8a` APK (`VidSave-4.6.14-arm64.apk`) directly
 
 **Why not rely on a single open-source tool?** `yt-dlp`'s built-in Telegram extractor only implements `telegram:embed` for single public `t.me` posts. VidSave paginates server-rendered `t.me/s/<channel>` preview pages to enqueue public channel history item by item. Private channels and groups require MTProto API credentials and are not built in.
 
-## Highlights in v4.6.14
+## Highlights in v4.6.15
 
-- **Open-Source Release Compliance Cleanup**: Removed redundant comments and non-generic filter entries, generalized pre-playback overlay auto-confirmation into generic dialog handling, and standardized unit-test placeholder data.
-- **Configurable Release Certificate Verification**: Removed the hardcoded personal release certificate SHA-256 fingerprint from `tools/verify_release.py` and added opt-in pinning via the `VS_EXPECTED_CERT_SHA256` environment variable or `--expected-cert-sha256` CLI argument; bumped version to `4.6.14` (`versionCode = 106`).
+- **Generic In-Page HLS Fallback Restored**: Restored the generic in-page HLS `PagePuller` fallback (`fallbackToPagePuller = true`) when direct `HlsDownloader` fails due to CDN `Origin`/`Cookie` restrictions, naturally retaining `PagePuller` under R8 shrinking.
+- **Reproducible `libc++_shared.so` Packaging**: Resolved `arm64-v8a` `libc++_shared.so` reproducibly from the Android NDK into `build/generated/ndkJniLibs` during release builds; bumped version to `4.6.15` (`versionCode = 107`).
 
 See [Full Changelog (CHANGELOG.md)](CHANGELOG.md) for complete release history.
 
@@ -187,7 +191,7 @@ Then build and verify the release APK:
 python3 tools/verify_release.py
 ```
 
-The signed APK is written to `app/build/outputs/apk/release/app-release.apk` with its R8 mapping at `app/build/outputs/mapping/release/mapping.txt`. Once `tools/verify_release.py` passes, it writes the verified release artifact `VidSave-4.6.14-arm64.apk` to the repository root. You can optionally pin an expected signing certificate fingerprint via `VS_EXPECTED_CERT_SHA256` or `--expected-cert-sha256`.
+The signed APK is written to `app/build/outputs/apk/release/app-release.apk` with its R8 mapping at `app/build/outputs/mapping/release/mapping.txt`. Once `tools/verify_release.py` passes, it writes the verified release artifact `VidSave-4.6.15-arm64.apk` to the repository root. You can optionally pin an expected signing certificate fingerprint via `VS_EXPECTED_CERT_SHA256` or `--expected-cert-sha256`.
 
 ## 4-Layer Verification
 
@@ -196,7 +200,7 @@ The signed APK is written to `app/build/outputs/apk/release/app-release.apk` wit
 | **L1** | `./gradlew testDebugUnitTest --offline` | 21 primary JVM unit test suites: `AppNetworkCallbackTest`, `BatteryOptimizationPromptTest`, `DirectDownloaderTest`, `DownloadQueuePersistenceTest`, `DownloadQueueTest`, `FastExtractorsTest`, `HistoryOptimisticStatusTest`, `HlsDownloaderTest`, `LinkClassifierTest`, `LinkParserTest`, `Mp4MuxPtsTest`, `NetClientTest`, `PagePullerBridgeTest`, `PageSnifferTest`, `StoresTest`, `TelegramChannelTest`, `TitleSanitizerTest`, `VaultChunkedTest`, `VaultSecurityTest`, `VideoJsonTest`, `YtDlpRunnerTest` | No |
 | **L2** | `python3 tools/test_js_e2e.py` | Extracts injected JavaScript directly from Kotlin sources and runs real-Chromium (Playwright) E2E tests covering HLS, AES-128, sliding-window key rotation, overlay confirmation, and `fetch`/`XHR` hooks | No (local browser) |
 | **L3** | `./gradlew connectedDebugAndroidTest -Pvidsave.emu=true --offline` | Real Android WebView E2E: non-intrusive background mounting, in-page pull → decrypt → remux → media validation, and VSE3 / ExoPlayer playback | Yes (emulator or device) |
-| **L4** | `python3 tools/verify_release.py` | Verifies Release APK `versionName`/`versionCode` (`4.6.14` / `106`), `arm64-v8a` single-ABI packaging, non-empty `lib/arm64-v8a/libc++_shared.so`, release certificate check (with optional `VS_EXPECTED_CERT_SHA256` pinning), DEX probes + R8 `mapping.txt` verification, and SHA-256 digest | No |
+| **L4** | `python3 tools/verify_release.py` | Verifies Release APK `versionName`/`versionCode` (`4.6.15` / `107`), `arm64-v8a` single-ABI packaging, non-empty `lib/arm64-v8a/libc++_shared.so`, release certificate check (with optional `VS_EXPECTED_CERT_SHA256` pinning), DEX probes + R8 `mapping.txt` verification, and SHA-256 digest | No |
 
 ## Known Limitations
 
