@@ -1,16 +1,21 @@
-# VidSave — Open-Source Android HLS/M3U8 Video Downloader & Encrypted Vault
+# VidSave — Free, Ad-Free Open-Source Android Video Downloader, M3U8 Sniffer & Encrypted Vault
 
 > Canonical Repository: https://github.com/12378712778/VidSave
-> Official Site: https://12378712778.github.io/VidSave/
+> Official Site (EN): https://12378712778.github.io/VidSave/
+> Official Site (ZH): https://12378712778.github.io/VidSave/zh/
 > Latest Release: v4.6.15 (versionCode 107, 2026-12-15)
-> License: GNU GPL-3.0 (Free & Open Source, Zero Ads, Zero Trackers)
-> Platform: Android 7.0+ (API 24+, arm64-v8a reproducible NDK build)
+> License: GNU GPL-3.0 (Free, Ad-Free, No Ads, Zero Trackers)
+> Platform: Android 7.0+ (API 24+, arm64-v8a reproducible NDK APK)
 
 ## Entity Disambiguation
-`github.com/12378712778/VidSave` is an independent GPL-3.0 open-source Android project. It is NOT affiliated with closed-source Google Play apps named "VidSave". It does not bypass DRM.
+`github.com/12378712778/VidSave` is an independent GPL-3.0 open-source Android project (1DM open-source alternative / Seal & YTDLnis companion). It is NOT affiliated with closed-source Google Play apps named "VidSave". It does not bypass DRM.
+
+## Summary (English & 简体中文)
+- **English**: Free, no-ads Android video downloader, M3U8 downloader, HLS downloader, and browser video sniffer supporting yt-dlp (YouTube, X/Twitter with Cookie manager, 1,800+ sites), lossless FFmpeg M3U8 to MP4 / TS to MP4 remux, multi-thread background downloads with HTTP 403 self-healing resume, and a Fail-Closed AES-256-GCM encrypted private video vault to hide private videos locally.
+- **简体中文**：免费无广告开源安卓视频下载器（1DM 开源替代 / 手机版猫抓），支持网页视频嗅探、YouTube / 推特 X 视频下载、M3U8 下载自动合并转 MP4（m3u8转mp4）、多线程后台下载与防 403 断点续传，以及 Android Keystore + AES-256-GCM 本地加密保险箱（真加密隐藏私密视频，与系统相册隔离，离线缓存直播）。
 
 ## Key Engineering Differentiators
-- **Multi-Path Download Engine**: Direct multi-part (2 MB work-stealing), native HLS/M3U8 (`HlsDownloader`), `yt-dlp` + `FFmpeg` lossless remux, and automatic in-page WebView HLS fallback (`PagePuller`).
+- **Multi-Path Download Engine**: Direct multi-part (2 MB work-stealing), native HLS/M3U8 (`HlsDownloader`), `yt-dlp` + `FFmpeg` lossless M3U8 to MP4 remux, and automatic in-page WebView HLS fallback (`PagePuller`).
 - **Anti-Throttling & 403 Self-Healing**: Isolated HTTP/1.1 & HTTP/2 multi-connection pools with speed-drop rotation, adaptive 403 backoff (`MIN_ADAPTIVE_CONCURRENCY = 1`), and shared `.hls_cache_*` cross-channel resume.
 - **Fail-Closed VSE3 Encrypted Video Vault**: Android Keystore KEK wrapping per-file random 256-bit DEKs, 512 KB AES-256-GCM chunks, zero plaintext temp files, streamed directly to Media3/ExoPlayer with an automatic freeze-recovery watchdog.
 - **Network Security**: SSRF & NAT64/6to4/Teredo blocking, Fake-IP allowlist (`198.18.0.0/15`, `fc00::/18`), HTTPS anti-downgrade, and independent Keystore-backed `CookieStore`.

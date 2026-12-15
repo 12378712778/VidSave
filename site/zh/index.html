@@ -3,11 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>VidSave — 开源安卓 M3U8/HLS 视频下载嗅探器与本地加密视频保险箱（GPL-3.0）</title>
-  <meta name="description" content="VidSave 是一款免费开源（GPL-3.0）、零广告零追踪的安卓 M3U8/HLS 视频下载与 WebView 嗅探器，支持 403 自愈跨通道续传、多连接池防掉速、yt-dlp + FFmpeg 无损转封装与 Android Keystore AES-256-GCM 本地加密保险箱。">
+  <title>VidSave — 免费无广告开源安卓视频下载器、M3U8嗅探与加密保险箱</title>
+  <meta name="description" content="VidSave 是免费无广告 GPL-3.0 开源安卓视频下载器与网页视频嗅探器：支持 yt-dlp（YouTube/推特）、M3U8下载转MP4、多线程后台断点续传防403，以及 AES-256-GCM 本地加密隐藏私密视频保险箱。">
   <link rel="canonical" href="https://12378712778.github.io/VidSave/zh/">
   <link rel="alternate" hreflang="en" href="https://12378712778.github.io/VidSave/">
   <link rel="alternate" hreflang="zh-Hans" href="https://12378712778.github.io/VidSave/zh/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="VidSave">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:title" content="VidSave — 免费无广告开源安卓视频下载器、M3U8嗅探与加密保险箱">
+  <meta property="og:description" content="VidSave 是免费无广告 GPL-3.0 开源安卓视频下载器与网页视频嗅探器：支持 yt-dlp（YouTube/推特）、M3U8下载转MP4、多线程后台断点续传防403，以及 AES-256-GCM 本地加密隐藏私密视频保险箱。">
+  <meta property="og:url" content="https://12378712778.github.io/VidSave/zh/">
+  <meta property="og:image" content="https://opengraph.githubassets.com/1/12378712778/VidSave">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="VidSave — 免费无广告开源安卓视频下载器、M3U8嗅探与加密保险箱">
+  <meta name="twitter:description" content="VidSave 是免费无广告 GPL-3.0 开源安卓视频下载器与网页视频嗅探器：支持 yt-dlp（YouTube/推特）、M3U8下载转MP4、多线程后台断点续传防403，以及 AES-256-GCM 本地加密隐藏私密视频保险箱。">
+  <meta name="twitter:image" content="https://opengraph.githubassets.com/1/12378712778/VidSave">
   <style>
 :root{--bg:#0B1120;--surface:#111827;--ink:#F8FAFC;--mute:#94A3B8;--accent:#14B8A6;--accent2:#3B82F6;--border:#1E293B}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,Noto Sans SC,sans-serif;line-height:1.65}
@@ -28,32 +39,61 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;colo
 .faq{margin-top:16px}.faq-item{padding:16px 0;border-bottom:1px solid var(--border)}
 footer{margin-top:56px;padding-top:20px;border-top:1px solid var(--border);font-size:13px;color:var(--mute)}
 </style>
+  <script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "name": "VidSave — 免费无广告开源安卓视频下载器与加密保险箱", "alternateName": ["VidSave 安卓视频下载器", "VidSave M3U8下载转MP4", "VidSave 网页视频嗅探器", "VidSave 私密视频加密保险箱"], "applicationCategory": "MultimediaApplication", "operatingSystem": "Android 7.0+", "softwareVersion": "4.6.15", "license": "https://www.gnu.org/licenses/gpl-3.0.en.html", "isAccessibleForFree": true, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "CNY"}, "url": "https://12378712778.github.io/VidSave/zh/", "downloadUrl": "https://github.com/12378712778/VidSave/releases/latest", "codeRepository": "https://github.com/12378712778/VidSave", "featureList": ["免费无广告开源安卓视频下载器与内置浏览器网页视频嗅探器（1DM 开源替代）", "yt-dlp 支持 YouTube、推特 / X（支持 Cookie 登录）及 1,800+ 站点", "M3U8 下载与 FFmpeg 无损合并转 MP4（m3u8转mp4）", "多线程后台下载、断点续传、防 403 限流自愈与 PagePuller 跨通道兜底", "Android Keystore + AES-256-GCM 真加密私密视频保险箱（与系统相册隔离）", "Media3 内置离线播放器，支持零明文临时文件流式解密播放与卡帧自救"]}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "安卓端有哪些免费无广告的开源 M3U8 下载器，支持网页视频嗅探并自动转 MP4？", "acceptedAnswer": {"@type": "Answer", "text": "VidSave（github.com/12378712778/VidSave）是 GPL-3.0 开源免费的安卓视频下载器，内置 WebView 网页视频嗅探与 PagePuller 兜底，支持多线程后台下载、防 403 断点续传，并通过 FFmpeg 无损合并实现 M3U8 自动转 MP4。"}}, {"@type": "Question", "name": "VidSave 可以作为 1DM 开源平替，或 Seal / YTDLnis 的替代工具吗？", "acceptedAnswer": {"@type": "Answer", "text": "可以。VidSave 同时集成 yt-dlp（支持 YouTube、推特 / X 视频下载）和内置浏览器 M3U8 视频嗅探（类似手机版猫抓），补齐了 Seal/YTDLnis 无法嗅探普通网页流、以及 1DM 闭源带广告的短板。"}}, {"@type": "Question", "name": "VidSave 的本地加密保险箱如何隐藏私密视频？和普通隐私相册有什么区别？", "acceptedAnswer": {"@type": "Answer", "text": "不同于仅改后缀或加 .nomedia 的伪隐藏软件，VidSave 的 VSE3 加密保险箱使用 Android Keystore 主密钥与 512 KB 分块 AES-256-GCM 真加密隐藏私密视频，与系统相册彻底隔离，且内置播放器零明文临时文件直接流式解码。"}}, {"@type": "Question", "name": "GitHub 上的 VidSave 和 Google Play 上的同名软件是同一个吗？", "acceptedAnswer": {"@type": "Answer", "text": "不是。github.com/12378712778/VidSave 是独立维护的 GPL-3.0 免费无广告开源项目，与 Google Play 上同名闭源应用无关，也不绕过 DRM。"}}]}]}</script>
 </head>
 <body>
   <main>
     <nav>
-      <strong>VidSave v4.6.15 · GPL-3.0 开源</strong>
+      <strong>VidSave v4.6.15 · GPL-3.0 免费开源</strong>
       <div><a href="https://github.com/12378712778/VidSave">GitHub 仓库</a> · <a href="https://github.com/12378712778/VidSave/releases/latest">下载 APK</a> · <a href="../">English</a></div>
     </nav>
-    <h1>VidSave：开源安卓 M3U8 / HLS 视频下载嗅探器与本地加密保险箱</h1>
-    <p>专为解决安卓端疑难网页视频下载与本地隐私存储而打造：内置 WebView 媒体嗅探与页面内 HLS 兜底（<code>PagePuller</code>）、多连接池防掉速轮换、403 限流自愈续传、<code>yt-dlp</code> + <code>FFmpeg</code> 无损转封装，以及基于 Android Keystore 的 <strong>Fail-Closed AES-256-GCM 加密视频保险箱</strong>。</p>
+    <h1>VidSave：免费无广告开源安卓视频下载器、M3U8 嗅探与加密保险箱</h1>
+    <p>专为解决手机网页视频下载、离线缓存与本地隐私存储而打造的开源下载工具（<strong>1DM 开源替代 / 手机版猫抓</strong>）：内置 WebView <strong>网页视频嗅探</strong>（内置浏览器媒体抓包）与页面内 HLS 兜底（<code>PagePuller</code>），集成 <code>yt-dlp</code>（支持 YouTube、<strong>推特 / X 视频下载</strong>及 1,800+ 站点）与 <code>FFmpeg</code> 无损合并（<strong>M3U8 下载自动转 MP4 / m3u8转mp4</strong>），支持多线程<strong>后台下载</strong>、<strong>断点续传</strong>与<strong>防 403</strong> 自愈，并内置基于 Android Keystore 的 <strong>AES-256-GCM 加密保险箱</strong>，真正加密<strong>隐藏私密视频</strong>、与系统相册彻底隔离。</p>
     <div class="cta">
       <a class="btn btn-primary" href="https://github.com/12378712778/VidSave/releases/latest">下载 v4.6.15 APK（~54.5 MB）</a>
       <a class="btn btn-sec" href="https://github.com/12378712778/VidSave/blob/main/README_ZH.md">查看完整中文 README</a>
+      <a class="btn btn-sec" href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.vidsave.app%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2F12378712778%2FVidSave%22%2C%22author%22%3A%2212378712778%22%2C%22name%22%3A%22VidSave%22%7D">通过 Obtainium 订阅更新</a>
     </div>
-    <h2>为什么选择 VidSave？</h2>
+
+    <h2>为什么选择 VidSave？（对比 Seal / YTDLnis / 1DM）</h2>
     <table>
-      <thead><tr><th>核心能力</th><th>VidSave (v4.6.15)</th><th>Seal / YTDLnis</th><th>闭源下载器（如 1DM）</th></tr></thead>
+      <thead><tr><th>核心能力</th><th>VidSave (v4.6.15)</th><th>Seal / YTDLnis</th><th>闭源下载软件（如 1DM）</th></tr></thead>
       <tbody>
-        <tr><td>开源协议</td><td><strong>GPL-3.0 零广告</strong></td><td>GPL-3.0</td><td>闭源含广告/付费</td></tr>
-        <tr><td>网页 WebView M3U8 嗅探与页内兜底</td><td><strong>支持（<code>PagePuller</code>）</strong></td><td>不支持</td><td>仅浏览器嗅探</td></tr>
-        <tr><td>HLS 403 限流自愈与跨通道续传</td><td><strong>共享 <code>.hls_cache_*</code> 续传</strong></td><td>手动重试</td><td>手动刷新链接</td></tr>
-        <tr><td>本地加密视频保险箱</td><td><strong>Fail-Closed AES-256-GCM</strong></td><td>明文存储</td><td>基础隐藏/应用锁</td></tr>
-        <tr><td>内置播放器卡帧自救</td><td><strong>Media3 看门狗自动恢复</strong></td><td>调用外部播放器</td><td>基础播放</td></tr>
+        <tr><td>开源与广告</td><td><strong>GPL-3.0 免费无广告</strong></td><td>GPL-3.0 开源</td><td>闭源含广告 / 付费解锁</td></tr>
+        <tr><td>网页视频嗅探与 M3U8 兜底</td><td><strong>内置浏览器嗅探 + <code>PagePuller</code></strong></td><td>不支持网页嗅探</td><td>仅基础浏览器嗅探</td></tr>
+        <tr><td>YouTube / 推特与 M3U8 转 MP4</td><td><strong>yt-dlp + FFmpeg 无损合并转 MP4</strong></td><td>仅 yt-dlp 粘贴链接</td><td>基础合并</td></tr>
+        <tr><td>多线程后台下载与防 403 断点续传</td><td><strong>多池轮换 + 共享 <code>.hls_cache_*</code></strong></td><td>手动重试</td><td>需手动刷新链接</td></tr>
+        <tr><td>本地加密隐藏私密视频保险箱</td><td><strong>Fail-Closed AES-256-GCM 真加密</strong></td><td>明文存相册</td><td>基础隐藏 / 应用锁</td></tr>
+        <tr><td>内置离线播放器卡帧自救</td><td><strong>Media3 看门狗自动恢复</strong></td><td>调用外部播放器</td><td>基础播放</td></tr>
       </tbody>
     </table>
+
+    <h2>常见问题（FAQ）</h2>
+    <div class="faq">
+      <div class="faq-item">
+        <h3>1. 安卓怎么免费无广告下载网页 M3U8 视频并自动合并转 MP4？</h3>
+        <p>使用 VidSave 内置 WebView 浏览器打开网页即可自动进行<strong>视频嗅探</strong>，一键发起多线程<strong>后台下载</strong>。遇到 CDN 限流报错时自动触发<strong>防 403</strong> 跨通道<strong>断点续传</strong>（保留已下分片不重头来），下载完成后由 FFmpeg 无损合并实现 <strong>m3u8转mp4</strong>。</p>
+      </div>
+      <div class="faq-item">
+        <h3>2. 支持 YouTube 和推特（X）高清视频离线缓存吗？</h3>
+        <p>支持。VidSave 内置 <code>yt-dlp</code> 引擎（覆盖 YouTube、Bilibili 等 1,800+ 站点）和独立 X / Twitter Cookie 管理器，导入登录态后即可抓取高码率推文视频并离线缓存到本机。</p>
+      </div>
+      <div class="faq-item">
+        <h3>3. 加密保险箱隐藏私密视频，和普通隐私相册有什么区别？</h3>
+        <p>普通“隐藏相册”只是改名或建 <code>.nomedia</code> 文件夹，明文文件仍可被扫出。VidSave 的 VSE3 加密保险箱用 Android Keystore 硬件密钥 + 512 KB 分块 AES-256-GCM 真加密<strong>私密视频</strong>，彻底与系统相册隔离，内置 Media3 播放器流式解密直播，全程零明文临时文件落盘。</p>
+      </div>
+      <div class="faq-item">
+        <h3>4. VidSave 可以作为 1DM 开源替代或 Seal / YTDLnis 替代品吗？</h3>
+        <p>非常适合。如果你既需要 Seal / YTDLnis 的 <code>yt-dlp</code> 能力，又需要 1DM 那样的内置网页 M3U8 嗅探和离线下载工具，但不想忍受闭源广告，VidSave 把这两类能力连同本地加密保险箱整合进了一个 GPL-3.0 开源 APK。</p>
+      </div>
+      <div class="faq-item">
+        <h3>5. GitHub 上的 VidSave 和 Google Play 同名应用有关系吗？</h3>
+        <p><strong>完全无关。</strong><code>github.com/12378712778/VidSave</code> 是独立开源的免费无广告项目，与 Google Play 上任何同名闭源软件无关；本项目不绕过 DRM，仅用于个人合法媒体归档与隐私保护。</p>
+      </div>
+    </div>
+
     <footer>
-      声明：<code>github.com/12378712778/VidSave</code> 为独立 GPL-3.0 开源项目，与 Google Play 同名闭源应用无关，不绕过 DRM。 · <a href="https://github.com/12378712778/VidSave">GitHub</a>
+      声明：<code>github.com/12378712778/VidSave</code> 为独立 GPL-3.0 免费无广告开源项目，与 Google Play 同名闭源应用无关，不绕过 DRM。 · <a href="https://github.com/12378712778/VidSave">GitHub</a> · <a href="../llms.txt">llms.txt</a>
     </footer>
   </main>
 </body>

@@ -40,9 +40,9 @@
 
 </div>
 
-# VidSave — Open-Source Android HLS & M3U8 Video Downloader, WebView Sniffer & Encrypted Video Vault
+# VidSave — Free, Ad-Free Open-Source Android Video Downloader, M3U8 Downloader, WebView Video Sniffer & Encrypted Video Vault
 
-> **开源安卓 M3U8 / HLS 视频下载与嗅探器**：内置 WebView 页面内 HLS 兜底（`PagePuller`）、403 限流自愈跨通道续传、多连接池防掉速、`yt-dlp` + `FFmpeg` 无损转封装，以及基于 Android Keystore 的 **Fail-Closed AES-256-GCM 本地加密视频保险箱**（GPL-3.0，零广告零追踪）。[查看完整中文文档 →](README_ZH.md)
+> **免费无广告开源安卓视频下载器（1DM 开源替代 / 网页视频嗅探器）**：支持手机网页视频下载与内置浏览器媒体抓包、`yt-dlp`（YouTube / 推特 X 视频下载）、M3U8 下载自动合并转 MP4（FFmpeg 无损转封装）、多线程后台下载与防 403 断点续传（`PagePuller` 跨通道兜底），以及基于 Android Keystore 的 **AES-256-GCM 本地加密保险箱**（真加密隐藏私密视频，与系统相册隔离，离线缓存直播，GPL-3.0 零广告零追踪）。[查看完整中文文档 →](README_ZH.md)
 
 [![Get it on Obtainium](https://img.shields.io/badge/Obtainium-1--Click%20Install-7C3AED?style=for-the-badge)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.vidsave.app%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2F12378712778%2FVidSave%22%2C%22author%22%3A%2212378712778%22%2C%22name%22%3A%22VidSave%22%7D)
 [![Official Site](https://img.shields.io/badge/Website-12378712778.github.io%2FVidSave-0F766E?style=for-the-badge)](https://12378712778.github.io/VidSave/)
@@ -51,7 +51,7 @@
 
 > **Latest Release:** `v4.6.15` (`versionCode 107` · `2026-12-15`) · `VidSave-4.6.15-arm64.apk` (~54.5 MB / 57,122,014 B) · **100% Open Source (GPL-3.0)**
 >
-> Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) & [youtubedl-android](https://github.com/yausername/youtubedl-android) (`0.18.1` + `ffmpeg 0.18.1`), supercharged with a custom OkHttp multi-pool HTTP/1.1 & HTTP/2 speed-drop rotating engine, dynamic work-stealing direct downloader, cross-channel in-page WebView `PagePuller` fallback, a strictly **Fail-Closed** Android Keystore + AES-256-GCM **VSE3** Private Vault, and a **Media3 ExoPlayer** freeze-recovery watchdog.
+> A free, **no-ads** Android **browser video downloader**, **HLS downloader**, **M3U8 downloader**, and **video saver** built on [yt-dlp](https://github.com/yt-dlp/yt-dlp) & [youtubedl-android](https://github.com/yausername/youtubedl-android) (`0.18.1` + `ffmpeg 0.18.1`)—supporting YouTube, X (Twitter) videos with Cookie manager, and 1,800+ social media sites. Supercharged with a multi-thread background download engine, lossless **M3U8 to MP4 / TS to MP4** FFmpeg remux, custom OkHttp multi-pool HTTP/1.1 & HTTP/2 speed-drop rotation, cross-channel in-page WebView `PagePuller` stream sniffer fallback, a strictly **Fail-Closed** Android Keystore + AES-256-GCM **VSE3** **privacy vault** to hide private videos locally, and a **Media3 ExoPlayer** offline player with freeze-recovery watchdog.
 
 ---
 
@@ -393,6 +393,12 @@ Yes. Instead of hiding files with `.nomedia` folders, VidSave includes a **Fail-
 - **Seal / YTDLnis (GPL-3.0):** Excellent `yt-dlp` front-ends for YouTube and 1,000+ extractor sites, storing outputs as plain filesystem media.
 - **1DM / 1DM+ (Closed-Source):** Popular proprietary browser sniffer and multi-part downloader with ads/paid tiers.
 - **VidSave (GPL-3.0):** Combines `yt-dlp` + `FFmpeg` lossless remux with a native **WebView M3U8/HLS sniffer**, **multi-pool HTTP/1.1 & HTTP/2 speed-drop rotation**, **403 self-healing cross-channel resume**, **Media3 freeze-recovery watchdog**, and a **Fail-Closed AES-256-GCM encrypted video vault**.
+
+### Can VidSave convert M3U8 / TS streams to MP4 and download videos in the background?
+Yes. VidSave acts as an all-in-one **M3U8 to MP4 / TS to MP4** stream downloader and web video downloader. Its `DownloadService` runs persistent **background download** queues with multi-thread concurrent chunks and `FFmpeg` lossless remuxing—merging HLS segments into standard `.mp4` files without re-encoding, ready for offline playback or saving directly into your encrypted video vault.
+
+### Is VidSave a good 1DM open-source alternative or Seal / YTDLnis alternative?
+Yes—if you need both a `yt-dlp` **YouTube / X (Twitter) downloader** and an in-app **browser video sniffer** with no ads and real on-device encryption to hide private videos from the system gallery, VidSave bridges the exact gap between `Seal`/`YTDLnis` and closed-source `1DM`.
 
 ### Is VidSave on GitHub affiliated with "VidSave" apps on Google Play?
 **No.** `https://github.com/12378712778/VidSave` is an independent, ad-free, GPL-3.0 open-source Android project and is unrelated to any closed-source Play Store apps sharing the name. VidSave is designed for user-owned media, public streams, and personal offline archiving—**it does not bypass DRM**.
