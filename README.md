@@ -71,6 +71,17 @@ Most Android video downloaders are built for sunny-day demos and fall apart the 
 
 ---
 
+## 🔗 Companion App: SubNova-Android
+
+VidSave pairs with [**SubNova-Android**](https://github.com/12378712778/SubNova-Android) (`MIT` code · `CC-BY-NC-SA-4.0` model weights) so any saved video can become a bilingual Japanese → Chinese hardsub entirely on-device:
+
+1. Download or save the video in VidSave.
+2. Tap **Share** → choose **SubNova** (it registers an `ACTION_SEND` receiver for `video/*`).
+3. SubNova runs on-device ASR (SenseVoice-Small INT8) → local translation (Sakura-1.5B via `llama.cpp`) → Media3 GPU hardsub with **zero `INTERNET` permission** — no server, no upload, no account.
+
+Signed Lite-Compat APK (~1.34 GiB, ARMv8.2+): [SubNova-v10.0-lite-compat.apk](https://github.com/12378712778/SubNova-Android/releases/download/v10.0.0/SubNova-v10.0-lite-compat.apk) · [Official site](https://12378712778.github.io/SubNova-Android/) · [Discussions](https://github.com/12378712778/SubNova-Android/discussions)
+
+---
 ## ⚡ Comparison Matrix
 
 | Capability | **VidSave (v4.6.15)** | Generic Browser Downloaders | Plain `yt-dlp` Wrappers | Closed-Source Adware |

@@ -70,6 +70,17 @@
 
 ---
 
+## 🔗 生态联动：SubNova-Android
+
+VidSave 与 [**SubNova-Android**](https://github.com/12378712778/SubNova-Android)（代码 `MIT` · 模型权重 `CC-BY-NC-SA-4.0`）互为搭档，保存下来的视频可以完全在端侧变成日译中双语硬字幕：
+
+1. 在 VidSave 中下载或保存视频。
+2. 点击系统「分享」→ 选择 **SubNova**（已注册 `video/*` 的 `ACTION_SEND` 接收入口）。
+3. SubNova 端侧完成 ASR（SenseVoice-Small INT8）→ 本地翻译（Sakura-1.5B + `llama.cpp`）→ Media3 GPU 硬字幕压制，全程**零 `INTERNET` 权限**，无服务器、无上传、无账号。
+
+已签名 Lite-Compat 直装包（约 1.34 GiB，ARMv8.2+）：[SubNova-v10.0-lite-compat.apk](https://github.com/12378712778/SubNova-Android/releases/download/v10.0.0/SubNova-v10.0-lite-compat.apk) · [官网](https://12378712778.github.io/SubNova-Android/zh.html) · [Discussions](https://github.com/12378712778/SubNova-Android/discussions)
+
+---
 ## ⚡ 硬核能力横向对比
 
 | 核心维度 | **VidSave (v4.6.15)** | 通用浏览器下载器 | 普通 `yt-dlp` 套壳 App | 闭源商业/广告下载器 |
