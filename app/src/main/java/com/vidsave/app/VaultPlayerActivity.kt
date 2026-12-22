@@ -199,7 +199,7 @@ class VaultPlayerActivity : AppCompatActivity() {
 
                 boosting = true
                 applySpeed(BOOST_SPEED)
-                showHint("${labelOf(BOOST_SPEED)} 倍速播放中")
+                showHint("${labelOf(BOOST_SPEED)} »")
             }
         })
     }
@@ -221,6 +221,8 @@ class VaultPlayerActivity : AppCompatActivity() {
 
     private var controlsVisible = true
     private var stretchMode = false
+    private var lastSafeTop = 0
+    private var hintTopMarginInit = 0
 
     // ---------------------------------------------------------------- 生命周期
 
@@ -271,10 +273,13 @@ class VaultPlayerActivity : AppCompatActivity() {
         val botBottomInit = b.bottomBar.paddingBottom
         val previewTopMarginInit =
             (b.previewBox.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin ?: 0
+        hintTopMarginInit =
+            (b.tvSeekHint.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin ?: 0
         ViewCompat.setOnApplyWindowInsetsListener(b.root) { _, insets ->
             val safe = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
+            lastSafeTop = safe.top
             b.topBar.setPadding(
                 topLeftInit + safe.left,
                 topTopInit + safe.top,
@@ -294,6 +299,8 @@ class VaultPlayerActivity : AppCompatActivity() {
                     b.previewBox.layoutParams = lp
                 }
             }
+            syncHintPosition()
+            b.topBar.post { syncHintPosition() }
             insets
         }
         ViewCompat.requestApplyInsets(b.root)
@@ -945,7 +952,12 @@ class VaultPlayerActivity : AppCompatActivity() {
                     seekTargetMs = (downProgress + delta).coerceIn(0L, dur)
 
                     b.tvTime.text = "${fmt(seekTargetMs)} / ${fmt(dur)}"
-                    showHint("${fmt(seekTargetMs)} / ${fmt(dur)}")
+                    if (b.previewBox.visibility != View.VISIBLE) {
+                        showHint("${fmt(seekTargetMs)} / ${fmt(dur)}")
+                    } else {
+                        b.tvSeekHint.animate().cancel()
+                        b.tvSeekHint.visibility = View.GONE
+                    }
                     requestPreview(seekTargetMs)
                 }
             }
@@ -1004,11 +1016,34 @@ class VaultPlayerActivity : AppCompatActivity() {
             bar.animate()
                 .alpha(target)
                 .setDuration(200)
-                .withEndAction { if (!controlsVisible) bar.visibility = View.GONE }
+                .withEndAction {
+                    if (!controlsVisible) {
+                        bar.visibility = View.GONE
+                        if (bar === b.topBar) syncHintPosition()
+                    }
+                }
                 .start()
+        }
+        if (controlsVisible) {
+            syncHintPosition()
         }
         if (controlsVisible && autoHide) {
             scheduleControlsAutoHide()
+        }
+    }
+
+    private fun syncHintPosition() {
+        val lp = b.tvSeekHint.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        val targetTop = if (controlsVisible) {
+            val h = b.topBar.height
+            if (h > 0) h + hintTopMarginInit
+            else lastSafeTop + (42 * resources.displayMetrics.density).toInt() + hintTopMarginInit
+        } else {
+            lastSafeTop + hintTopMarginInit
+        }
+        if (lp.topMargin != targetTop) {
+            lp.topMargin = targetTop
+            b.tvSeekHint.layoutParams = lp
         }
     }
 
@@ -1065,7 +1100,7 @@ class VaultPlayerActivity : AppCompatActivity() {
         b.seekBar.progress = target.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         b.tvTime.text = "${fmt(target)} / ${fmt(dur)}"
 
-        flashHint(if (deltaMs > 0) "快进 5 秒" else "后退 5 秒")
+        flashHint(if (deltaMs > 0) "+5s »" else "« -5s")
     }
 
     /** 提示浮层：autoHideDelayMs >= 0 时自动淡出，否则持续显示 */
@@ -1370,6 +1405,8 @@ class VaultPlayerActivity : AppCompatActivity() {
                     if (seeking && activePreviewSourceKey() == sourceKey) {
                         b.ivPreview.setImageBitmap(bmp)
                         b.previewBox.visibility = View.VISIBLE
+                        b.tvSeekHint.animate().cancel()
+                        b.tvSeekHint.visibility = View.GONE
                     }
                 }
             }

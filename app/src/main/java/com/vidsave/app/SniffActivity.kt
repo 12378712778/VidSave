@@ -33,6 +33,7 @@ import com.google.android.material.color.MaterialColors
 import com.vidsave.app.databinding.ActivitySniffBinding
 import com.vidsave.app.util.CookieStore
 import com.vidsave.app.util.EdgeToEdgeHelper
+import com.vidsave.app.util.HistoryStore
 import com.vidsave.app.util.LinkParser
 import com.vidsave.app.util.NetClient
 import com.vidsave.app.util.Prefs
@@ -834,6 +835,14 @@ class SniffActivity : AppCompatActivity() {
     }
 
     private fun download(url: String, referer: String?) {
+        HistoryStore.record(
+            context = this,
+            url = url,
+            title = HistoryStore.tailOf(url),
+            pageUrl = referer.orEmpty(),
+            kind = HistoryStore.kindOfUrl(url),
+            host = HistoryStore.hostOf(url)
+        )
         DownloadService.start(
             context = this,
             url = url,
@@ -850,6 +859,23 @@ class SniffActivity : AppCompatActivity() {
             toast("还没抓到东西。先滚一滚，或者点开视频播一下。")
             return
         }
+        HistoryStore.recordMany(
+            context = this,
+            entries = items.map { item ->
+                HistoryStore.Item(
+                    url = item.url,
+                    title = HistoryStore.tailOf(item.url),
+                    pageUrl = item.referer.orEmpty(),
+                    kind = HistoryStore.kindOfUrl(item.url),
+                    host = HistoryStore.hostOf(item.url),
+                    foundAt = System.currentTimeMillis(),
+                    status = HistoryStore.STATUS_NEW,
+                    fileName = "",
+                    sizeBytes = 0L,
+                    vaulted = false
+                )
+            }
+        )
         val cookieCache = HashMap<String, Boolean>()
         DownloadService.startBatch(
             this,

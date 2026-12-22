@@ -1,5 +1,6 @@
 package com.vidsave.app
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -522,6 +523,10 @@ class HistoryActivity : AppCompatActivity() {
     }
 
     private fun openPublicDownload(item: HistoryStore.Item) {
+        if (item.vaulted) {
+            startActivity(Intent(this, VaultActivity::class.java))
+            return
+        }
         val fileName = item.fileName.trim()
         if (fileName.isEmpty()) {
             toast("该记录缺少本地文件名，请到 下载/VidSave 查看")

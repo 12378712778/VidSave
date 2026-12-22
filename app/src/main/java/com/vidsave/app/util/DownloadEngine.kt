@@ -240,6 +240,22 @@ class DownloadEngine(
             return@withContext
         }
 
+        if (FastExtractors.isPrivateTelegramUrl(url)) {
+            val msg = "Telegram 私有群组/频道链接（/c/ 或邀请链）无法通过网页端直连，请在 TG 客户端内保存后导入私密空间"
+            host.log("⚡ $msg")
+            HistoryStore.markStatus(
+                context,
+                url,
+                HistoryStore.STATUS_FAILED,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = Prefs.saveToVault(context)
+            )
+            queue.markFailed(task.id, msg)
+            host.failed(msg)
+            return@withContext
+        }
+
         val started = System.currentTimeMillis()
         val procId = procIdOf(task.id)
 
@@ -270,11 +286,14 @@ class DownloadEngine(
 
         try {
             host.log("目标：${task.hint ?: FormatUtil.redactUrl(url)}")
-            if (vaultId == null) {
-                HistoryStore.markStatus(context, url, HistoryStore.STATUS_DOWNLOADING)
-            } else {
-                HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_DOWNLOADING, pageUrl = task.referer)
-            }
+            HistoryStore.markStatus(
+                context,
+                url,
+                HistoryStore.STATUS_DOWNLOADING,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = vaultId != null
+            )
 
             // 每个阶段都写日志 + 刷新通知，避免卡住时只剩一句「准备中…」
             fun stage(text: String) {
@@ -346,6 +365,7 @@ class DownloadEngine(
             }
 
             // X / Telegram / 单文件直链：先走纯 Kotlin 直连快通道（跳过 Python/yt-dlp 启动 + 4~6 路并发 Range）
+            val hardFailReason = AtomicReference<String?>(null)
             var finalFile: File? = fastNativeDownload(
                 task = task,
                 outDir = dir,
@@ -354,12 +374,13 @@ class DownloadEngine(
                 procId = procId,
                 activeHlsBase = activeHlsBase,
                 onHlsCacheDir = recordHlsCacheDir,
+                onHardFail = { reason -> hardFailReason.compareAndSet(null, reason) },
                 stage = { t -> stage(t) }
             ) { p, eta, line ->
                 handleLine(p, eta, line)
             }
 
-            if (finalFile == null) {
+            if (finalFile == null && hardFailReason.get() == null) {
                 val outcome = runner.downloadPrimary(
                     url = url,
                     outDir = dir,
@@ -388,7 +409,7 @@ class DownloadEngine(
 
             // 页面型站点：HTML 里没有现成直链，yt-dlp 的 generic 提取器只能报 Unsupported URL。
             // 兜底顺序：先扒页面源码找流地址（快），再起不可见 WebView 真跑一遍（慢但通用）。
-            if (finalFile == null) {
+            if (finalFile == null && hardFailReason.get() == null) {
                 val sniffed = sniffFallback(
                     url = url,
                     outDir = dir,
@@ -412,16 +433,23 @@ class DownloadEngine(
             }
 
             if (finalFile == null) {
+                val hardFail = hardFailReason.get()?.trim().orEmpty()
                 val raw = lastError.get().orEmpty().trim()
-                val message = if (raw.isNotBlank()) runner.friendlyError(raw, useCookies)
-                else "这一条没产出文件（可能被拦了）"
+                val message = when {
+                    hardFail.isNotBlank() -> hardFail
+                    raw.isNotBlank() -> runner.friendlyError(raw, useCookies)
+                    else -> "这一条没产出文件（可能被拦了）"
+                }
                 pausedCleanupMeta.remove(task.id)
                 host.failed(message)
-                if (vaultId == null) {
-                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
-                } else {
-                    HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
-                }
+                HistoryStore.markStatus(
+                    context,
+                    url,
+                    HistoryStore.STATUS_FAILED,
+                    title = task.hint.orEmpty(),
+                    pageUrl = task.referer.orEmpty(),
+                    vaulted = vaultId != null
+                )
                 queue.markFailed(task.id, message)
                 return@withContext
             }
@@ -449,11 +477,14 @@ class DownloadEngine(
             if (queue.isCancelled(task.id)) {
                 cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get(), resolvedHlsCacheDir)
                 pausedCleanupMeta.remove(task.id)
-                if (vaultId == null) {
-                    HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
-                } else {
-                    HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
-                }
+                HistoryStore.markStatus(
+                    context,
+                    url,
+                    HistoryStore.STATUS_FAILED,
+                    title = task.hint.orEmpty(),
+                    pageUrl = task.referer.orEmpty(),
+                    vaulted = vaultId != null
+                )
                 host.log("已取消，未完成的残片已清理")
             } else {
                 if (inPagePuller.get() && !inPagePullerCacheMode.get()) {
@@ -479,11 +510,14 @@ class DownloadEngine(
             }
             Log.e(TAG, "download failed", e)
             pausedCleanupMeta.remove(task.id)
-            if (vaultId == null) {
-                HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
-            } else {
-                HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
-            }
+            HistoryStore.markStatus(
+                context,
+                url,
+                HistoryStore.STATUS_FAILED,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = vaultId != null
+            )
             val message = runner.friendlyError(e.message ?: e.javaClass.simpleName, useCookies)
             queue.markFailed(task.id, message)
             host.failed(message)
@@ -513,11 +547,14 @@ class DownloadEngine(
             runCatching { finalFile.delete() }
             cleanupPartial(vaultId, outDir, activeHlsBase.get(), activeHlsSourceKey.get(), resolvedHlsCacheDir)
             pausedCleanupMeta.remove(task.id)
-            if (vaultId == null) {
-                HistoryStore.markStatus(context, url, HistoryStore.STATUS_FAILED)
-            } else {
-                HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
-            }
+            HistoryStore.markStatus(
+                context,
+                url,
+                HistoryStore.STATUS_FAILED,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = vaultId != null
+            )
             host.log("任务已取消，已中止交付并清理残片")
             return@withContext false
         }
@@ -574,7 +611,16 @@ class DownloadEngine(
             queue.markDone(task.id)
             queue.clearCancelled(task.id)
             pausedCleanupMeta.remove(task.id)
-            HistoryStore.markStatusIfExists(context, url, HistoryStore.STATUS_DONE, pageUrl = task.referer)
+            HistoryStore.markStatus(
+                context,
+                url,
+                HistoryStore.STATUS_DONE,
+                fileName = "",
+                sizeBytes = sizeBytes,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = true
+            )
 
             host.log("已存入私密空间（${item.sizeText()}）")
             host.log("这里看不到：去左下角「🔒 私密」")
@@ -590,7 +636,10 @@ class DownloadEngine(
                     url,
                     HistoryStore.STATUS_DONE,
                     fileName = shownName,
-                    sizeBytes = sizeBytes
+                    sizeBytes = sizeBytes,
+                    title = task.hint.orEmpty(),
+                    pageUrl = task.referer.orEmpty(),
+                    vaulted = false
                 )
                 host.log("已存到 下载/VidSave")
             } else {
@@ -656,11 +705,14 @@ class DownloadEngine(
             hlsCacheDirName = hlsCacheDirName
         )
         if (markHistoryFailed) {
-            if (vaultId == null) {
-                HistoryStore.markStatus(context, task.url, HistoryStore.STATUS_FAILED)
-            } else {
-                HistoryStore.markStatusIfExists(context, task.url, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
-            }
+            HistoryStore.markStatus(
+                context,
+                task.url,
+                HistoryStore.STATUS_FAILED,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = vaultId != null
+            )
         }
     }
 
@@ -711,6 +763,7 @@ class DownloadEngine(
         procId: String,
         activeHlsBase: AtomicReference<String?>,
         onHlsCacheDir: ((String) -> Unit)? = null,
+        onHardFail: ((String) -> Unit)? = null,
         stage: (String) -> Unit,
         onLine: (Float, Long, String?) -> Unit
     ): File? {
@@ -735,7 +788,15 @@ class DownloadEngine(
             }
             FastExtractors.parseTelegramPost(url) != null -> {
                 stage("TG 直连快通道解析")
-                FastExtractors.extractTelegramPostCancellable(url)
+                when (val res = FastExtractors.extractTelegramPostDetailedCancellable(url)) {
+                    is FastExtractors.TelegramExtractResult.Hit -> res.media
+                    is FastExtractors.TelegramExtractResult.Blocked -> {
+                        stage("⚡ ${res.reason}")
+                        onHardFail?.invoke(res.reason)
+                        null
+                    }
+                    FastExtractors.TelegramExtractResult.Miss -> null
+                }
             }
             FastExtractors.parseXStatusId(url) != null -> {
                 stage("X 直连快通道解析")
@@ -873,11 +934,14 @@ class DownloadEngine(
         val privateMode = task.vaultId != null || Prefs.saveToVault(context)
         if (posts.isEmpty()) {
             val msg = "这个频道列不出帖子（私密频道、关了网页预览，或者没挂代理）"
-            if (!privateMode) {
-                HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
-            } else {
-                HistoryStore.markStatusIfExists(context, originalUrl, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
-            }
+            HistoryStore.markStatus(
+                context,
+                originalUrl,
+                HistoryStore.STATUS_FAILED,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = privateMode
+            )
             queue.markFailed(task.id, msg)
             host.failed(msg)
             return false
@@ -890,21 +954,27 @@ class DownloadEngine(
         host.log("翻页完成：共 ${posts.size} 条帖子，已流式入队 $totalVideos 条视频$dupSuffix")
         if (totalFound == 0) {
             val msg = "这个频道最近的帖子里没有视频"
-            if (!privateMode) {
-                HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_FAILED)
-            } else {
-                HistoryStore.markStatusIfExists(context, originalUrl, HistoryStore.STATUS_FAILED, pageUrl = task.referer)
-            }
+            HistoryStore.markStatus(
+                context,
+                originalUrl,
+                HistoryStore.STATUS_FAILED,
+                title = task.hint.orEmpty(),
+                pageUrl = task.referer.orEmpty(),
+                vaulted = privateMode
+            )
             queue.markFailed(task.id, msg)
             host.failed(msg)
             return false
         }
 
-        if (!privateMode) {
-            HistoryStore.markStatus(context, originalUrl, HistoryStore.STATUS_DONE)
-        } else {
-            HistoryStore.markStatusIfExists(context, originalUrl, HistoryStore.STATUS_DONE, pageUrl = task.referer)
-        }
+        HistoryStore.markStatus(
+            context,
+            originalUrl,
+            HistoryStore.STATUS_DONE,
+            title = task.hint.orEmpty(),
+            pageUrl = task.referer.orEmpty(),
+            vaulted = privateMode
+        )
         host.launchWorkers()
         return true
     }

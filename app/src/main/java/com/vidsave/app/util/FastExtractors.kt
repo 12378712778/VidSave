@@ -51,8 +51,16 @@ object FastExtractors {
     private val X_QUERY_ID_RE = Regex("""^[A-Za-z0-9_-]{6,64}$""")
     private val X_STATUS_RE = Regex("""/(?:[^/]+|i|i/web)/status(?:es)?/(\d+)""", RegexOption.IGNORE_CASE)
     private val VIDEO_SRC_RE = Regex(
-        """<(?:video|source)[^>]+src=["'](https?://[^"']+)["']""",
+        """<(?:video|source)[^>]+src=["']((?:https?:)?//[^"']+)["']""",
         RegexOption.IGNORE_CASE
+    )
+    private val TG_VIDEO_PLAYER_HREF_RE = Regex(
+        """<a[^>]+class="[^"]*tgme_widget_message_video_player[^"]*"[^>]+href=["']((?:https?:)?//[^"']+\.(?:mp4|m4v|mov|webm)[^"']*)["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TG_ERROR_RE = Regex(
+        """<div[^>]+class="[^"]*(?:tgme_widget_message_error|message_media_not_supported_label)[^"]*"[^>]*>(.*?)</div>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
     private val TG_TEXT_RE = Regex(
         """<div[^>]+class="[^"]*tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>""",
@@ -68,11 +76,28 @@ object FastExtractors {
         val referer: String
     )
 
+    sealed class TelegramExtractResult {
+        data class Hit(val media: FastMedia) : TelegramExtractResult()
+        data class Blocked(val reason: String) : TelegramExtractResult()
+        object Miss : TelegramExtractResult()
+    }
+
     /** 是否是可直接交给 HTTP Range 并发下载器的单文件媒体直链（排除 m3u8/mpd） */
     fun isDirectSingleMedia(url: String): Boolean {
         val path = url.lowercase(Locale.ROOT).substringBefore('?')
         return path.endsWith(".mp4") || path.endsWith(".m4v") ||
             path.endsWith(".mov") || path.endsWith(".webm")
+    }
+
+    /** 判断是否为需要登录/加群的 Telegram 私有链接（t.me/c/...、joinchat、+邀请链） */
+    fun isPrivateTelegramUrl(rawUrl: String): Boolean {
+        val uri = runCatching { URI(LinkParser.normalize(rawUrl)) }.getOrNull() ?: return false
+        val host = (uri.host ?: "").lowercase(Locale.ROOT).removePrefix("www.")
+        if (host != "t.me" && host != "telegram.me" && host != "telegram.dog") return false
+        val path = uri.path ?: return false
+        return path.startsWith("/c/", ignoreCase = true) ||
+            path.startsWith("/joinchat/", ignoreCase = true) ||
+            path.startsWith("/+")
     }
 
     /** 解析 t.me/<channel>/<postId> 或 t.me/s/<channel>/<postId> */
@@ -121,18 +146,105 @@ object FastExtractors {
     }
 
     /**
-     * Telegram 公开单帖直连快通道：拉取 `?embed=1&single=1` 页面直接提取 `<video src>`。
+     * Telegram 公开单帖直连快通道（兼容旧签名，命中返回 FastMedia，否则返回 null）。
      * @param baseUrlOverride 仅用于本地 MockWebServer 单测
      */
     suspend fun extractTelegramPostCancellable(rawUrl: String, baseUrlOverride: String? = null): FastMedia? {
-        val (channel, postId) = parseTelegramPost(rawUrl) ?: return null
-        val root = (baseUrlOverride ?: "https://t.me").trimEnd('/')
-        val embedUrl = "$root/$channel/$postId?embed=1&single=1"
-        val html = NetClient.getTextCancellable(embedUrl, connectMs = 8_000L, readMs = 10_000L, maxBytes = 512 * 1024)
-            ?: return null
+        return when (val r = extractTelegramPostDetailedCancellable(rawUrl, baseUrlOverride)) {
+            is TelegramExtractResult.Hit -> r.media
+            else -> null
+        }
+    }
 
-        val rawSrc = VIDEO_SRC_RE.find(html)?.groupValues?.get(1) ?: return null
-        val mediaUrl = unescapeBasicHtml(rawSrc).trim()
+    /**
+     * Telegram 公开单帖增强解析：依次尝试 3 个公开端（`?embed=1&single=1` → `?embed=1&mode=tme` → `/s/<ch>/<id>`），
+     * 并精准识别 Telegram 服务端硬限制（大文件/敏感内容屏蔽/关闭网页预览/限流），避免后续白耗 30+ 秒。
+     */
+    suspend fun extractTelegramPostDetailedCancellable(
+        rawUrl: String,
+        baseUrlOverride: String? = null
+    ): TelegramExtractResult {
+        if (isPrivateTelegramUrl(rawUrl)) {
+            return TelegramExtractResult.Blocked(
+                "Telegram 私有群组/频道链接（/c/ 或邀请链）无法通过网页端直连，请在 TG 客户端内保存后导入私密空间"
+            )
+        }
+        val (channel, postId) = parseTelegramPost(rawUrl) ?: return TelegramExtractResult.Miss
+        val root = (baseUrlOverride ?: "https://t.me").trimEnd('/')
+        // 本地 MockWebServer 单测只入队 1 条响应时保持单请求语义；生产环境依次探测 3 个公开端
+        val candidates = if (baseUrlOverride != null) {
+            listOf("$root/$channel/$postId?embed=1&single=1" to false)
+        } else {
+            listOf(
+                "$root/$channel/$postId?embed=1&single=1" to false,
+                "$root/$channel/$postId?embed=1&mode=tme" to false,
+                "$root/s/$channel/$postId" to true
+            )
+        }
+
+        var lastBlockReason: String? = null
+        var saw2xx = false
+        var saw404 = false
+        for ((idx, pair) in candidates.withIndex()) {
+            val (endpoint, isChannelStream) = pair
+            val resp = NetClient.getTextResponseCancellable(
+                endpoint,
+                connectMs = 4_000L,
+                readMs = 5_000L,
+                maxBytes = 768 * 1024
+            )
+            if (resp == null) {
+                // 首端直接网络超时/不可达时不再连续空等剩余 2 端
+                if (idx == 0) break
+                continue
+            }
+
+            if (resp.code == 429) {
+                return TelegramExtractResult.Blocked("Telegram 限流（HTTP 429），请稍后再试或切换网络节点")
+            }
+            if (resp.code == 404) {
+                saw404 = true
+                continue
+            }
+            if (resp.code !in 200..299 || resp.body.isBlank()) continue
+            saw2xx = true
+
+            val scopeHtml = if (isChannelStream) {
+                extractTelegramPostBlock(resp.body, channel, postId) ?: continue
+            } else {
+                resp.body
+            }
+
+            val hit = parseTelegramVideoFromHtml(scopeHtml, channel, postId)
+            if (hit != null) return TelegramExtractResult.Hit(hit)
+
+            val blocked = detectTelegramBlockReason(scopeHtml)
+            if (blocked != null && lastBlockReason == null) {
+                lastBlockReason = blocked
+            }
+        }
+
+        return when {
+            lastBlockReason != null -> TelegramExtractResult.Blocked(lastBlockReason)
+            saw404 && !saw2xx -> TelegramExtractResult.Blocked("Telegram 帖子不存在或频道非公开（HTTP 404）")
+            else -> TelegramExtractResult.Miss
+        }
+    }
+
+    private fun extractTelegramPostBlock(html: String, channel: String, postId: Long): String? {
+        val marker = "data-post=\"$channel/$postId\""
+        val start = html.indexOf(marker, ignoreCase = true)
+        if (start < 0) return null
+        val next = html.indexOf("data-post=\"", start + marker.length, ignoreCase = true)
+        return if (next > start) html.substring(start, next) else html.substring(start)
+    }
+
+    private fun parseTelegramVideoFromHtml(html: String, channel: String, postId: Long): FastMedia? {
+        val rawSrc = VIDEO_SRC_RE.find(html)?.groupValues?.get(1)
+            ?: TG_VIDEO_PLAYER_HREF_RE.find(html)?.groupValues?.get(1)
+            ?: return null
+        val cleaned = unescapeBasicHtml(rawSrc).trim()
+        val mediaUrl = if (cleaned.startsWith("//")) "https:$cleaned" else cleaned
         if (!VideoJson.isSafeMediaUrl(mediaUrl)) return null
 
         val caption = TG_TEXT_RE.find(html)?.groupValues?.get(1)?.let { raw ->
@@ -148,6 +260,29 @@ object FastExtractors {
             title = title,
             referer = "https://t.me/$channel/$postId"
         )
+    }
+
+    private fun detectTelegramBlockReason(html: String): String? {
+        val lower = html.lowercase(Locale.ROOT)
+        val errText = TG_ERROR_RE.find(html)?.groupValues?.get(1)?.let { raw ->
+            unescapeBasicHtml(HTML_TAG_RE.replace(raw, " ")).replace(WS_RE, " ").trim()
+        }.orEmpty()
+        val errLower = errText.lowercase(Locale.ROOT)
+
+        val hasNotSupportedBox = "message_media_not_supported_label" in lower
+        return when {
+            "media is too big" in errLower || (hasNotSupportedBox && "media is too big" in lower) ->
+                "Telegram 限制：该视频超过网页预览上限（通常 >20MB），无登录网页端无法直连，请在 TG 客户端内保存后导入私密空间"
+            "can't be displayed" in errLower || "cannot be displayed" in errLower ||
+                "violated" in errLower || "copyright" in errLower ||
+                "pornographic" in errLower || "adult" in errLower || "sensitive" in errLower ->
+                "Telegram 服务端已屏蔽该频道的网页预览（合规/敏感内容限制），请直接在 TG 客户端内保存后导入私密空间"
+            hasNotSupportedBox ->
+                "Telegram 限制：该帖子已关闭网页端视频预览，请直接在 TG 客户端内保存后导入私密空间"
+            errText.isNotBlank() ->
+                "Telegram 网页端拒绝返回该帖子：$errText（请在 TG 客户端内保存后导入私密空间）"
+            else -> null
+        }
     }
 
     /**

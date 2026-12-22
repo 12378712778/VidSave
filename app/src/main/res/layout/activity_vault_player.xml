@@ -19,26 +19,11 @@
 
     <ProgressBar
         android:id="@+id/pbLoading"
-        android:layout_width="42dp"
-        android:layout_height="42dp"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
         android:layout_gravity="center"
+        android:alpha="0.85"
         android:indeterminate="true" />
-
-    <!-- 双击快进/后退的提示 -->
-    <TextView
-        android:id="@+id/tvSeekHint"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:background="@drawable/bg_seek_hint"
-        android:paddingStart="20dp"
-        android:paddingTop="12dp"
-        android:paddingEnd="20dp"
-        android:paddingBottom="12dp"
-        android:textColor="#FFFFFF"
-        android:textSize="15sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
 
     <!-- 顶部栏 -->
     <LinearLayout
@@ -46,14 +31,14 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="top"
-        android:background="#99000000"
+        android:background="@drawable/bg_top_scrim"
         android:clickable="true"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="14dp"
-        android:paddingTop="10dp"
+        android:paddingTop="8dp"
         android:paddingEnd="10dp"
-        android:paddingBottom="10dp">
+        android:paddingBottom="8dp">
 
         <TextView
             android:id="@+id/tvClose"
@@ -91,21 +76,39 @@
             android:textSize="12.5sp" />
     </LinearLayout>
 
+    <!-- 顶部轻量提示胶囊（倍速 / 快进快退 / 拖动时间，不挡中心画面） -->
+    <TextView
+        android:id="@+id/tvSeekHint"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="14dp"
+        android:background="@drawable/bg_seek_hint"
+        android:includeFontPadding="false"
+        android:paddingStart="12dp"
+        android:paddingTop="5dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="5dp"
+        android:textColor="#E6FFFFFF"
+        android:textSize="12sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
     <!-- 拖动进度条时的画面预览 -->
     <LinearLayout
         android:id="@+id/previewBox"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="78dp"
+        android:layout_marginTop="56dp"
         android:gravity="center"
         android:orientation="vertical"
         android:visibility="gone">
 
         <ImageView
             android:id="@+id/ivPreview"
-            android:layout_width="156dp"
-            android:layout_height="88dp"
+            android:layout_width="128dp"
+            android:layout_height="72dp"
             android:background="#222222"
             android:scaleType="centerCrop" />
 
@@ -113,8 +116,14 @@
             android:id="@+id/tvPreviewTime"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="3dp"
-            android:textColor="#FFFFFF"
+            android:layout_marginTop="4dp"
+            android:background="@drawable/bg_seek_hint"
+            android:includeFontPadding="false"
+            android:paddingStart="8dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="2dp"
+            android:textColor="#E6FFFFFF"
             android:textSize="11sp" />
     </LinearLayout>
 
@@ -124,7 +133,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:background="#B3000000"
+        android:background="@drawable/bg_bottom_scrim"
         android:clickable="true"
         android:orientation="vertical"
         android:paddingStart="10dp"

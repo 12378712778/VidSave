@@ -159,8 +159,8 @@ android {
         applicationId = "com.vidsave.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 107
-        versionName = "4.6.15"
+        versionCode = 108
+        versionName = "4.6.16"
 
         // ABI 过滤下沉到各 buildType：release 固定 arm64-v8a，debug 才可能临时带 x86_64
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

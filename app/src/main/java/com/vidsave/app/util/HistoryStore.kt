@@ -67,10 +67,16 @@ object HistoryStore {
         val foundAt: Long,
         val status: String,
         val fileName: String,
-        val sizeBytes: Long
+        val sizeBytes: Long,
+        val vaulted: Boolean = false
     ) {
         fun statusText(): String = when (status) {
-            STATUS_DONE -> if (sizeBytes > 0) "已下载 · ${humanSize(sizeBytes)}" else "已下载"
+            STATUS_DONE -> when {
+                vaulted && sizeBytes > 0 -> "🔒 私密 · ${humanSize(sizeBytes)}"
+                vaulted -> "🔒 私密"
+                sizeBytes > 0 -> "已下载 · ${humanSize(sizeBytes)}"
+                else -> "已下载"
+            }
             STATUS_DOWNLOADING -> "下载中…"
             STATUS_FAILED -> "失败"
             else -> "未下载"
@@ -124,7 +130,8 @@ object HistoryStore {
                 foundAt = o.optLong("foundAt"),
                 status = o.optString("status", STATUS_NEW),
                 fileName = o.optString("fileName"),
-                sizeBytes = o.optLong("sizeBytes")
+                sizeBytes = o.optLong("sizeBytes"),
+                vaulted = o.optBoolean("vaulted", false)
             )
         }
         out
@@ -144,6 +151,7 @@ object HistoryStore {
                     put("status", it.status)
                     put("fileName", it.fileName)
                     put("sizeBytes", it.sizeBytes)
+                    if (it.vaulted) put("vaulted", true)
                 }
             )
         }
@@ -360,41 +368,60 @@ object HistoryStore {
         url: String,
         status: String,
         fileName: String = "",
-        sizeBytes: Long = 0L
+        sizeBytes: Long = 0L,
+        title: String = "",
+        pageUrl: String = "",
+        vaulted: Boolean = false
     ) {
         if (url.isBlank()) return
+        val cleanPage = pageUrl.trim()
         val targetKey = LinkParser.dedupKey(url)
+        val pageKey = if (cleanPage.isNotBlank()) LinkParser.dedupKey(cleanPage) else ""
         val pageUrlForTrust = synchronized(lock) {
             val list = snapshotLocked(context).items.toMutableList()
-            val idx = list.indexOfFirst { matchesUrlOrKey(it, url, targetKey) }
-            val existingPageUrl = if (idx >= 0) list[idx].pageUrl else ""
+            var idx = list.indexOfFirst { item -> matchesUrlOrKey(item, url, targetKey) }
+            if (idx < 0 && cleanPage.isNotBlank()) {
+                // 仅当已有条目是页面级占位（而非另一条直链媒体）时才按 pageUrl 回退匹配，避免同页多视频互相覆盖
+                idx = list.indexOfFirst { item ->
+                    (item.pageUrl.isBlank() || item.url == item.pageUrl) &&
+                        matchesUrlOrKey(item, cleanPage, pageKey)
+                }
+            }
+            val existingPageUrl = if (idx >= 0) list[idx].pageUrl else cleanPage
+            val safeFileName = if (vaulted) "" else fileName
             if (idx < 0) {
-                // 直接粘链接下载的，顺手补一条记录
+                // 直接粘链接或私密下载的，补一条历史记录（私密模式不写入真实本地文件名）
                 list.add(
                     0,
                     Item(
                         url = url,
-                        title = tailOf(url),
-                        pageUrl = "",
+                        title = title.ifBlank { tailOf(url) },
+                        pageUrl = cleanPage,
                         kind = kindOfUrl(url),
                         host = hostOf(url),
                         foundAt = System.currentTimeMillis(),
                         status = status,
-                        fileName = fileName,
-                        sizeBytes = sizeBytes
+                        fileName = safeFileName,
+                        sizeBytes = sizeBytes,
+                        vaulted = vaulted
                     )
                 )
             } else {
-                list[idx] = list[idx].copy(
+                val old = list[idx]
+                val nextVaulted = if (status == STATUS_DONE) vaulted else (vaulted || old.vaulted)
+                list[idx] = old.copy(
+                    title = if (old.title.isBlank() && title.isNotBlank()) title else old.title,
+                    pageUrl = if (old.pageUrl.isBlank() && cleanPage.isNotBlank()) cleanPage else old.pageUrl,
                     status = status,
-                    fileName = fileName.ifBlank { list[idx].fileName },
-                    sizeBytes = if (sizeBytes > 0) sizeBytes else list[idx].sizeBytes
+                    fileName = if (nextVaulted) "" else safeFileName.ifBlank { old.fileName },
+                    sizeBytes = if (sizeBytes > 0) sizeBytes else old.sizeBytes,
+                    vaulted = nextVaulted
                 )
             }
             writeLocked(context, list)
             existingPageUrl
         }
-        if (status == STATUS_DONE) {
+        if (status == STATUS_DONE && !vaulted) {
             if (pageUrlForTrust.isNotBlank()) {
                 runCatching { DomainTrustStore.recordSuccess(context, pageUrlForTrust) }
             }
